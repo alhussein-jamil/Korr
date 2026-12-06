@@ -1,8 +1,8 @@
 /target
-ml/.venv
-artifacts/
-corpus/src/
 *.o
 .cache/
 __pycache__/
-scripts/.bench-venv/
+.venv/
+.DS_Store
+*.swp
+*~

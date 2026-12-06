@@ -3,7 +3,6 @@ members = [
     "crates/korr-rt",
     "crates/korr-compiler",
     "crates/korr-cli",
-    "crates/korr-transpile",
 ]
 resolver = "2"
 
@@ -11,3 +10,6 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+description = "Compact language for coding agents. Cranelift JIT for tests, Rust for release."
+repository = "https://github.com/alhussein-jamil/Korr"
+readme = "README.md"
