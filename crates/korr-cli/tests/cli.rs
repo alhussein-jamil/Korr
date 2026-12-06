@@ -1,0 +1,397 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn korr() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_korr"))
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("korr-{label}-{pid}-{nanos}-{n}"));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn read_bytes(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for ent in fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())) {
+        let ent = ent.unwrap_or_else(|e| panic!("dirent: {e}"));
+        names.push(ent.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    names
+}
+
+fn has_debug_artifact(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0u32;
+    while let Some(cur) = stack.pop() {
+        seen += 1;
+        if seen > 10_000 {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let debug = path.file_name().and_then(|s| s.to_str()) == Some("debug");
+            let under_target = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                == Some("target");
+            if debug
+                && under_target
+                && fs::read_dir(&path)
+                    .ok()
+                    .is_some_and(|mut it| it.next().is_some())
+            {
+                return true;
+            }
+            stack.push(path);
+        }
+    }
+    false
+}
+
+fn contains_file(dir: &Path, file_name: &str) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0u32;
+    while let Some(cur) = stack.pop() {
+        seen += 1;
+        if seen > 10_000 {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|s| s.to_str()) == Some(file_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn version_flags_print_version() {
+    for flag in ["--version", "-V"] {
+        let out = korr().arg(flag).output().expect("spawn korr");
+        assert!(out.status.success(), "{flag} status {:?}", out.status);
+        let stdout = String::from_utf8(out.stdout).expect("stdout utf8");
+        assert!(
+            stdout.contains(env!("CARGO_PKG_VERSION")),
+            "{flag} stdout {stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn help_flags_mention_fmt_check() {
+    for flag in ["--help", "-h"] {
+        let out = korr().arg(flag).output().expect("spawn korr");
+        assert!(out.status.success(), "{flag} status {:?}", out.status);
+        let stdout = String::from_utf8(out.stdout).expect("stdout utf8");
+        assert!(stdout.contains("fmt"), "{flag} stdout {stdout:?}");
+        assert!(stdout.contains("--check"), "{flag} stdout {stdout:?}");
+    }
+}
+
+#[test]
+fn fmt_check_clean_file_unchanged() {
+    let dir = scratch("fmt-clean");
+    let file = dir.join("a.kr");
+    let src = b"fn main()\n  print(1)\n";
+    fs::write(&file, src).expect("write");
+    let out = korr()
+        .arg("fmt")
+        .arg("--check")
+        .arg(&file)
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read_bytes(&file), src);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_check_dirty_file_unchanged() {
+    let dir = scratch("fmt-dirty");
+    let file = dir.join("a.kr");
+    let src = b"fn main()\n  print(1) \n";
+    fs::write(&file, src).expect("write");
+    let out = korr()
+        .arg("fmt")
+        .arg("--check")
+        .arg(&file)
+        .output()
+        .expect("spawn");
+    assert!(!out.status.success(), "dirty file should fail fmt --check");
+    assert_eq!(read_bytes(&file), src);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_check_tab_unchanged() {
+    let dir = scratch("fmt-tab");
+    let file = dir.join("a.kr");
+    let src = b"fn main()\n\tprint(1)\n";
+    fs::write(&file, src).expect("write");
+    let out = korr()
+        .arg("fmt")
+        .arg("--check")
+        .arg(&file)
+        .output()
+        .expect("spawn");
+    assert!(!out.status.success(), "tab file should fail fmt --check");
+    assert_eq!(read_bytes(&file), src);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_refuses_parse_error() {
+    let dir = scratch("fmt-parse");
+    let file = dir.join("a.kr");
+    let src = b"fn\n";
+    fs::write(&file, src).expect("write");
+    let out = korr().arg("fmt").arg(&file).output().expect("spawn");
+    assert!(!out.status.success(), "E_PARSE should fail fmt");
+    assert_eq!(read_bytes(&file), src);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_run_uses_xdg_cache() {
+    let dir = scratch("run-src");
+    let cache = scratch("run-cache");
+    fs::write(dir.join("app.kr"), "fn main()\n  print(7)\n").expect("write app.kr");
+    let out = korr()
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("run")
+        .arg(dir.join("app.kr"))
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+    assert!(
+        !dir.join("target").exists(),
+        "standalone run created {}",
+        dir.join("target").display()
+    );
+    assert!(!dir.join("korr.toml").exists());
+    assert_eq!(names_in(&dir), vec!["app.kr".to_string()]);
+    let cache_root = cache.join("korr");
+    assert!(
+        cache_root.is_dir(),
+        "missing cache {}",
+        cache_root.display()
+    );
+    assert!(!cache_root.starts_with(&dir), "cache landed inside source");
+    assert!(
+        contains_file(&cache_root, "Cargo.toml"),
+        "cache missing Cargo.toml"
+    );
+    assert!(has_debug_artifact(&cache_root), "cache missing debug build");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn fmt_expands_tabs() {
+    let dir = scratch("fmt-tab-write");
+    let file = dir.join("a.kr");
+    fs::write(&file, b"fn main()\n\tprint(1)\n").expect("write");
+    let out = korr().arg("fmt").arg(&file).output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read_bytes(&file), b"fn main()\n  print(1)\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_files_get_distinct_caches() {
+    let dir = scratch("two-src");
+    let cache = scratch("two-cache");
+    fs::write(dir.join("a.kr"), "fn main()\n  print(1)\n").expect("write a");
+    fs::write(dir.join("b.kr"), "fn main()\n  print(2)\n").expect("write b");
+    for (file, expect) in [("a.kr", "1"), ("b.kr", "2")] {
+        let out = korr()
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", &cache)
+            .env_remove("CARGO_TARGET_DIR")
+            .arg("run")
+            .arg(dir.join(file))
+            .output()
+            .expect("spawn");
+        assert!(
+            out.status.success(),
+            "{file} status {:?} stderr {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expect);
+    }
+    let pkgs: Vec<_> = fs::read_dir(cache.join("korr"))
+        .expect("cache")
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(pkgs.len() >= 2, "shared cache package: {pkgs:?}");
+    assert!(!dir.join("target").exists());
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn native_div_zero_exits() {
+    let dir = scratch("div0");
+    let cache = scratch("div0-cache");
+    fs::write(dir.join("app.kr"), "fn main()\n  print(1/0)\n").expect("write");
+    let out = korr()
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("run")
+        .arg(dir.join("app.kr"))
+        .output()
+        .expect("spawn");
+    assert!(!out.status.success(), "div zero should fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("division by zero"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn standalone_run_default_cache_is_tmpdir() {
+    let dir = scratch("run-tmp-src");
+    let tmp = scratch("run-tmp-root");
+    fs::write(dir.join("app.kr"), "fn main()\n  print(7)\n").expect("write app.kr");
+    let out = korr()
+        .current_dir(&dir)
+        .env("TMPDIR", &tmp)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("run")
+        .arg(dir.join("app.kr"))
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+    assert!(
+        !dir.join("target").exists(),
+        "created {}",
+        dir.join("target").display()
+    );
+    assert_eq!(names_in(&dir), vec!["app.kr".to_string()]);
+    let cache_root = tmp.join("korr-cache");
+    assert!(cache_root.is_dir(), "missing {}", cache_root.display());
+    assert!(
+        contains_file(&cache_root, "Cargo.toml"),
+        "cache missing Cargo.toml"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn standalone_run_bare_relative_filename() {
+    let dir = scratch("run-bare-rel");
+    let tmp = scratch("run-bare-tmp");
+    fs::write(dir.join("app.kr"), "fn main()\n  print(42)\n").expect("write app.kr");
+    let out = korr()
+        .current_dir(&dir)
+        .env("TMPDIR", &tmp)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("run")
+        .arg("app.kr")
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+    assert_eq!(names_in(&dir), vec!["app.kr".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_build_from_other_cwd_does_not_pollute_cwd() {
+    let proj = scratch("proj-ext");
+    let other = scratch("proj-cwd");
+    fs::write(
+        proj.join("korr.toml"),
+        "[package]\nname = \"extproj\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write korr.toml");
+    fs::write(proj.join("main.kr"), "fn main()\n  print(9)\n").expect("write main.kr");
+    let out = korr()
+        .current_dir(&other)
+        .env_remove("CARGO_TARGET_DIR")
+        .arg("build")
+        .arg(&proj)
+        .output()
+        .expect("spawn");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !other.join("target").exists(),
+        "polluted CWD with {}",
+        other.join("target").display()
+    );
+    assert!(proj.join("target/korr-out/extproj").is_dir());
+    let _ = fs::remove_dir_all(&proj);
+    let _ = fs::remove_dir_all(&other);
+}
