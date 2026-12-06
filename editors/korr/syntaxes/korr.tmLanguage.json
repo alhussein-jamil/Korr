@@ -1,0 +1,45 @@
+{
+  "scopeName": "source.korr",
+  "name": "Korr",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#test" },
+    { "include": "#keyword" },
+    { "include": "#type" },
+    { "include": "#number" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "//.*$",
+      "name": "comment.line.double-slash.korr"
+    },
+    "string": {
+      "name": "string.quoted.double.korr",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "match": "\\\\.", "name": "constant.character.escape.korr" }]
+    },
+    "test": {
+      "match": "@test\\b",
+      "name": "keyword.control.test.korr"
+    },
+    "keyword": {
+      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|while|for|in|match|return|break|continue|as|self|true|false|r|w|own)\\b",
+      "name": "keyword.control.korr"
+    },
+    "type": {
+      "match": "\\b(bool|int|long|uint|ulong|float|String|Vec)\\b",
+      "name": "support.type.korr"
+    },
+    "number": {
+      "match": "\\b\\d+(\\.\\d+)?\\b",
+      "name": "constant.numeric.korr"
+    },
+    "operator": {
+      "match": "==|!=|<=|>=|&&|\\|\\||->|=>|::|\\.\\.|[!+\\-*/%<>=?:]",
+      "name": "keyword.operator.korr"
+    }
+  }
+}

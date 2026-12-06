@@ -123,6 +123,12 @@ fn walk_stmt(ck: &Checked, s: &Stmt, subst: &HashMap<String, Ty>, out: &mut Vec<
             walk_expr(ck, cond, subst, out);
             walk_block(ck, body, subst, out);
         }
+        StmtKind::For { start, end, body, .. } => {
+            walk_expr(ck, start, subst, out);
+            walk_expr(ck, end, subst, out);
+            walk_block(ck, body, subst, out);
+        }
+        StmtKind::Break | StmtKind::Continue => {}
         StmtKind::If { cond, then, els } => {
             walk_expr(ck, cond, subst, out);
             walk_block(ck, then, subst, out);
@@ -152,6 +158,10 @@ fn walk_expr(ck: &Checked, e: &Expr, subst: &HashMap<String, Ty>, out: &mut Vec<
         }
         ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Field { expr, .. } | ExprKind::Cast { expr, .. } => {
             walk_expr(ck, expr, subst, out);
+        }
+        ExprKind::Index { expr, index } => {
+            walk_expr(ck, expr, subst, out);
+            walk_expr(ck, index, subst, out);
         }
         ExprKind::Binary { left, right, .. } => {
             walk_expr(ck, left, subst, out);
@@ -258,6 +268,7 @@ fn define_job(
             ids,
             imports,
             locals,
+            loops: Vec::new(),
         };
         let tail = gen_block(module, &mut bcx, &mut env, func.body.as_ref().unwrap(), !matches!(func.ret, Ty::Unit));
         if !terminated(&bcx) {
@@ -284,6 +295,7 @@ struct Env<'a> {
     ids: &'a HashMap<String, FuncId>,
     imports: &'a HashMap<String, FuncId>,
     locals: HashMap<String, Variable>,
+    loops: Vec<(Block, Block)>,
 }
 
 fn gen_block(
@@ -334,6 +346,50 @@ fn gen_stmt(
             gen_store(module, bcx, env, place, v);
             None
         }
+        StmtKind::Break => {
+            if let Some((_, exit_bb)) = env.loops.last().copied() {
+                bcx.ins().jump(exit_bb, &[]);
+            }
+            None
+        }
+        StmtKind::Continue => {
+            if let Some((step, _)) = env.loops.last().copied() {
+                bcx.ins().jump(step, &[]);
+            }
+            None
+        }
+        StmtKind::For { name, start, end, body } => {
+            let s = gen_expr(module, bcx, env, start);
+            let end_v = gen_expr(module, bcx, env, end);
+            let var = bcx.declare_var(types::I64);
+            bcx.def_var(var, s);
+            env.locals.insert(name.clone(), var);
+            let header = bcx.create_block();
+            let body_bb = bcx.create_block();
+            let step = bcx.create_block();
+            let exit_bb = bcx.create_block();
+            bcx.ins().jump(header, &[]);
+            bcx.switch_to_block(header);
+            let iv = bcx.use_var(var);
+            let flag = cmp_i(bcx, IntCC::SignedLessThan, iv, end_v);
+            let cond = truth(bcx, flag);
+            bcx.ins().brif(cond, body_bb, &[], exit_bb, &[]);
+            bcx.switch_to_block(body_bb);
+            env.loops.push((step, exit_bb));
+            let _ = gen_block(module, bcx, env, body, false);
+            env.loops.pop();
+            if !terminated(&bcx) {
+                bcx.ins().jump(step, &[]);
+            }
+            bcx.switch_to_block(step);
+            let cur = bcx.use_var(var);
+            let one = bcx.ins().iconst(types::I64, 1);
+            let next = bcx.ins().iadd(cur, one);
+            bcx.def_var(var, next);
+            bcx.ins().jump(header, &[]);
+            bcx.switch_to_block(exit_bb);
+            None
+        }
         StmtKind::While { cond, body } => {
             let header = bcx.create_block();
             let body_bb = bcx.create_block();
@@ -344,7 +400,9 @@ fn gen_stmt(
             let c = truth(bcx, raw);
             bcx.ins().brif(c, body_bb, &[], exit_bb, &[]);
             bcx.switch_to_block(body_bb);
+            env.loops.push((header, exit_bb));
             let _ = gen_block(module, bcx, env, body, false);
+            env.loops.pop();
             if !terminated(&bcx) {
                 bcx.ins().jump(header, &[]);
             }
@@ -401,6 +459,11 @@ fn gen_store(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, p
             let offset = field_offset(env, expr, name);
             bcx.ins().store(MemFlagsData::trusted(), val, base, offset);
         }
+        ExprKind::Index { expr, index } => {
+            let base = gen_expr(module, bcx, env, expr);
+            let i = gen_expr(module, bcx, env, index);
+            call_import(module, bcx, env, "korr_vec_set_i64", &[base, i, val]);
+        }
         _ => {}
     }
 }
@@ -449,6 +512,11 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             gen_bin(bcx, *op, l, r)
         }
         ExprKind::Call { callee, args } => gen_call(module, bcx, env, callee, args, e),
+        ExprKind::Index { expr, index } => {
+            let base = gen_expr(module, bcx, env, expr);
+            let i = gen_expr(module, bcx, env, index);
+            call_import(module, bcx, env, "korr_vec_get_i64", &[base, i])
+        }
         ExprKind::Field { expr, name } => {
             let base = gen_expr(module, bcx, env, expr);
             let offset = field_offset(env, expr, name);
@@ -808,6 +876,8 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     decl(module, imports, "korr_vec_new", 1, true);
     decl(module, imports, "korr_vec_push_i64", 2, false);
     decl(module, imports, "korr_vec_len", 1, true);
+    decl(module, imports, "korr_vec_get_i64", 2, true);
+    decl(module, imports, "korr_vec_set_i64", 3, false);
     for f in &ck.index.funcs {
         if f.abi.as_deref() == Some("C") {
             let name = f.path.last().unwrap();
@@ -832,5 +902,7 @@ fn register_hosts(builder: &mut JITBuilder) {
     builder.symbol("korr_vec_new", (korr_rt::korr_vec_new as *const ()).cast());
     builder.symbol("korr_vec_push_i64", (korr_rt::korr_vec_push_i64 as *const ()).cast());
     builder.symbol("korr_vec_len", (korr_rt::korr_vec_len as *const ()).cast());
+    builder.symbol("korr_vec_get_i64", (korr_rt::korr_vec_get_i64 as *const ()).cast());
+    builder.symbol("korr_vec_set_i64", (korr_rt::korr_vec_set_i64 as *const ()).cast());
     builder.symbol("abs", (host_abs as *const ()).cast());
 }

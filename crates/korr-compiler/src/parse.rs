@@ -541,6 +541,23 @@ impl P {
                 }
             }
             Kind::KwWhile => self.parse_while(span),
+            Kind::KwFor => self.parse_for(span),
+            Kind::KwBreak => {
+                self.bump();
+                self.expect_nl();
+                Stmt {
+                    span,
+                    kind: StmtKind::Break,
+                }
+            }
+            Kind::KwContinue => {
+                self.bump();
+                self.expect_nl();
+                Stmt {
+                    span,
+                    kind: StmtKind::Continue,
+                }
+            }
             Kind::KwIf => self.parse_if(span),
             Kind::KwMatch => {
                 let expr = self.parse_match();
@@ -617,6 +634,34 @@ impl P {
         self.toks
             .get(self.i + 1)
             .is_some_and(|t| matches!(t.kind, Kind::Eq))
+    }
+
+    fn parse_for(&mut self, span: Span) -> Stmt {
+        self.bump();
+        let name = self.expect_ident("expected name");
+        if matches!(self.kind(), Kind::KwIn) {
+            self.bump();
+        } else {
+            self.err_here("expected in");
+        }
+        let start = self.parse_expr();
+        if matches!(self.kind(), Kind::DotDot) {
+            self.bump();
+        } else {
+            self.err_here("expected ..");
+        }
+        let end = self.parse_expr();
+        self.expect_nl();
+        let body = self.parse_block();
+        Stmt {
+            span,
+            kind: StmtKind::For {
+                name,
+                start,
+                end,
+                body,
+            },
+        }
     }
 
     fn parse_while(&mut self, span: Span) -> Stmt {
@@ -898,6 +943,23 @@ impl P {
                         },
                     );
                 }
+                Kind::LBracket => {
+                    let span = expr.span;
+                    self.bump();
+                    let index = self.parse_expr();
+                    if matches!(self.kind(), Kind::RBracket) {
+                        self.bump();
+                    } else {
+                        self.err_here("expected ]");
+                    }
+                    expr = self.expr(
+                        span,
+                        ExprKind::Index {
+                            expr: Box::new(expr),
+                            index: Box::new(index),
+                        },
+                    );
+                }
                 Kind::Dot => {
                     let span = expr.span;
                     self.bump();
@@ -1063,7 +1125,7 @@ impl P {
 fn is_place(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Path(_) => true,
-        ExprKind::Field { expr, .. } => is_place(expr),
+        ExprKind::Field { expr, .. } | ExprKind::Index { expr, .. } => is_place(expr),
         _ => false,
     }
 }

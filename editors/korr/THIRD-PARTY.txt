@@ -1,0 +1,4 @@
+The Seti file-icon font and theme JSON, when copied by editors/install.sh,
+come from the editor's theme-seti extension (seti-ui, MIT).
+https://github.com/jesseweed/seti-ui
+The Korr mark itself is original.

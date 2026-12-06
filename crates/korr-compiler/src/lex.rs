@@ -24,6 +24,9 @@ pub enum Kind {
     Colon,
     Semi,
     Dot,
+    DotDot,
+    LBracket,
+    RBracket,
     Question,
     Plus,
     Minus,
@@ -52,6 +55,10 @@ pub enum Kind {
     KwIf,
     KwElse,
     KwWhile,
+    KwFor,
+    KwIn,
+    KwBreak,
+    KwContinue,
     KwMatch,
     KwReturn,
     KwAs,
@@ -420,7 +427,17 @@ fn lex_one(
             Kind::RBrace
         }
         b',' => Kind::Comma,
-        b'.' => Kind::Dot,
+        b'.' => {
+            if *i < b.len() && b[*i] == b'.' {
+                *i += 1;
+                *col += 1;
+                Kind::DotDot
+            } else {
+                Kind::Dot
+            }
+        }
+        b'[' => Kind::LBracket,
+        b']' => Kind::RBracket,
         b'?' => Kind::Question,
         b'+' => Kind::Plus,
         b'-' => Kind::Minus,
@@ -541,6 +558,10 @@ fn keyword(name: &str) -> Option<Kind> {
         "if" => Kind::KwIf,
         "else" => Kind::KwElse,
         "while" => Kind::KwWhile,
+        "for" => Kind::KwFor,
+        "in" => Kind::KwIn,
+        "break" => Kind::KwBreak,
+        "continue" => Kind::KwContinue,
         "match" => Kind::KwMatch,
         "return" => Kind::KwReturn,
         "as" => Kind::KwAs,

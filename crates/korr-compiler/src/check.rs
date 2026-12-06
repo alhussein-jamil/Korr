@@ -203,6 +203,7 @@ pub fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> Checked
         ret: Ty::Unit,
         generics: vec![],
         mod_path: vec![],
+        loop_depth: 0,
     };
     ck.check_items(&program.items, &[]);
     Checked {
@@ -613,6 +614,7 @@ struct Ck<'a> {
     ret: Ty,
     generics: Vec<String>,
     mod_path: Vec<String>,
+    loop_depth: u32,
 }
 
 impl Ck<'_> {
@@ -734,8 +736,39 @@ impl Ck<'_> {
                 self.unify(&Ty::Bool, &c, cond.span, "while");
                 self.loans_r.clear();
                 self.loans_w.clear();
+                self.loop_depth += 1;
                 self.check_block(body, &Ty::Unit);
+                self.loop_depth -= 1;
                 Ty::Unit
+            }
+            StmtKind::For { name, start, end, body } => {
+                let a = self.check_expr(start, Some(&Ty::Int), Need::Read);
+                let b = self.check_expr(end, Some(&Ty::Int), Need::Read);
+                self.unify(&Ty::Int, &a, start.span, "for");
+                self.unify(&Ty::Int, &b, end.span, "for");
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    Local {
+                        ty: Ty::Int,
+                        mode: Mode::Own,
+                        mutbl: false,
+                        moved: false,
+                    },
+                );
+                self.loans_r.clear();
+                self.loans_w.clear();
+                self.loop_depth += 1;
+                self.check_block(body, &Ty::Unit);
+                self.loop_depth -= 1;
+                self.scopes.pop();
+                Ty::Unit
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.err(s.span, "E_TYPE", "loop control outside a loop".into());
+                }
+                Ty::Never
             }
             StmtKind::If { cond, then, els } => {
                 let c = self.check_expr(cond, Some(&Ty::Bool), Need::Read);
@@ -830,6 +863,7 @@ impl Ck<'_> {
                 let base = self.check_expr(expr, None, Need::R);
                 self.field_ty(&base, name, e.span)
             }
+            ExprKind::Index { expr, index } => self.check_index(expr, index, Need::R, e.span),
             ExprKind::Cast { expr, ty } => {
                 let from = self.check_expr(expr, None, Need::Read);
                 let to = ty_of(ty, &self.generics);
@@ -1212,6 +1246,19 @@ impl Ck<'_> {
         }
     }
 
+    fn check_index(&mut self, expr: &Expr, index: &Expr, need: Need, span: Span) -> Ty {
+        let base = self.check_expr(expr, None, need);
+        let idx = self.check_expr(index, Some(&Ty::Int), Need::Read);
+        self.unify(&Ty::Int, &idx, index.span, "index");
+        match base {
+            Ty::Vec(inner) => *inner,
+            other => {
+                self.err(span, "E_TYPE", format!("{} cannot be indexed", other.korr()));
+                Ty::Unit
+            }
+        }
+    }
+
     fn field_ty(&mut self, base: &Ty, name: &str, span: Span) -> Ty {
         let Ty::Named { path, args } = base else {
             self.err(span, "E_TYPE", format!("{} has no field {name}", base.korr()));
@@ -1242,6 +1289,10 @@ impl Ck<'_> {
                 self.ensure_base_mut(expr, place.span);
                 let base = self.check_expr(expr, None, Need::R);
                 self.field_ty(&base, name, place.span)
+            }
+            ExprKind::Index { expr, index } => {
+                self.ensure_base_mut(expr, place.span);
+                self.check_index(expr, index, Need::W, place.span)
             }
             _ => {
                 self.err(place.span, "E_TYPE", "cannot assign to this expression".into());

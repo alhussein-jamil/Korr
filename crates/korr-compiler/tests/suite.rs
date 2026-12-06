@@ -478,6 +478,32 @@ fn t()
 }
 
 #[test]
+fn jit_for_index_break() {
+    jit_tests(
+        "\
+fn fill(n r int) int
+  let mut xs = Vec<int>::new()
+  for i in 0..n
+    xs.push(i)
+  xs[0] = 9
+  xs[n - 1]
+fn stopped() int
+  let mut t = 0
+  for i in 0..10
+    if i == 4
+      break
+    t = t + 1
+  t
+@test
+fn t()
+  assert(fill(4)==3)
+  assert(stopped()==4)
+",
+    )
+    .unwrap();
+}
+
+#[test]
 fn jit_assert_fails() {
     let err = jit_tests("@test\nfn t()\n  assert(1==0)\n").unwrap_err();
     assert!(err.contains("assert"), "{err}");

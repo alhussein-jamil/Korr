@@ -224,6 +224,17 @@ fn emit_stmt(out: &mut Out, ck: &Checked, s: &Stmt, prefix: &[String], tail: boo
             let e = emit_expr(ck, e, prefix);
             out.line(&format!("return {e};"));
         }
+        StmtKind::For { name, start, end, body } => {
+            let a = emit_expr(ck, start, prefix);
+            let b = emit_expr(ck, end, prefix);
+            out.line(&format!("for {name} in {a}..{b} {{"));
+            out.level += 1;
+            emit_block(out, ck, body, prefix, false);
+            out.level -= 1;
+            out.line("}");
+        }
+        StmtKind::Break => out.line("break;"),
+        StmtKind::Continue => out.line("continue;"),
         StmtKind::While { cond, body } => {
             let c = emit_expr(ck, cond, prefix);
             out.line(&format!("while {c} {{"));
@@ -325,6 +336,9 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
         }
         ExprKind::Call { callee, args } => emit_call(ck, callee, args, e, prefix),
         ExprKind::Field { expr, name } => format!("{}.{}", emit_expr(ck, expr, prefix), name),
+        ExprKind::Index { expr, index } => {
+            format!("{}[{}]", emit_expr(ck, expr, prefix), emit_expr(ck, index, prefix))
+        }
         ExprKind::Cast { expr, ty } => {
             format!("{} as {}", emit_expr(ck, expr, prefix), ty_of(ty, &[]).rust())
         }

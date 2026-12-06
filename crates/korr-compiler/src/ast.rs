@@ -166,6 +166,14 @@ pub enum StmtKind {
         cond: Expr,
         body: Block,
     },
+    For {
+        name: String,
+        start: Expr,
+        end: Expr,
+        body: Block,
+    },
+    Break,
+    Continue,
     If {
         cond: Expr,
         then: Block,
@@ -214,6 +222,10 @@ pub enum ExprKind {
     Field {
         expr: Box<Expr>,
         name: String,
+    },
+    Index {
+        expr: Box<Expr>,
+        index: Box<Expr>,
     },
     Cast {
         expr: Box<Expr>,

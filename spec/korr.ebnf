@@ -44,7 +44,10 @@ type_args   = "<" , type , { "," , type } , ">" ;
 path        = ident , { "::" , ident } ;
 
 block       = INDENT , stmt , { stmt } , DEDENT ;
-stmt        = let_stmt | return_stmt | while_stmt | if_stmt | assign | expr , [ "?" ] ;
+stmt        = let_stmt | return_stmt | while_stmt | for_stmt | break_stmt | continue_stmt | if_stmt | assign | expr , [ "?" ] ;
+for_stmt    = "for" , ident , "in" , expr , ".." , expr , block ;
+break_stmt  = "break" ;
+continue_stmt = "continue" ;
 let_stmt    = "let" , [ "mut" ] , ident , [ mode ] , "=" , expr ;
 return_stmt = "return" , expr ;
 while_stmt  = "while" , expr , block ;
@@ -59,7 +62,8 @@ cmp_expr    = add_expr , { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) , add_expr 
 add_expr    = mul_expr , { ( "+" | "-" ) , mul_expr } ;
 mul_expr    = unary , { ( "*" | "/" | "%" ) , unary } ;
 unary       = [ "-" | "!" ] , postfix ;
-postfix     = primary_expr , { call | field | "as" , type | "?" } ;
+postfix     = primary_expr , { call | field | index | "as" , type | "?" } ;
+index       = "[" , expr , "]" ;
 call        = "(" , [ expr , { "," , expr } ] , ")" ;
 field       = "." , ident ;
 primary_expr = path , [ struct_lit ]

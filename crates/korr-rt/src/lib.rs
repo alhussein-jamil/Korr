@@ -99,6 +99,22 @@ pub unsafe extern "C" fn korr_vec_push_i64(v: *mut KVec, x: i64) {
     }
 }
 
+/// # Safety
+/// `v` must be a live vector or null. `i` is an element index.
+#[no_mangle]
+pub unsafe extern "C" fn korr_vec_set_i64(v: *mut KVec, i: i64, x: i64) {
+    if v.is_null() || i < 0 {
+        return;
+    }
+    unsafe {
+        let vec = &*v;
+        if (i as usize) >= vec.len || vec.ptr.is_null() {
+            return;
+        }
+        *(vec.ptr as *mut i64).add(i as usize) = x;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn korr_vec_get_i64(v: *const KVec, i: i64) -> i64 {
     if v.is_null() || i < 0 {

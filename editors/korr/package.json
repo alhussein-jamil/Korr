@@ -1,0 +1,45 @@
+{
+  "name": "korr",
+  "displayName": "Korr",
+  "description": "Language support and file icon for Korr (.kr).",
+  "version": "0.1.0",
+  "publisher": "korr",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "korr",
+        "aliases": ["Korr", "korr"],
+        "extensions": [".kr"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/korr-light.svg",
+          "dark": "./icons/korr.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "korr",
+        "scopeName": "source.korr",
+        "path": "./syntaxes/korr.tmLanguage.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "korr-seti",
+        "label": "Seti (Korr)",
+        "path": "./icons/korr-seti.json"
+      }
+    ],
+    "configurationDefaults": {
+      "[korr]": {
+        "editor.tabSize": 2,
+        "editor.insertSpaces": true
+      }
+    }
+  }
+}

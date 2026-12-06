@@ -4,9 +4,10 @@ Updated: 2026-12-06
 
 ## Now
 
-- Phase: 3 green. Phase 4 not started.
+- Phase: 3 green. Language surface extended (`for`, `break`, `continue`, `xs[i]`). Editor icon installed. Phase 4 training not started.
 - Branch: master.
-- Last green script: `scripts/verify_phase3.sh` (100 registry files, 1 kept; train programs pass Tier 1; dataset bytes stable).
+- Last green script: `scripts/verify_phase3.sh`. Compiler suite 25 tests green after the surface extension.
+- Icon: `editors/install.sh` installs `korr.korr` into Cursor/Grok Build and VS Code and selects the `korr-seti` icon theme. Reload the window to see `.kr` icons.
 
 ## Machine
 
@@ -18,7 +19,7 @@ Updated: 2026-12-06
 
 ## Next
 
-Phase 4: 10-step Qwen4 attention QLoRA smoke with a VRAM cap. On OOM, pivot to the largest Qwen coder that finishes 10 steps. Export a GGUF LoRA.
+Phase 4 is not started. Qwen4 full load stays skipped (shard bytes vs 8 GB). Training waits until asked.
 
 ## Phase 1
 
