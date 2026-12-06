@@ -1,0 +1,56 @@
+mod geom
+use geom::Point
+use geom::dist2
+use geom::bump
+
+enum Flag
+  Off
+  On
+
+fn id<T>(x own T) T
+  x
+
+fn parse_byte(n r int) int!String
+  if n<0
+    return Err("neg")
+  if n>255
+    return Err("big")
+  Ok(n)
+
+fn nest(n r int) int!String
+  let v = parse_byte(n)?
+  Ok(v+1)
+
+fn sum_to(n r int) int
+  let mut t = 0
+  let mut i = 1
+  while i<=n
+    t=t+i
+    i=i+1
+  t
+
+fn flag_bit(f r Flag) int
+  match f
+    Off => 0
+    On => 1
+
+extern "C"
+  fn abs(x r int) int
+
+fn answer() int
+  let mut p = Point{x:3,y:4}
+  bump(p)
+  let d = dist2(p,p)
+  let s = sum_to(4)
+  let n = nest(2)
+  let m = abs(0-3)
+  match n
+    Ok(v) => id(v)+d+s+m+p.x+flag_bit(On)
+    Err(_) => 0
+
+@test
+fn checks()
+  assert(answer()==21)
+
+fn main()
+  print(answer())

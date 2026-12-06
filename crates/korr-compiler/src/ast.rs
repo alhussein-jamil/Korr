@@ -1,0 +1,273 @@
+//! Syntax tree. Expression ids are unique so types can be stored beside the tree.
+
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub line: u32,
+    pub col: u32,
+    pub start: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Fn(FnItem),
+    Struct(StructItem),
+    Enum(EnumItem),
+    Impl(ImplItem),
+    Extern(ExternItem),
+    Mod(ModItem),
+    Use(UseItem),
+}
+
+#[derive(Clone, Debug)]
+pub struct FnItem {
+    pub test: bool,
+    pub name: String,
+    pub generics: Vec<String>,
+    pub params: Vec<Param>,
+    pub ret: Option<Type>,
+    pub body: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    R,
+    W,
+    Own,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "r" => Some(Mode::R),
+            "w" => Some(Mode::W),
+            "own" => Some(Mode::Own),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub mode: Mode,
+    pub ty: Option<Type>,
+    pub is_self: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Type {
+    pub span: Span,
+    pub kind: TypeKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    Path(Path, Vec<Type>),
+    Bang(Box<Type>, Box<Type>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub span: Span,
+    pub segs: Vec<Seg>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Seg {
+    pub name: String,
+    pub tys: Vec<Type>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructItem {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumItem {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub variants: Vec<Variant>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<Type>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplItem {
+    pub ty: Type,
+    pub fns: Vec<FnItem>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternItem {
+    pub abi: String,
+    pub fns: Vec<FnItem>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModItem {
+    pub name: String,
+    pub items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct UseItem {
+    pub path: Path,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub span: Span,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Let {
+        mutable: bool,
+        name: String,
+        mode: Option<Mode>,
+        init: Expr,
+    },
+    Return(Expr),
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    If {
+        cond: Expr,
+        then: Block,
+        els: Option<Else>,
+    },
+    Assign {
+        place: Expr,
+        expr: Expr,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum Else {
+    Block(Block),
+    If(Box<Stmt>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub id: u32,
+    pub span: Span,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Path(Path),
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Field {
+        expr: Box<Expr>,
+        name: String,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: Type,
+    },
+    Try(Box<Expr>),
+    Struct {
+        path: Path,
+        fields: Vec<(String, Expr)>,
+    },
+    Match {
+        expr: Box<Expr>,
+        arms: Vec<Arm>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pat: Pat,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pat {
+    Wild(Span),
+    Lit(Expr),
+    Bind(String, Span),
+    Variant {
+        name: String,
+        fields: Vec<Pat>,
+        span: Span,
+    },
+}

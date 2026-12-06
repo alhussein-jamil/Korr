@@ -1,0 +1,12 @@
+[package]
+name = "korr-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
+korr-rt = { path = "../korr-rt" }

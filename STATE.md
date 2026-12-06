@@ -4,9 +4,9 @@ Updated: 2026-12-06
 
 ## Now
 
-- Phase: 1 green. Phase 2 not started.
+- Phase: 2 green. Phase 3 not started.
 - Branch: master.
-- Last green script: `scripts/verify_phase1.sh` (median 38.8%, 18 pairs, base vocab 248044).
+- Last green script: `scripts/verify_phase2.sh` (24 compiler tests, `korr test` 4ms, native e2e stdout `21`).
 
 ## Machine
 
@@ -18,13 +18,13 @@ Updated: 2026-12-06
 
 ## Next
 
-Phase 2: failing compiler tests, then parser, checker, Rust emit, Cranelift JIT, CLI. `scripts/verify_phase2.sh`.
+Phase 3: `syn` 2 Rust-to-Korr, 100-file smoke, Tier 1 filter, three JSONL sets plus held-out. `scripts/verify_phase3.sh`.
 
 ## Phase 1
 
 - Grammar: `spec/korr.ebnf` (offside, modes `r`/`w`/`own`, `T!E`, `@test`).
 - Types `int long uint ulong float` are one Qwen4 token; they lower to `i32 i64 u32 u64 f64`.
-- Median reduction 38.8%. Minimum pair 21.1% (`own` generics versus bare Rust by-value).
+- Tier 1 `korr test` on `examples/e2e` is 4ms in release. Tier 2 binary prints `21`.
 
 ## Decisions
 

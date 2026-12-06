@@ -1,0 +1,9 @@
+struct Point
+  x int
+  y int
+fn dist2(a r Point, b r Point) int
+  let dx = a.x-b.x
+  let dy = a.y-b.y
+  dx*dx+dy*dy
+fn bump(p w Point)
+  p.x=p.x+1
