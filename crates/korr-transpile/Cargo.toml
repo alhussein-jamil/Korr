@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 korr-compiler = { path = "../korr-compiler" }
 syn = { version = "2", features = ["full", "visit"] }
+
+[[bin]]
+name = "korr-dataset"
+path = "src/bin/korr-dataset.rs"

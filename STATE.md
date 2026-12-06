@@ -4,9 +4,9 @@ Updated: 2026-12-06
 
 ## Now
 
-- Phase: 2 green. Phase 3 not started.
+- Phase: 3 green. Phase 4 not started.
 - Branch: master.
-- Last green script: `scripts/verify_phase2.sh` (24 compiler tests, `korr test` 4ms, native e2e stdout `21`).
+- Last green script: `scripts/verify_phase3.sh` (100 registry files, 1 kept; train programs pass Tier 1; dataset bytes stable).
 
 ## Machine
 
@@ -18,7 +18,7 @@ Updated: 2026-12-06
 
 ## Next
 
-Phase 3: `syn` 2 Rust-to-Korr, 100-file smoke, Tier 1 filter, three JSONL sets plus held-out. `scripts/verify_phase3.sh`.
+Phase 4: 10-step Qwen4 attention QLoRA smoke with a VRAM cap. On OOM, pivot to the largest Qwen coder that finishes 10 steps. Export a GGUF LoRA.
 
 ## Phase 1
 
