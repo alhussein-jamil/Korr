@@ -1,0 +1,98 @@
+<p align="center">
+  <img src="assets/logo.svg" width="96" alt="Korr">
+</p>
+
+<h1 align="center">Korr</h1>
+
+<p align="center">A small, token-efficient language for agents. JIT-tested in milliseconds. Shipped as Rust.</p>
+
+<p align="center">
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-workflow-3E7C8C" alt="CI workflow"></a>
+  <img src="https://img.shields.io/badge/language-Korr-E0913A" alt="Language: Korr">
+  <img src="https://img.shields.io/badge/compiler-Rust-000000?logo=rust&logoColor=white" alt="Compiler: Rust">
+  <img src="https://img.shields.io/badge/license-MIT-7EB8C9" alt="License: MIT">
+</p>
+
+<p align="center">
+  <code style="color:#E0913A">copper</code> mark
+  &nbsp;·&nbsp;
+  <code style="color:#7EB8C9">teal</code> stem
+  &nbsp;·&nbsp;
+  ink on paper
+</p>
+
+## Syntax
+
+Indentation blocks, no braces or semicolons, explicit ownership modes (`r`, `w`, `own`), and compact `T!E` errors.
+
+```korr
+struct Point
+  x int
+  y int
+
+fn dist2(a r Point, b r Point) int
+  let dx = a.x-b.x
+  let dy = a.y-b.y
+  dx*dx+dy*dy
+
+fn bump(p w Point)
+  p.x=p.x+1
+```
+
+`r` is a shared loan, `w` is exclusive, and `own` moves. Call sites pass variables by name without `&` or `&mut`.
+
+## Errors
+
+```korr
+fn parse_byte(n r int) int!String
+  if n<0
+    return Err("neg")
+  if n>255
+    return Err("big")
+  Ok(n)
+
+fn next_byte(n r int) int!String
+  let v = parse_byte(n)?
+  Ok(v+1)
+```
+
+## Test
+
+```korr
+@test
+fn checks()
+  assert(next_byte(2)==Ok(3))
+```
+
+## Compile
+
+`korr check <path|->` parses, typechecks, and mode-checks a file, project directory, or stdin (`-`), printing compact JSON diagnostics without invoking `rustc`.
+
+`korr test <path>` compiles `@test` functions in-process via Cranelift JIT (`cranelift-jit` + `korr-rt`) for a millisecond edit-test loop.
+
+`korr run <path> [args]` compiles and runs a Korr program directly.
+
+`korr build --release <path>` lowers deterministically to Rust + `Cargo.toml` and builds an optimized native binary via LLVM/LTO.
+
+`korr fmt <path>` normalizes indentation and whitespace in place. `korr fmt --check <path>` exits non-zero when a file would change and does not write a file that still fails to parse. `korr --version` prints the version. `korr --spec` prints the compact language card for agents.
+
+Grammar: [`spec/korr.ebnf`](spec/korr.ebnf). Benchmarks: `scripts/bench.sh`, `scripts/token_bench.py`.
+
+## Use it
+
+```sh
+cargo install --path crates/korr-cli
+./editors/install.sh
+korr --version
+korr --spec
+korr check examples/e2e
+korr check - < examples/e2e/main.kr
+korr test examples/e2e
+korr run examples/e2e
+korr fmt --check examples/e2e
+korr build --release examples/e2e
+./scripts/verify.sh
+./scripts/bench.sh
+```
+
+Reload the editor after `editors/install.sh`. `.kr` files get the Korr icon, syntax highlighting, and live diagnostics.

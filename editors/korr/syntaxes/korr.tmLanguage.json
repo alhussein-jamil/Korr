@@ -26,11 +26,11 @@
       "name": "keyword.control.test.korr"
     },
     "keyword": {
-      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|while|for|in|match|return|break|continue|as|self|true|false|r|w|own)\\b",
+      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|int|long|uint|ulong|float|String|Vec)\\b",
+      "match": "\\b(bool|int|long|uint|ulong|float|String|Vec|Option|HashMap|Result|Error)\\b",
       "name": "support.type.korr"
     },
     "number": {
@@ -38,7 +38,7 @@
       "name": "constant.numeric.korr"
     },
     "operator": {
-      "match": "==|!=|<=|>=|&&|\\|\\||->|=>|::|\\.\\.|[!+\\-*/%<>=?:]",
+      "match": "\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||->|=>|::|\\.\\.=|\\.\\.|[!+\\-*/%<>=?:|]",
       "name": "keyword.operator.korr"
     }
   }

@@ -1,14 +1,26 @@
 {
   "name": "korr",
   "displayName": "Korr",
-  "description": "Language support and file icon for Korr (.kr).",
+  "description": "Syntax coloring, diagnostics, and the file icon for Korr (.kr).",
   "version": "0.1.0",
   "publisher": "korr",
   "engines": {
     "vscode": "^1.80.0"
   },
-  "categories": ["Programming Languages"],
+  "categories": ["Programming Languages", "Linters"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:korr"],
   "contributes": {
+    "configuration": {
+      "title": "Korr",
+      "properties": {
+        "korr.compiler": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the korr binary. Empty uses target/release/korr, then target/debug/korr, then PATH."
+        }
+      }
+    },
     "languages": [
       {
         "id": "korr",
