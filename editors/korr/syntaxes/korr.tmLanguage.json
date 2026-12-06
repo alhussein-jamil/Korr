@@ -19,7 +19,11 @@
       "name": "string.quoted.double.korr",
       "begin": "\"",
       "end": "\"",
-      "patterns": [{ "match": "\\\\.", "name": "constant.character.escape.korr" }]
+      "patterns": [
+        { "match": "\\\\.", "name": "constant.character.escape.korr" },
+        { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.korr" },
+        { "match": "\\{[^{}\"]*\\}", "name": "meta.interpolation.korr" }
+      ]
     },
     "test": {
       "match": "@test\\b",
@@ -30,7 +34,7 @@
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|int|long|uint|ulong|float|String|Vec|Option|HashMap|Result|Error)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error)\\b",
       "name": "support.type.korr"
     },
     "number": {
@@ -38,7 +42,7 @@
       "name": "constant.numeric.korr"
     },
     "operator": {
-      "match": "\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||->|=>|::|\\.\\.=|\\.\\.|[!+\\-*/%<>=?:|]",
+      "match": "<<|>>|\\^|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||->|=>|::|\\.\\.=|\\.\\.|[!+\\-*/%<>=?:|]",
       "name": "keyword.operator.korr"
     }
   }

@@ -1,19 +1,25 @@
 (* Korr (.kr). Context-free after the lexer inserts INDENT and DEDENT.
    Canonical layout is offside with 2-space indentation blocks (no braces, no semicolons; tabs are rejected).
    Modes r, w, and own are ordinary identifiers checked in mode position.
-   Primitive type names: bool, int, long, uint, ulong, float, String.
-   int/long/uint/ulong/float lower to i32/i64/u32/u64/f64.
-   Built-in generic & error types: Vec<T>, HashMap<K, V>, Option<T>, Result<T, E>,
-   T!E (lowers to Result<T, E>), Error (String), and pair types (A, B).
+   Primitive type names: bool, byte, int, long, uint, ulong, float, String.
+   byte/int/long/uint/ulong/float lower to u8/i32/i64/u32/u64/f64.
+   Built-in generic and error types: Vec<T>, HashMap<K, V>, HashSet<T>, Option<T>,
+   Result<T, E>, Json, T!E (lowers to Result<T, E>), Error (String), pair types (A, B),
+   and function types fn(T, ...) R.
    Recursive enum variant fields are auto-boxed during lowering.
    r on a Copy type is pass-by-value. r on other types is a shared loan.
    w is an exclusive loan. own is a move. Absence of a mode on let means own.
    There is no borrow syntax (& or &mut) at call sites: the callee mode decides.
-   Prelude & stdlib: vararg print/println/eprintln(a, b, ...), to_string, arg,
-   read_string, write_string, read_line, words, keys, exit, assert, assert_eq;
-   methods on String, Vec, HashMap, Option, T!E/Result, iterators (.iter, .map,
-   .filter, .sum, .count, .collect, .any, .all, .enumerate, .zip, .fold, .rev),
-   and numerics (abs, min, max, pow).
+   & is not an operator. bit_and, bit_or, and bit_not are calls. <<, >>, and ^ are operators.
+   Prelude and stdlib: print/println/eprintln, to_string, arg, args, env, read_string,
+   write_string, read_line, read_bytes, write_bytes, exists, list_dir, mkdir, time_ms,
+   words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not,
+   json_parse (Json!Error), json_stringify (String);
+   methods on String, Vec (sort_by takes fn(T, T) int), HashMap, HashSet
+   (insert, remove, contains, len, is_empty, iter), Option, T!E/Result, Json
+   (get, at, as_str, as_int, as_float, as_bool, is_null, len), iterators
+   (.iter, .map, .filter, .sum, .count, .collect, .any, .all, .enumerate, .zip,
+   .fold, .rev), and numerics (abs, min, max, pow).
 *)
 
 program       = { item } ;
@@ -46,8 +52,10 @@ use_item      = "use" , path ;
 
 type_params   = "<" , ident , { "," , ident } , ">" ;
 type          = primary_type , [ "!" , primary_type ] ;
-primary_type  = "(" , type , "," , type , ")"
+primary_type  = fn_type
+              | "(" , type , "," , type , ")"
               | path ;
+fn_type       = "fn" , "(" , [ type , { "," , type } , [ "," ] ] , ")" , type ;
 type_args     = "<" , type , { "," , type } , ">" ;
 path          = seg , { "::" , seg } ;
 seg           = ident , [ type_args ] ;
@@ -79,7 +87,9 @@ expr          = range_expr ;
 range_expr    = or_expr , [ ( ".." | "..=" ) , or_expr ] ;
 or_expr       = and_expr , { "||" , and_expr } ;
 and_expr      = cmp_expr , { "&&" , cmp_expr } ;
-cmp_expr      = add_expr , { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) , add_expr } ;
+cmp_expr      = xor_expr , { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) , xor_expr } ;
+xor_expr      = shift_expr , { "^" , shift_expr } ;
+shift_expr    = add_expr , { ( "<<" | ">>" ) , add_expr } ;
 add_expr      = mul_expr , { ( "+" | "-" ) , mul_expr } ;
 mul_expr      = unary , { ( "*" | "/" | "%" ) , unary } ;
 unary         = ( "-" | "!" ) , unary
@@ -101,17 +111,20 @@ closure_param = ident , [ type ] ;
 struct_lit    = "{" , [ field_init , { "," , field_init } , [ "," ] ] , "}" ;
 field_init    = ident , ":" , expr ;
 match_expr    = "match" , expr , INDENT , arm , { arm } , DEDENT ;
-arm           = pattern , "=>" , expr ;
+arm           = pattern , [ "if" , expr ] , "=>" , ( block | expr ) ;
 pattern       = "_"
               | literal
               | pair_pat
               | ident , [ "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" ] ;
 pair_pat      = "(" , pattern , "," , pattern , ")" ;
 
+(* string: "..." on one line. Escapes: \n \" \\. {{ and }} are braces.
+   { expr } interpolates when the hole parses as one expr; otherwise the braces and text stay literal. *)
 literal       = int_lit | float_lit | string | "true" | "false" ;
 ident         = letter , { letter | digit | "_" } ;
 
 (* INDENT and DEDENT are lexer tokens. Newlines inside (), [], or {} do not change indent.
    A greater column than the current block opens one INDENT. A smaller column emits
    one DEDENT per closed block. Blank lines and // comments are ignored.
-   Semicolons are optional separators and are not part of the canonical form. *)
+   Semicolons are optional separators and are not part of the canonical form.
+   ">>" is one token: a shift, or two closing ">" in type arguments. *)

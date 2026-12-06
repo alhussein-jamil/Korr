@@ -41,6 +41,14 @@ fn bump(p w Point)
 
 `r` is a shared loan, `w` is exclusive, and `own` moves. Call sites pass variables by name without `&` or `&mut`.
 
+`byte` lowers to `u8`. Cast with `as`. `<<` and `>>` shift, `^` is xor, and `bit_and`, `bit_or`, and `bit_not` are calls.
+
+`"hello {name}"` interpolates an expression. `{{` and `}}` are literal braces. A `{...}` that is not an expression stays text.
+
+`HashSet<T>` has `insert`, `remove`, `contains`, `len`, `is_empty`, and `iter`. `json_parse` returns `Json!Error`; `json_stringify` returns `String`. Json values use `get`, `at`, `as_str`, `as_int`, `as_float`, `as_bool`, `is_null`, and `len`.
+
+`fn(int) int` is a function type. `xs.sort_by(cmp)` takes `fn(T, T) int`. A match arm may be `Pat if cond => expr`, or an indented block after `=>`.
+
 ## Errors
 
 ```korr
