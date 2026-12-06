@@ -9,15 +9,131 @@ use std::mem::transmute;
 use cranelift::codegen::ir::MemFlagsData;
 use cranelift::prelude::*;
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
-use crate::ast::{self, BinOp, Else, Expr, ExprKind, Pat, Stmt, StmtKind, UnOp};
+use crate::ast::{
+    self, AssignOp, BinOp, Block as AstBlock, Else, Expr, ExprKind, Pat, Stmt, StmtKind, UnOp,
+};
 use crate::check::{apply, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
 
-pub fn run_tests(ck: &Checked) -> Result<(), String> {
+fn supports_jit(ck: &Checked) -> bool {
+    for f in &ck.index.funcs {
+        if let Some(body) = &f.body {
+            if !block_jit_ok(ck, body) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn block_jit_ok(ck: &Checked, b: &AstBlock) -> bool {
+    b.stmts.iter().all(|s| stmt_jit_ok(ck, s))
+}
+
+fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_)) && expr_jit_ok(ck, init),
+        StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
+        StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
+        StmtKind::For {
+            start, end, body, ..
+        } => expr_jit_ok(ck, start) && expr_jit_ok(ck, end) && block_jit_ok(ck, body),
+        StmtKind::ForIn { .. } => false,
+        StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::If { cond, then, els } => {
+            expr_jit_ok(ck, cond)
+                && block_jit_ok(ck, then)
+                && match els {
+                    None => true,
+                    Some(Else::Block(b)) => block_jit_ok(ck, b),
+                    Some(Else::If(inner)) => stmt_jit_ok(ck, inner),
+                }
+        }
+        StmtKind::Assign { place, expr, .. } => expr_jit_ok(ck, place) && expr_jit_ok(ck, expr),
+    }
+}
+
+fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
+    if let Some(ty) = ck.exprs.get(&e.id) {
+        if matches!(
+            ty,
+            Ty::Tuple(_, _) | Ty::Iter(_) | Ty::Closure { .. } | Ty::Infer
+        ) {
+            return false;
+        }
+        if let Ty::Named { path, .. } = ty {
+            if matches!(path.last().map(String::as_str), Some("HashMap" | "Option")) {
+                return false;
+            }
+        }
+    }
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_) => true,
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr) => {
+            expr_jit_ok(ck, expr)
+        }
+        ExprKind::Binary { left, right, .. } => expr_jit_ok(ck, left) && expr_jit_ok(ck, right),
+        ExprKind::Field { expr, .. } => expr_jit_ok(ck, expr),
+        ExprKind::Index { expr, index } => expr_jit_ok(ck, expr) && expr_jit_ok(ck, index),
+        ExprKind::Struct { fields, .. } => fields.iter().all(|(_, v)| expr_jit_ok(ck, v)),
+        ExprKind::Match { expr, arms } => {
+            expr_jit_ok(ck, expr) && arms.iter().all(|a| expr_jit_ok(ck, &a.expr))
+        }
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Path(p) = &callee.kind {
+                if p.segs.len() == 1
+                    && matches!(
+                        p.segs[0].name.as_str(),
+                        "assert_eq"
+                            | "println"
+                            | "eprintln"
+                            | "arg"
+                            | "read_string"
+                            | "write_string"
+                            | "read_line"
+                            | "words"
+                            | "keys"
+                            | "to_string"
+                            | "exit"
+                    )
+                {
+                    return false;
+                }
+            }
+            if let ExprKind::Field { expr, name } = &callee.kind {
+                if matches!(ck.exprs.get(&expr.id), Some(Ty::String)) {
+                    return false;
+                }
+                if matches!(ck.exprs.get(&expr.id), Some(Ty::Vec(_)))
+                    && !matches!(name.as_str(), "push" | "len" | "get")
+                {
+                    return false;
+                }
+            }
+            expr_jit_ok(ck, callee) && args.iter().all(|a| expr_jit_ok(ck, a))
+        }
+        ExprKind::If(_)
+        | ExprKind::Closure { .. }
+        | ExprKind::Tuple(_, _)
+        | ExprKind::List(_)
+        | ExprKind::Repeat { .. }
+        | ExprKind::Let { .. }
+        | ExprKind::Range { .. } => false,
+    }
+}
+
+pub(crate) fn run_tests(ck: &Checked) -> Result<(), String> {
     if !ck.errors.is_empty() {
         return Err(to_json(&ck.errors));
+    }
+    if !supports_jit(ck) {
+        return Err("JIT_FALLBACK".into());
     }
     let mut flag_builder = settings::builder();
     flag_builder
@@ -50,7 +166,15 @@ pub fn run_tests(ck: &Checked) -> Result<(), String> {
         ids.insert(job.key.clone(), id);
     }
     for job in &jobs {
-        define_job(&mut module, &mut ctx, &mut func_ctx, ck, job, &ids, &imports)?;
+        define_job(
+            &mut module,
+            &mut ctx,
+            &mut func_ctx,
+            ck,
+            job,
+            &ids,
+            &imports,
+        )?;
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
@@ -78,12 +202,18 @@ fn is_method(ck: &Checked, func: &FuncInfo) -> bool {
     let Some(parent) = func.path.get(func.path.len().wrapping_sub(2)) else {
         return false;
     };
-    ck.index.structs.iter().any(|s| s.path.last() == Some(parent))
+    ck.index
+        .structs
+        .iter()
+        .any(|s| s.path.last() == Some(parent))
         || ck.index.enums.iter().any(|e| e.path.last() == Some(parent))
 }
 
 fn job_key(func: &FuncInfo, subst: &HashMap<String, Ty>) -> String {
-    let mut parts: Vec<_> = subst.iter().map(|(k, v)| format!("{k}={}", v.korr())).collect();
+    let mut parts: Vec<_> = subst
+        .iter()
+        .map(|(k, v)| format!("{k}={}", v.korr()))
+        .collect();
     parts.sort();
     format!("{}[{}]", func.path.join("::"), parts.join(","))
 }
@@ -93,7 +223,12 @@ fn discover(ck: &Checked, func: &FuncInfo, subst: &HashMap<String, Ty>, jobs: &m
     if jobs.iter().any(|j| j.key == key) {
         return;
     }
-    let idx = ck.index.funcs.iter().position(|f| f.path == func.path).unwrap();
+    let idx = ck
+        .index
+        .funcs
+        .iter()
+        .position(|f| f.path == func.path)
+        .unwrap();
     jobs.push(Job {
         key,
         func: idx,
@@ -109,13 +244,23 @@ fn discover(ck: &Checked, func: &FuncInfo, subst: &HashMap<String, Ty>, jobs: &m
     }
 }
 
-fn walk_block(ck: &Checked, b: &ast::Block, subst: &HashMap<String, Ty>, out: &mut Vec<(usize, HashMap<String, Ty>)>) {
+fn walk_block(
+    ck: &Checked,
+    b: &ast::Block,
+    subst: &HashMap<String, Ty>,
+    out: &mut Vec<(usize, HashMap<String, Ty>)>,
+) {
     for s in &b.stmts {
         walk_stmt(ck, s, subst, out);
     }
 }
 
-fn walk_stmt(ck: &Checked, s: &Stmt, subst: &HashMap<String, Ty>, out: &mut Vec<(usize, HashMap<String, Ty>)>) {
+fn walk_stmt(
+    ck: &Checked,
+    s: &Stmt,
+    subst: &HashMap<String, Ty>,
+    out: &mut Vec<(usize, HashMap<String, Ty>)>,
+) {
     match &s.kind {
         StmtKind::Let { init, .. } => walk_expr(ck, init, subst, out),
         StmtKind::Return(e) | StmtKind::Expr(e) => walk_expr(ck, e, subst, out),
@@ -123,7 +268,9 @@ fn walk_stmt(ck: &Checked, s: &Stmt, subst: &HashMap<String, Ty>, out: &mut Vec<
             walk_expr(ck, cond, subst, out);
             walk_block(ck, body, subst, out);
         }
-        StmtKind::For { start, end, body, .. } => {
+        StmtKind::For {
+            start, end, body, ..
+        } => {
             walk_expr(ck, start, subst, out);
             walk_expr(ck, end, subst, out);
             walk_block(ck, body, subst, out);
@@ -138,14 +285,23 @@ fn walk_stmt(ck: &Checked, s: &Stmt, subst: &HashMap<String, Ty>, out: &mut Vec<
                 None => {}
             }
         }
-        StmtKind::Assign { place, expr } => {
+        StmtKind::Assign { place, expr, .. } => {
             walk_expr(ck, place, subst, out);
             walk_expr(ck, expr, subst, out);
+        }
+        StmtKind::ForIn { iter, body, .. } => {
+            walk_expr(ck, iter, subst, out);
+            walk_block(ck, body, subst, out);
         }
     }
 }
 
-fn walk_expr(ck: &Checked, e: &Expr, subst: &HashMap<String, Ty>, out: &mut Vec<(usize, HashMap<String, Ty>)>) {
+fn walk_expr(
+    ck: &Checked,
+    e: &Expr,
+    subst: &HashMap<String, Ty>,
+    out: &mut Vec<(usize, HashMap<String, Ty>)>,
+) {
     match &e.kind {
         ExprKind::Call { callee, args } => {
             if let Some((id, sub)) = call_target(ck, callee, args, subst) {
@@ -156,7 +312,10 @@ fn walk_expr(ck: &Checked, e: &Expr, subst: &HashMap<String, Ty>, out: &mut Vec<
                 walk_expr(ck, a, subst, out);
             }
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Field { expr, .. } | ExprKind::Cast { expr, .. } => {
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Try(expr)
+        | ExprKind::Field { expr, .. }
+        | ExprKind::Cast { expr, .. } => {
             walk_expr(ck, expr, subst, out);
         }
         ExprKind::Index { expr, index } => {
@@ -195,7 +354,10 @@ fn call_target(
         return None;
     }
     let name = &path.segs[0].name;
-    if matches!(name.as_str(), "assert" | "print" | "Ok" | "Err" | "Some" | "None") {
+    if matches!(
+        name.as_str(),
+        "assert" | "print" | "Ok" | "Err" | "Some" | "None"
+    ) {
         return None;
     }
     let func = ck.index.funcs.iter().find(|f| {
@@ -270,7 +432,13 @@ fn define_job(
             locals,
             loops: Vec::new(),
         };
-        let tail = gen_block(module, &mut bcx, &mut env, func.body.as_ref().unwrap(), !matches!(func.ret, Ty::Unit));
+        let tail = gen_block(
+            module,
+            &mut bcx,
+            &mut env,
+            func.body.as_ref().unwrap(),
+            !matches!(func.ret, Ty::Unit),
+        );
         if !terminated(&bcx) {
             match tail {
                 Some(v) => {
@@ -308,7 +476,7 @@ fn gen_block(
     let last = block.stmts.len().saturating_sub(1);
     let mut tail = None;
     for (i, stmt) in block.stmts.iter().enumerate() {
-        if terminated(&bcx) {
+        if terminated(bcx) {
             break;
         }
         tail = gen_stmt(module, bcx, env, stmt, value && i == last);
@@ -324,12 +492,14 @@ fn gen_stmt(
     tail: bool,
 ) -> Option<Value> {
     match &stmt.kind {
-        StmtKind::Let { name, init, .. } => {
-            let ty = expr_ty(env, init);
-            let var = bcx.declare_var(cl_ty(&ty));
-            let v = gen_expr(module, bcx, env, init);
-            bcx.def_var(var, v);
-            env.locals.insert(name.clone(), var);
+        StmtKind::Let { pat, init, .. } => {
+            if let Pat::Bind(name) = pat {
+                let ty = expr_ty(env, init);
+                let var = bcx.declare_var(cl_ty(&ty));
+                let v = gen_expr(module, bcx, env, init);
+                bcx.def_var(var, v);
+                env.locals.insert(name.clone(), var);
+            }
             None
         }
         StmtKind::Return(e) => {
@@ -341,11 +511,36 @@ fn gen_stmt(
             }
             None
         }
-        StmtKind::Assign { place, expr } => {
-            let v = gen_expr(module, bcx, env, expr);
+        StmtKind::Assign { place, op, expr } => {
+            let rhs = gen_expr(module, bcx, env, expr);
+            let ty = expr_ty(env, place);
+            let v = match op {
+                AssignOp::Eq => rhs,
+                AssignOp::Add => {
+                    let cur = gen_expr(module, bcx, env, place);
+                    num_bin(module, bcx, env, BinOp::Add, cur, rhs, &ty)
+                }
+                AssignOp::Sub => {
+                    let cur = gen_expr(module, bcx, env, place);
+                    num_bin(module, bcx, env, BinOp::Sub, cur, rhs, &ty)
+                }
+                AssignOp::Mul => {
+                    let cur = gen_expr(module, bcx, env, place);
+                    num_bin(module, bcx, env, BinOp::Mul, cur, rhs, &ty)
+                }
+                AssignOp::Div => {
+                    let cur = gen_expr(module, bcx, env, place);
+                    num_bin(module, bcx, env, BinOp::Div, cur, rhs, &ty)
+                }
+                AssignOp::Rem => {
+                    let cur = gen_expr(module, bcx, env, place);
+                    num_bin(module, bcx, env, BinOp::Rem, cur, rhs, &ty)
+                }
+            };
             gen_store(module, bcx, env, place, v);
             None
         }
+        StmtKind::ForIn { .. } => None,
         StmtKind::Break => {
             if let Some((_, exit_bb)) = env.loops.last().copied() {
                 bcx.ins().jump(exit_bb, &[]);
@@ -358,7 +553,13 @@ fn gen_stmt(
             }
             None
         }
-        StmtKind::For { name, start, end, body } => {
+        StmtKind::For {
+            name,
+            start,
+            end,
+            inclusive,
+            body,
+        } => {
             let s = gen_expr(module, bcx, env, start);
             let end_v = gen_expr(module, bcx, env, end);
             let var = bcx.declare_var(types::I64);
@@ -371,14 +572,19 @@ fn gen_stmt(
             bcx.ins().jump(header, &[]);
             bcx.switch_to_block(header);
             let iv = bcx.use_var(var);
-            let flag = cmp_i(bcx, IntCC::SignedLessThan, iv, end_v);
+            let cc = if *inclusive {
+                IntCC::SignedLessThanOrEqual
+            } else {
+                IntCC::SignedLessThan
+            };
+            let flag = cmp_i(bcx, cc, iv, end_v);
             let cond = truth(bcx, flag);
             bcx.ins().brif(cond, body_bb, &[], exit_bb, &[]);
             bcx.switch_to_block(body_bb);
             env.loops.push((step, exit_bb));
             let _ = gen_block(module, bcx, env, body, false);
             env.loops.pop();
-            if !terminated(&bcx) {
+            if !terminated(bcx) {
                 bcx.ins().jump(step, &[]);
             }
             bcx.switch_to_block(step);
@@ -403,7 +609,7 @@ fn gen_stmt(
             env.loops.push((header, exit_bb));
             let _ = gen_block(module, bcx, env, body, false);
             env.loops.pop();
-            if !terminated(&bcx) {
+            if !terminated(bcx) {
                 bcx.ins().jump(header, &[]);
             }
             bcx.switch_to_block(exit_bb);
@@ -418,7 +624,7 @@ fn gen_stmt(
             bcx.ins().brif(c, then_bb, &[], else_bb, &[]);
             bcx.switch_to_block(then_bb);
             let tval = gen_block(module, bcx, env, then, tail);
-            if !terminated(&bcx) {
+            if !terminated(bcx) {
                 bcx.ins().jump(join, &[]);
             }
             bcx.switch_to_block(else_bb);
@@ -427,7 +633,7 @@ fn gen_stmt(
                 Some(Else::If(s)) => gen_stmt(module, bcx, env, s, tail),
                 None => None,
             };
-            if !terminated(&bcx) {
+            if !terminated(bcx) {
                 bcx.ins().jump(join, &[]);
             }
             bcx.switch_to_block(join);
@@ -448,7 +654,13 @@ fn gen_stmt(
     }
 }
 
-fn gen_store(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, place: &Expr, val: Value) {
+fn gen_store(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    place: &Expr,
+    val: Value,
+) {
     match &place.kind {
         ExprKind::Path(p) if p.segs.len() == 1 => {
             let var = env.locals[&p.segs[0].name];
@@ -496,9 +708,11 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         ExprKind::Unary { op, expr } => {
             let v = gen_expr(module, bcx, env, expr);
             match op {
+                UnOp::Neg if matches!(expr_ty(env, expr), Ty::Float) => bcx.ins().fneg(v),
                 UnOp::Neg => {
                     let z = bcx.ins().iconst(types::I64, 0);
-                    bcx.ins().isub(z, v)
+                    let wide = bcx.ins().isub(z, v);
+                    fit_int(bcx, wide, &expr_ty(env, expr))
                 }
                 UnOp::Not => {
                     let one = bcx.ins().iconst(types::I64, 1);
@@ -507,9 +721,11 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             }
         }
         ExprKind::Binary { op, left, right } => {
+            let lty = expr_ty(env, left);
+            let rty = expr_ty(env, right);
             let l = gen_expr(module, bcx, env, left);
             let r = gen_expr(module, bcx, env, right);
-            gen_bin(bcx, *op, l, r)
+            gen_bin(module, bcx, env, *op, l, r, (&lty, &rty))
         }
         ExprKind::Call { callee, args } => gen_call(module, bcx, env, callee, args, e),
         ExprKind::Index { expr, index } => {
@@ -520,7 +736,8 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         ExprKind::Field { expr, name } => {
             let base = gen_expr(module, bcx, env, expr);
             let offset = field_offset(env, expr, name);
-            bcx.ins().load(types::I64, MemFlagsData::trusted(), base, offset)
+            bcx.ins()
+                .load(types::I64, MemFlagsData::trusted(), base, offset)
         }
         ExprKind::Cast { expr, .. } => gen_expr(module, bcx, env, expr),
         ExprKind::Try(inner) => {
@@ -541,23 +758,56 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let ptr = call_import(module, bcx, env, "korr_alloc", &[size_v]);
             for (i, (_, v)) in fields.iter().enumerate() {
                 let val = gen_expr(module, bcx, env, v);
-                bcx.ins().store(MemFlagsData::trusted(), val, ptr, (i * 8) as i32);
+                bcx.ins()
+                    .store(MemFlagsData::trusted(), val, ptr, (i * 8) as i32);
             }
             ptr
         }
         ExprKind::Match { expr, arms } => gen_match(module, bcx, env, expr, arms),
+        ExprKind::If(_)
+        | ExprKind::Closure { .. }
+        | ExprKind::Tuple(_, _)
+        | ExprKind::List(_)
+        | ExprKind::Repeat { .. }
+        | ExprKind::Let { .. }
+        | ExprKind::Range { .. } => bcx.ins().iconst(types::I64, 0),
         ExprKind::Path(_) => bcx.ins().iconst(types::I64, 0),
     }
 }
 
-fn gen_bin(bcx: &mut FunctionBuilder, op: BinOp, l: Value, r: Value) -> Value {
+fn gen_bin(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    op: BinOp,
+    l: Value,
+    r: Value,
+    tys: (&Ty, &Ty),
+) -> Value {
+    let (lty, rty) = tys;
+    let float = matches!(lty, Ty::Float) || matches!(rty, Ty::Float);
+    if matches!(
+        op,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+    ) {
+        if float {
+            return num_bin(module, bcx, env, op, l, r, &Ty::Float);
+        }
+        return num_bin(module, bcx, env, op, l, r, lty);
+    }
+    if float {
+        return match op {
+            BinOp::Eq => cmp_f(bcx, FloatCC::Equal, l, r),
+            BinOp::Ne => cmp_f(bcx, FloatCC::NotEqual, l, r),
+            BinOp::Lt => cmp_f(bcx, FloatCC::LessThan, l, r),
+            BinOp::Gt => cmp_f(bcx, FloatCC::GreaterThan, l, r),
+            BinOp::Le => cmp_f(bcx, FloatCC::LessThanOrEqual, l, r),
+            BinOp::Ge => cmp_f(bcx, FloatCC::GreaterThanOrEqual, l, r),
+            _ => bcx.ins().iconst(types::I64, 0),
+        };
+    }
     let ins = bcx.ins();
     match op {
-        BinOp::Add => ins.iadd(l, r),
-        BinOp::Sub => ins.isub(l, r),
-        BinOp::Mul => ins.imul(l, r),
-        BinOp::Div => ins.sdiv(l, r),
-        BinOp::Rem => ins.srem(l, r),
         BinOp::Eq => cmp_i(bcx, IntCC::Equal, l, r),
         BinOp::Ne => cmp_i(bcx, IntCC::NotEqual, l, r),
         BinOp::Lt => cmp_i(bcx, IntCC::SignedLessThan, l, r),
@@ -566,11 +816,108 @@ fn gen_bin(bcx: &mut FunctionBuilder, op: BinOp, l: Value, r: Value) -> Value {
         BinOp::Ge => cmp_i(bcx, IntCC::SignedGreaterThanOrEqual, l, r),
         BinOp::And => ins.band(l, r),
         BinOp::Or => ins.bor(l, r),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => ins.iconst(types::I64, 0),
     }
+}
+
+fn fit_int(bcx: &mut FunctionBuilder, v: Value, ty: &Ty) -> Value {
+    match ty {
+        Ty::Int => {
+            let sh = bcx.ins().iconst(types::I64, 32);
+            let wide = bcx.ins().ishl(v, sh);
+            bcx.ins().sshr(wide, sh)
+        }
+        Ty::Uint => {
+            let mask = bcx.ins().iconst(types::I64, 0xffff_ffff);
+            bcx.ins().band(v, mask)
+        }
+        _ => v,
+    }
+}
+
+fn num_bin(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    op: BinOp,
+    l: Value,
+    r: Value,
+    ty: &Ty,
+) -> Value {
+    if matches!(ty, Ty::Float) {
+        let ins = bcx.ins();
+        return match op {
+            BinOp::Add => ins.fadd(l, r),
+            BinOp::Sub => ins.fsub(l, r),
+            BinOp::Mul => ins.fmul(l, r),
+            BinOp::Div => ins.fdiv(l, r),
+            BinOp::Rem => call_import(module, bcx, env, "korr_frem", &[l, r]),
+            _ => ins.f64const(0.0),
+        };
+    }
+    let wide = match op {
+        BinOp::Add => bcx.ins().iadd(l, r),
+        BinOp::Sub => bcx.ins().isub(l, r),
+        BinOp::Mul => bcx.ins().imul(l, r),
+        BinOp::Div => idiv(module, bcx, env, l, r, false),
+        BinOp::Rem => idiv(module, bcx, env, l, r, true),
+        _ => bcx.ins().iconst(types::I64, 0),
+    };
+    fit_int(bcx, wide, ty)
+}
+
+fn idiv(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    l: Value,
+    r: Value,
+    rem: bool,
+) -> Value {
+    let zero = bcx.ins().iconst(types::I64, 0);
+    let neg1 = bcx.ins().iconst(types::I64, -1);
+    let minv = bcx.ins().iconst(types::I64, i64::MIN);
+    let is_zero = bcx.ins().icmp(IntCC::Equal, r, zero);
+    let is_min = bcx.ins().icmp(IntCC::Equal, l, minv);
+    let is_neg1 = bcx.ins().icmp(IntCC::Equal, r, neg1);
+    let is_ovf = bcx.ins().band(is_min, is_neg1);
+    let zero_bb = bcx.create_block();
+    let check_bb = bcx.create_block();
+    let ovf_bb = bcx.create_block();
+    let ok_bb = bcx.create_block();
+    let join = bcx.create_block();
+    let out = bcx.declare_var(types::I64);
+    bcx.ins().brif(is_zero, zero_bb, &[], check_bb, &[]);
+    bcx.switch_to_block(zero_bb);
+    call_import(module, bcx, env, "korr_div_zero", &[]);
+    let zero_b = bcx.ins().iconst(types::I64, 0);
+    bcx.def_var(out, zero_b);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(check_bb);
+    bcx.ins().brif(is_ovf, ovf_bb, &[], ok_bb, &[]);
+    bcx.switch_to_block(ovf_bb);
+    let wrapped = if rem { zero } else { minv };
+    bcx.def_var(out, wrapped);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(ok_bb);
+    let q = if rem {
+        bcx.ins().srem(l, r)
+    } else {
+        bcx.ins().sdiv(l, r)
+    };
+    bcx.def_var(out, q);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(join);
+    bcx.use_var(out)
 }
 
 fn cmp_i(bcx: &mut FunctionBuilder, cc: IntCC, l: Value, r: Value) -> Value {
     let c = bcx.ins().icmp(cc, l, r);
+    bcx.ins().uextend(types::I64, c)
+}
+
+fn cmp_f(bcx: &mut FunctionBuilder, cc: FloatCC, l: Value, r: Value) -> Value {
+    let c = bcx.ins().fcmp(cc, l, r);
     bcx.ins().uextend(types::I64, c)
 }
 
@@ -613,24 +960,35 @@ fn gen_call(
             let ty = expr_ty(env, &args[0]);
             if matches!(ty, Ty::String) {
                 call_import(module, bcx, env, "korr_print_str", &[v]);
+            } else if matches!(ty, Ty::Float) {
+                call_import(module, bcx, env, "korr_print_f64", &[v]);
             } else {
                 call_import(module, bcx, env, "korr_print_i64", &[v]);
             }
             return bcx.ins().iconst(types::I64, 0);
         }
         if p.segs.len() == 1 && (p.segs[0].name == "Ok" || p.segs[0].name == "Err") {
-            return pack_tag(module, bcx, env, if p.segs[0].name == "Ok" { 0 } else { 1 }, &args[0]);
+            return pack_tag(
+                module,
+                bcx,
+                env,
+                if p.segs[0].name == "Ok" { 0 } else { 1 },
+                &args[0],
+            );
         }
         if p.segs.len() == 1 && p.segs[0].name == "Some" {
             return pack_tag(module, bcx, env, variant_tag(env, "Some"), &args[0]);
         }
-        if p.segs.first().map(|s| s.name.as_str()) == Some("Vec") && p.segs.last().map(|s| s.name.as_str()) == Some("new") {
+        if p.segs.first().map(|s| s.name.as_str()) == Some("Vec")
+            && p.segs.last().map(|s| s.name.as_str()) == Some("new")
+        {
             let eight = bcx.ins().iconst(types::I64, 8);
             return call_import(module, bcx, env, "korr_vec_new", &[eight]);
         }
         let name = &p.segs[0].name;
         if let Some(func) = env.ck.index.funcs.iter().find(|f| {
-            f.abi.as_deref() == Some("C") && f.path.last().map(String::as_str) == Some(name.as_str())
+            f.abi.as_deref() == Some("C")
+                && f.path.last().map(String::as_str) == Some(name.as_str())
         }) {
             let fname = func.path.last().unwrap().clone();
             let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
@@ -666,7 +1024,13 @@ fn gen_call(
     bcx.ins().iconst(types::I64, 0)
 }
 
-fn pack_tag(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, tag: i64, payload: &Expr) -> Value {
+fn pack_tag(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    tag: i64,
+    payload: &Expr,
+) -> Value {
     let bytes = bcx.ins().iconst(types::I64, 16);
     let ptr = call_import(module, bcx, env, "korr_alloc", &[bytes]);
     let tag_v = bcx.ins().iconst(types::I64, tag);
@@ -702,7 +1066,7 @@ fn gen_match(
             let z = bcx.ins().iconst(types::I64, 0);
             bcx.def_var(result, z);
         }
-        if !terminated(&bcx) {
+        if !terminated(bcx) {
             bcx.ins().jump(join, &[]);
         }
         bcx.switch_to_block(next);
@@ -717,7 +1081,7 @@ fn gen_match(
 
 fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty: &Ty) -> Value {
     match pat {
-        Pat::Wild(_) | Pat::Bind(_, _) => bcx.ins().iconst(types::I64, 1),
+        Pat::Wild | Pat::Bind(_) | Pat::Tuple(_, _, _) => bcx.ins().iconst(types::I64, 1),
         Pat::Lit(e) => {
             let lit = match &e.kind {
                 ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
@@ -728,7 +1092,8 @@ fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty:
         }
         Pat::Variant { name, .. } => {
             let tag = if is_aggregate(ty) {
-                bcx.ins().load(types::I64, MemFlagsData::trusted(), value, 0)
+                bcx.ins()
+                    .load(types::I64, MemFlagsData::trusted(), value, 0)
             } else {
                 value
             };
@@ -748,14 +1113,16 @@ fn bind_pat(
 ) {
     match pat {
         Pat::Variant { fields, .. } => {
-            if let Some(Pat::Bind(n, _)) = fields.first() {
-                let payload = bcx.ins().load(types::I64, MemFlagsData::trusted(), value, 8);
+            if let Some(Pat::Bind(n)) = fields.first() {
+                let payload = bcx
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), value, 8);
                 let var = bcx.declare_var(types::I64);
                 bcx.def_var(var, payload);
                 env.locals.insert(n.clone(), var);
             }
         }
-        Pat::Bind(n, _) => {
+        Pat::Bind(n) => {
             let var = bcx.declare_var(cl_ty(ty));
             bcx.def_var(var, value);
             env.locals.insert(n.clone(), var);
@@ -768,7 +1135,12 @@ fn unit_tag(env: &Env, name: &str, ty: &Ty) -> Option<i64> {
     let Ty::Named { path, .. } = ty else {
         return None;
     };
-    let en = env.ck.index.enums.iter().find(|e| &e.path == path || e.path.last() == path.last())?;
+    let en = env
+        .ck
+        .index
+        .enums
+        .iter()
+        .find(|e| &e.path == path || e.path.last() == path.last())?;
     let (index, var) = en.variants.iter().enumerate().find(|(_, v)| v.0 == name)?;
     if var.1.is_empty() {
         Some(index as i64)
@@ -803,7 +1175,10 @@ fn variant_tag(env: &Env, name: &str) -> i64 {
 }
 
 fn is_aggregate(ty: &Ty) -> bool {
-    matches!(ty, Ty::Named { .. } | Ty::Result(_, _) | Ty::Vec(_) | Ty::String)
+    matches!(
+        ty,
+        Ty::Named { .. } | Ty::Result(_, _) | Ty::Vec(_) | Ty::String
+    )
 }
 
 fn field_offset(env: &Env, base: &Expr, name: &str) -> i32 {
@@ -811,7 +1186,13 @@ fn field_offset(env: &Env, base: &Expr, name: &str) -> i32 {
     let Ty::Named { path, .. } = ty else {
         return 0;
     };
-    let Some(s) = env.ck.index.structs.iter().find(|s| &s.path == &path || s.path.last() == path.last()) else {
+    let Some(s) = env
+        .ck
+        .index
+        .structs
+        .iter()
+        .find(|s| s.path == path || s.path.last() == path.last())
+    else {
         return 0;
     };
     let idx = s.fields.iter().position(|(n, _)| n == name).unwrap_or(0);
@@ -844,7 +1225,13 @@ fn call_id(
     }
 }
 
-fn call_import(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &Env, name: &str, args: &[Value]) -> Value {
+fn call_import(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    name: &str,
+    args: &[Value],
+) -> Value {
     let id = env.imports[name];
     let fref = module.declare_func_in_func(id, bcx.func);
     let inst = bcx.ins().call(fref, args);
@@ -857,7 +1244,13 @@ fn call_import(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &Env, nam
 }
 
 fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<String, FuncId>) {
-    fn decl(module: &mut JITModule, imports: &mut HashMap<String, FuncId>, name: &str, params: usize, ret: bool) {
+    fn decl(
+        module: &mut JITModule,
+        imports: &mut HashMap<String, FuncId>,
+        name: &str,
+        params: usize,
+        ret: bool,
+    ) {
         let mut sig = module.make_signature();
         for _ in 0..params {
             sig.params.push(AbiParam::new(types::I64));
@@ -865,10 +1258,13 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
         if ret {
             sig.returns.push(AbiParam::new(types::I64));
         }
-        let id = module.declare_function(name, Linkage::Import, &sig).expect("import");
+        let id = module
+            .declare_function(name, Linkage::Import, &sig)
+            .expect("import");
         imports.insert(name.to_string(), id);
     }
     decl(module, imports, "korr_assert", 1, false);
+    decl(module, imports, "korr_div_zero", 0, false);
     decl(module, imports, "korr_print_i64", 1, false);
     decl(module, imports, "korr_print_str", 1, false);
     decl(module, imports, "korr_str_new", 2, true);
@@ -878,6 +1274,20 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     decl(module, imports, "korr_vec_len", 1, true);
     decl(module, imports, "korr_vec_get_i64", 2, true);
     decl(module, imports, "korr_vec_set_i64", 3, false);
+    let mut frem = module.make_signature();
+    frem.params.push(AbiParam::new(types::F64));
+    frem.params.push(AbiParam::new(types::F64));
+    frem.returns.push(AbiParam::new(types::F64));
+    let frem_id = module
+        .declare_function("korr_frem", Linkage::Import, &frem)
+        .expect("import");
+    imports.insert("korr_frem".to_string(), frem_id);
+    let mut pf = module.make_signature();
+    pf.params.push(AbiParam::new(types::F64));
+    let pf_id = module
+        .declare_function("korr_print_f64", Linkage::Import, &pf)
+        .expect("import");
+    imports.insert("korr_print_f64".to_string(), pf_id);
     for f in &ck.index.funcs {
         if f.abi.as_deref() == Some("C") {
             let name = f.path.last().unwrap();
@@ -887,22 +1297,63 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     }
 }
 
+extern "C" fn host_abs(x: i64) -> i64 {
+    i64::from((x as i32).wrapping_abs())
+}
+
+extern "C" fn host_frem(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+extern "C" fn host_print_f64(x: f64) {
+    println!("{x}");
+}
+
+extern "C" fn host_div_zero() {
+    eprintln!("division by zero");
+    korr_rt::korr_assert(0);
+}
+
 fn register_hosts(builder: &mut JITBuilder) {
-    unsafe extern "C" {
-        fn abs(x: i32) -> i32;
-    }
-    unsafe extern "C" fn host_abs(x: i64) -> i64 {
-        abs(x as i32) as i64
-    }
     builder.symbol("korr_assert", (korr_rt::korr_assert as *const ()).cast());
-    builder.symbol("korr_print_i64", (korr_rt::korr_print_i64 as *const ()).cast());
-    builder.symbol("korr_print_str", (korr_rt::korr_print_str as *const ()).cast());
+    builder.symbol(
+        "korr_print_i64",
+        (korr_rt::korr_print_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_print_str",
+        (korr_rt::korr_print_str as *const ()).cast(),
+    );
     builder.symbol("korr_str_new", (korr_rt::korr_str_new as *const ()).cast());
     builder.symbol("korr_alloc", (korr_rt::korr_alloc as *const ()).cast());
     builder.symbol("korr_vec_new", (korr_rt::korr_vec_new as *const ()).cast());
-    builder.symbol("korr_vec_push_i64", (korr_rt::korr_vec_push_i64 as *const ()).cast());
+    builder.symbol(
+        "korr_vec_push_i64",
+        (korr_rt::korr_vec_push_i64 as *const ()).cast(),
+    );
     builder.symbol("korr_vec_len", (korr_rt::korr_vec_len as *const ()).cast());
-    builder.symbol("korr_vec_get_i64", (korr_rt::korr_vec_get_i64 as *const ()).cast());
-    builder.symbol("korr_vec_set_i64", (korr_rt::korr_vec_set_i64 as *const ()).cast());
+    builder.symbol(
+        "korr_vec_get_i64",
+        (korr_rt::korr_vec_get_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_vec_set_i64",
+        (korr_rt::korr_vec_set_i64 as *const ()).cast(),
+    );
     builder.symbol("abs", (host_abs as *const ()).cast());
+    builder.symbol("korr_frem", (host_frem as *const ()).cast());
+    builder.symbol("korr_print_f64", (host_print_f64 as *const ()).cast());
+    builder.symbol("korr_div_zero", (host_div_zero as *const ()).cast());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_abs;
+
+    #[test]
+    fn host_abs_i32_min_wraps() {
+        assert_eq!(host_abs(-2147483648), -2147483648);
+        assert_eq!(host_abs(-3), 3);
+        assert_eq!(host_abs(3), 3);
+    }
 }

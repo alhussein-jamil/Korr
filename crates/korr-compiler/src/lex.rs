@@ -4,9 +4,11 @@ use crate::ast::Span;
 use crate::diag::Diag;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Kind {
+pub(crate) enum Kind {
     Ident(String),
     Int(i64),
+    /// Magnitude 2^63. Valid only as the operand of unary `-`, where it is `i64::MIN`.
+    IntMin,
     Float(f64),
     Str(String),
     AtTest,
@@ -25,14 +27,20 @@ pub enum Kind {
     Semi,
     Dot,
     DotDot,
+    DotDotEq,
     LBracket,
     RBracket,
     Question,
     Plus,
+    PlusEq,
     Minus,
+    MinusEq,
     Star,
+    StarEq,
     Slash,
+    SlashEq,
     Percent,
+    PercentEq,
     Eq,
     EqEq,
     NotEq,
@@ -40,6 +48,7 @@ pub enum Kind {
     GtEq,
     AndAnd,
     OrOr,
+    Pipe,
     Bang,
     FatArrow,
     ColonColon,
@@ -65,14 +74,14 @@ pub enum Kind {
     KwTrue,
     KwFalse,
     KwSelf,
+    KwMove,
 }
 
 #[derive(Clone, Debug)]
-pub struct Tok {
+pub(crate) struct Tok {
     pub kind: Kind,
     pub line: u32,
     pub col: u32,
-    pub start: u32,
     pub width: u32,
 }
 
@@ -82,7 +91,7 @@ struct Logical {
     toks: Vec<Tok>,
 }
 
-pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
+pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
     let b = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1u32;
@@ -106,6 +115,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                     line,
                     col,
                     message: "tabs are not allowed".into(),
+                    fix: None,
                 });
             }
             if i >= b.len() {
@@ -131,7 +141,14 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                 line: phys,
                 toks: Vec::new(),
             });
-            scan_line(b, &mut i, &mut line, &mut col, &mut depth, cur.as_mut().unwrap())?;
+            scan_line(
+                b,
+                &mut i,
+                &mut line,
+                &mut col,
+                &mut depth,
+                cur.as_mut().unwrap(),
+            )?;
             if depth == 0 {
                 logicals.push(cur.take().unwrap());
             }
@@ -146,7 +163,14 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                 line += 1;
                 continue;
             }
-            scan_line(b, &mut i, &mut line, &mut col, &mut depth, cur.as_mut().unwrap())?;
+            scan_line(
+                b,
+                &mut i,
+                &mut line,
+                &mut col,
+                &mut depth,
+                cur.as_mut().unwrap(),
+            )?;
             if depth == 0 {
                 logicals.push(cur.take().unwrap());
             }
@@ -158,6 +182,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
             line,
             col: 1,
             message: "unclosed delimiter".into(),
+            fix: None,
         });
     }
     if let Some(last) = cur {
@@ -174,7 +199,6 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                 kind: Kind::Indent,
                 line: logical.line,
                 col: (ind as u32) + 1,
-                start: 0,
                 width: 0,
             });
         } else {
@@ -184,7 +208,6 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                     kind: Kind::Dedent,
                     line: logical.line,
                     col: (ind as u32) + 1,
-                    start: 0,
                     width: 0,
                 });
             }
@@ -194,21 +217,17 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                     line: logical.line,
                     col: (ind as u32) + 1,
                     message: "inconsistent indent".into(),
+                    fix: None,
                 });
             }
         }
-        let end_col = logical
-            .toks
-            .last()
-            .map(|t| t.col + t.width)
-            .unwrap_or(1);
+        let end_col = logical.toks.last().map(|t| t.col + t.width).unwrap_or(1);
         let end_line = logical.toks.last().map(|t| t.line).unwrap_or(logical.line);
         out.extend(logical.toks);
         out.push(Tok {
             kind: Kind::Newline,
             line: end_line,
             col: end_col,
-            start: 0,
             width: 0,
         });
     }
@@ -219,7 +238,6 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
             kind: Kind::Dedent,
             line,
             col: 1,
-            start: 0,
             width: 0,
         });
     }
@@ -228,7 +246,6 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
         kind: Kind::Eof,
         line,
         col: 1,
-        start: 0,
         width: 0,
     });
     Ok(out)
@@ -275,33 +292,62 @@ fn lex_one(
     depth: &mut i32,
 ) -> Result<Tok, Diag> {
     let start_col = *col;
-    let start = *i as u32;
     let c = b[*i];
     if c == b'"' {
         *i += 1;
         *col += 1;
         let mut s = String::new();
-        while *i < b.len() && b[*i] != b'"' && b[*i] != b'\n' {
+        loop {
+            if *i >= b.len() || b[*i] == b'\n' {
+                break;
+            }
+            if b[*i] == b'"' {
+                break;
+            }
             if b[*i] == b'\\' {
+                let esc_col = *col;
                 *i += 1;
                 *col += 1;
-                if *i >= b.len() {
+                if *i >= b.len() || b[*i] == b'\n' {
                     break;
                 }
                 let e = match b[*i] {
                     b'n' => '\n',
                     b'"' => '"',
                     b'\\' => '\\',
-                    other => other as char,
+                    _ => {
+                        return Err(Diag {
+                            code: "E_PARSE",
+                            line: *line,
+                            col: esc_col,
+                            message: "bad escape".into(),
+                            fix: None,
+                        });
+                    }
                 };
                 s.push(e);
                 *i += 1;
                 *col += 1;
-            } else {
-                s.push(b[*i] as char);
-                *i += 1;
-                *col += 1;
+                continue;
             }
+            let rest = match std::str::from_utf8(&b[*i..]) {
+                Ok(text) => text,
+                Err(_) => {
+                    return Err(Diag {
+                        code: "E_PARSE",
+                        line: *line,
+                        col: *col,
+                        message: "bad utf-8".into(),
+                        fix: None,
+                    });
+                }
+            };
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            s.push(ch);
+            *i += ch.len_utf8();
+            *col += 1;
         }
         if *i >= b.len() || b[*i] != b'"' {
             return Err(Diag {
@@ -309,6 +355,7 @@ fn lex_one(
                 line: *line,
                 col: start_col,
                 message: "unterminated string".into(),
+                fix: None,
             });
         }
         *i += 1;
@@ -317,7 +364,6 @@ fn lex_one(
             kind: Kind::Str(s),
             line: *line,
             col: start_col,
-            start,
             width: 0,
         });
     }
@@ -340,27 +386,35 @@ fn lex_one(
                 line: *line,
                 col: start_col,
                 message: "bad float".into(),
+                fix: None,
             })?;
             return Ok(Tok {
                 kind: Kind::Float(v),
                 line: *line,
                 col: start_col,
-                start,
                 width: 0,
             });
         }
         let text = std::str::from_utf8(&b[begin..*i]).unwrap();
+        if text == "9223372036854775808" {
+            return Ok(Tok {
+                kind: Kind::IntMin,
+                line: *line,
+                col: start_col,
+                width: 0,
+            });
+        }
         let v: i64 = text.parse().map_err(|_| Diag {
             code: "E_PARSE",
             line: *line,
             col: start_col,
             message: "bad integer".into(),
+            fix: None,
         })?;
         return Ok(Tok {
             kind: Kind::Int(v),
             line: *line,
             col: start_col,
-            start,
             width: 0,
         });
     }
@@ -379,13 +433,13 @@ fn lex_one(
                 line: *line,
                 col: start_col,
                 message: "expected @test".into(),
+                fix: None,
             });
         }
         return Ok(Tok {
             kind: Kind::AtTest,
             line: *line,
             col: start_col,
-            start,
             width: 0,
         });
     }
@@ -403,7 +457,6 @@ fn lex_one(
             kind,
             line: *line,
             col: start_col,
-            start,
             width: 0,
         });
     }
@@ -431,19 +484,71 @@ fn lex_one(
             if *i < b.len() && b[*i] == b'.' {
                 *i += 1;
                 *col += 1;
-                Kind::DotDot
+                if *i < b.len() && b[*i] == b'=' {
+                    *i += 1;
+                    *col += 1;
+                    Kind::DotDotEq
+                } else {
+                    Kind::DotDot
+                }
             } else {
                 Kind::Dot
             }
         }
-        b'[' => Kind::LBracket,
-        b']' => Kind::RBracket,
+        b'[' => {
+            *depth += 1;
+            Kind::LBracket
+        }
+        b']' => {
+            *depth -= 1;
+            Kind::RBracket
+        }
         b'?' => Kind::Question,
-        b'+' => Kind::Plus,
-        b'-' => Kind::Minus,
-        b'*' => Kind::Star,
-        b'/' => Kind::Slash,
-        b'%' => Kind::Percent,
+        b'+' => {
+            if *i < b.len() && b[*i] == b'=' {
+                *i += 1;
+                *col += 1;
+                Kind::PlusEq
+            } else {
+                Kind::Plus
+            }
+        }
+        b'-' => {
+            if *i < b.len() && b[*i] == b'=' {
+                *i += 1;
+                *col += 1;
+                Kind::MinusEq
+            } else {
+                Kind::Minus
+            }
+        }
+        b'*' => {
+            if *i < b.len() && b[*i] == b'=' {
+                *i += 1;
+                *col += 1;
+                Kind::StarEq
+            } else {
+                Kind::Star
+            }
+        }
+        b'/' => {
+            if *i < b.len() && b[*i] == b'=' {
+                *i += 1;
+                *col += 1;
+                Kind::SlashEq
+            } else {
+                Kind::Slash
+            }
+        }
+        b'%' => {
+            if *i < b.len() && b[*i] == b'=' {
+                *i += 1;
+                *col += 1;
+                Kind::PercentEq
+            } else {
+                Kind::Percent
+            }
+        }
         b';' => Kind::Semi,
         b'&' => {
             if *i < b.len() && b[*i] == b'&' {
@@ -455,7 +560,8 @@ fn lex_one(
                     code: "E_PARSE",
                     line: *line,
                     col: start_col,
-                    message: "unexpected &".into(),
+                    message: "unexpected & (Korr uses r/w/own in signatures and plain names at call sites)".into(),
+                    fix: Some("remove &".into()),
                 });
             }
         }
@@ -465,12 +571,7 @@ fn lex_one(
                 *col += 1;
                 Kind::OrOr
             } else {
-                return Err(Diag {
-                    code: "E_PARSE",
-                    line: *line,
-                    col: start_col,
-                    message: "unexpected |".into(),
-                });
+                Kind::Pipe
             }
         }
         b'=' => {
@@ -528,6 +629,7 @@ fn lex_one(
                 line: *line,
                 col: start_col,
                 message: format!("unexpected character {}", c as char),
+                fix: None,
             });
         }
     };
@@ -535,7 +637,6 @@ fn lex_one(
         kind,
         line: *line,
         col: start_col,
-        start,
         width: 0,
     })
 }
@@ -568,14 +669,14 @@ fn keyword(name: &str) -> Option<Kind> {
         "true" => Kind::KwTrue,
         "false" => Kind::KwFalse,
         "self" => Kind::KwSelf,
+        "move" => Kind::KwMove,
         _ => return None,
     })
 }
 
-pub fn span_of(t: &Tok) -> Span {
+pub(crate) fn span_of(t: &Tok) -> Span {
     Span {
         line: t.line,
         col: t.col,
-        start: t.start,
     }
 }

@@ -1,4 +1,4 @@
-//! Front end: parse, check, emit Rust, run Tier 1 tests.
+//! Front end: parse, check, emit Rust, run Tier 1 Cranelift JIT tests.
 
 mod ast;
 mod check;
@@ -10,17 +10,21 @@ mod parse;
 
 use std::collections::HashMap;
 
-pub use check::check_source;
-use check::Checked;
+use check::check_source;
+pub use diag::span_before;
 use diag::to_json;
+
+fn checked_with(entry: &str, files: &[(&str, &str)]) -> check::Checked {
+    let map: HashMap<&str, &str> = files.iter().copied().collect();
+    check_source(entry, &|name| map.get(name).map(|src| (*src).to_string()))
+}
 
 pub fn diagnostics_json(src: &str) -> String {
     to_json(&check_source(src, &|_| None).errors)
 }
 
 pub fn diagnostics_project(entry: &str, files: &[(&str, &str)]) -> String {
-    let map: HashMap<&str, &str> = files.iter().copied().collect();
-    to_json(&check_source(entry, &|name| map.get(name).map(|s| (*s).to_string())).errors)
+    to_json(&checked_with(entry, files).errors)
 }
 
 pub fn emit_rust(src: &str) -> Result<String, String> {
@@ -28,10 +32,8 @@ pub fn emit_rust(src: &str) -> Result<String, String> {
     emit::emit_checked(&checked)
 }
 
-pub fn emit_project(entry: &str, files: &[(&str, &str)]) -> Result<String, String> {
-    let map: HashMap<&str, &str> = files.iter().copied().collect();
-    let checked = check_source(entry, &|name| map.get(name).map(|s| (*s).to_string()));
-    emit::emit_checked(&checked)
+pub fn emit_units(entry: &str, files: &[(&str, &str)]) -> Result<Vec<(String, String)>, String> {
+    emit::emit_units(&checked_with(entry, files))
 }
 
 pub fn jit_tests(src: &str) -> Result<(), String> {
@@ -40,11 +42,5 @@ pub fn jit_tests(src: &str) -> Result<(), String> {
 }
 
 pub fn jit_project(entry: &str, files: &[(&str, &str)]) -> Result<(), String> {
-    let map: HashMap<&str, &str> = files.iter().copied().collect();
-    let checked = check_source(entry, &|name| map.get(name).map(|s| (*s).to_string()));
-    jit::run_tests(&checked)
-}
-
-pub fn checked_ok(checked: &Checked) -> bool {
-    checked.errors.is_empty()
+    jit::run_tests(&checked_with(entry, files))
 }

@@ -4,7 +4,6 @@
 pub struct Span {
     pub line: u32,
     pub col: u32,
-    pub start: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +57,6 @@ pub struct Param {
     pub mode: Mode,
     pub ty: Option<Type>,
     pub is_self: bool,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +69,7 @@ pub struct Type {
 pub enum TypeKind {
     Path(Path, Vec<Type>),
     Bang(Box<Type>, Box<Type>),
+    Tuple(Box<Type>, Box<Type>),
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +96,6 @@ pub struct StructItem {
 pub struct Field {
     pub name: String,
     pub ty: Type,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -105,28 +103,24 @@ pub struct EnumItem {
     pub name: String,
     pub generics: Vec<String>,
     pub variants: Vec<Variant>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct Variant {
     pub name: String,
     pub fields: Vec<Type>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImplItem {
     pub ty: Type,
     pub fns: Vec<FnItem>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExternItem {
     pub abi: String,
     pub fns: Vec<FnItem>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -139,7 +133,6 @@ pub struct ModItem {
 #[derive(Clone, Debug)]
 pub struct UseItem {
     pub path: Path,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -157,7 +150,7 @@ pub struct Stmt {
 pub enum StmtKind {
     Let {
         mutable: bool,
-        name: String,
+        pat: Pat,
         mode: Option<Mode>,
         init: Expr,
     },
@@ -170,6 +163,12 @@ pub enum StmtKind {
         name: String,
         start: Expr,
         end: Expr,
+        inclusive: bool,
+        body: Block,
+    },
+    ForIn {
+        pat: Pat,
+        iter: Expr,
         body: Block,
     },
     Break,
@@ -181,6 +180,7 @@ pub enum StmtKind {
     },
     Assign {
         place: Expr,
+        op: AssignOp,
         expr: Expr,
     },
     Expr(Expr),
@@ -240,6 +240,37 @@ pub enum ExprKind {
         expr: Box<Expr>,
         arms: Vec<Arm>,
     },
+    If(Box<Stmt>),
+    Closure {
+        movable: bool,
+        params: Vec<(String, Option<Type>)>,
+        body: Box<Expr>,
+    },
+    Tuple(Box<Expr>, Box<Expr>),
+    List(Vec<Expr>),
+    Repeat {
+        value: Box<Expr>,
+        count: Box<Expr>,
+    },
+    Let {
+        pat: Box<Pat>,
+        expr: Box<Expr>,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Eq,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,12 +305,13 @@ pub struct Arm {
 
 #[derive(Clone, Debug)]
 pub enum Pat {
-    Wild(Span),
+    Wild,
     Lit(Expr),
-    Bind(String, Span),
+    Bind(String),
     Variant {
         name: String,
         fields: Vec<Pat>,
         span: Span,
     },
+    Tuple(Box<Pat>, Box<Pat>, Span),
 }
