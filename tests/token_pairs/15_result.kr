@@ -1,0 +1,6 @@
+fn parse_byte(n r int) int!String
+  if n<0
+    return Err("neg")
+  if n>255
+    return Err("big")
+  Ok(n)

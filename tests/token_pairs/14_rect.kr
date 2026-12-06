@@ -1,0 +1,10 @@
+struct Rect
+  x int
+  y int
+  w int
+  h int
+fn area(r r Rect) int
+  r.w*r.h
+fn move_by(r w Rect, dx r int, dy r int)
+  r.x=r.x+dx
+  r.y=r.y+dy

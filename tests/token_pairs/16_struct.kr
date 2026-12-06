@@ -1,0 +1,8 @@
+struct Point
+  x int
+  y int
+fn manhattan(p r Point) int
+  if p.x<0
+    0-p.x
+  else
+    p.x+p.y

@@ -1,0 +1,13 @@
+mod geom
+  struct Point
+    x int
+    y int
+  fn dist2(a r Point, b r Point) int
+    let dx = a.x-b.x
+    let dy = a.y-b.y
+    dx*dx+dy*dy
+use geom::dist2
+@test
+fn origin()
+  let p = Point{x:0,y:0}
+  assert(dist2(p,p)==0)

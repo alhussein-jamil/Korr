@@ -1,0 +1,4 @@
+mod math
+  fn double(n r int) int
+    n+n
+use math::double

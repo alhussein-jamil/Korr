@@ -4,9 +4,9 @@ Updated: 2026-12-06
 
 ## Now
 
-- Phase: 0 docs. Not green yet.
-- Branch: none until `git init`.
-- Last green script: none.
+- Phase: 1 green. Phase 2 not started.
+- Branch: master.
+- Last green script: `scripts/verify_phase1.sh` (median 38.8%, 18 pairs, base vocab 248044).
 
 ## Machine
 
@@ -18,8 +18,13 @@ Updated: 2026-12-06
 
 ## Next
 
-1. Commit these docs.
-2. Phase 1: measure candidate spellings with the reference tiktoken encoder, lock `spec/korr.ebnf` only after median reduction >= 35%, run `scripts/verify_phase1.sh`.
+Phase 2: failing compiler tests, then parser, checker, Rust emit, Cranelift JIT, CLI. `scripts/verify_phase2.sh`.
+
+## Phase 1
+
+- Grammar: `spec/korr.ebnf` (offside, modes `r`/`w`/`own`, `T!E`, `@test`).
+- Types `int long uint ulong float` are one Qwen4 token; they lower to `i32 i64 u32 u64 f64`.
+- Median reduction 38.8%. Minimum pair 21.1% (`own` generics versus bare Rust by-value).
 
 ## Decisions
 

@@ -1,0 +1,83 @@
+(* Korr (.kr). Context-free after the lexer inserts INDENT and DEDENT.
+   Canonical layout is offside: a deeper indent opens a block, a dedent closes it.
+   Modes r, w, and own are ordinary identifiers checked in mode position.
+   Primitive type names: bool, int, long, uint, ulong, float, String.
+   int/long/uint/ulong/float lower to i32/i64/u32/u64/f64.
+   T!E lowers to Result<T, E>. Vec<T> is the runtime vector.
+   r on a Copy type is pass-by-value. r on other types is a shared loan.
+   w is an exclusive loan. own is a move. Absence of a mode on let means own.
+   There is no implicit borrow syntax at the call: the callee mode decides.
+*)
+
+program     = { item } ;
+item        = [ "@test" ] , fn_item
+            | struct_item
+            | enum_item
+            | impl_item
+            | extern_item
+            | mod_item
+            | use_item ;
+
+fn_item     = "fn" , ident , [ type_params ] , "(" , [ param , { "," , param } ] , ")" , [ type ] , block ;
+param       = "self" , mode
+            | ident , mode , type ;
+mode        = "r" | "w" | "own" ;
+
+struct_item = "struct" , ident , [ type_params ] , INDENT , field , { field } , DEDENT ;
+field       = ident , type ;
+
+enum_item   = "enum" , ident , [ type_params ] , INDENT , variant , { variant } , DEDENT ;
+variant     = ident , [ "(" , type , { "," , type } , ")" ] ;
+
+impl_item   = "impl" , type , INDENT , fn_item , { fn_item } , DEDENT ;
+
+extern_item = "extern" , string , INDENT , extern_fn , { extern_fn } , DEDENT ;
+extern_fn   = "fn" , ident , "(" , [ param , { "," , param } ] , ")" , [ type ] ;
+
+mod_item    = "mod" , ident , ( INDENT , item , { item } , DEDENT | (* file name.kr *) ) ;
+use_item    = "use" , path ;
+
+type_params = "<" , ident , { "," , ident } , ">" ;
+type        = primary , [ "!" , primary ] ;
+primary     = path , [ type_args ] ;
+type_args   = "<" , type , { "," , type } , ">" ;
+path        = ident , { "::" , ident } ;
+
+block       = INDENT , stmt , { stmt } , DEDENT ;
+stmt        = let_stmt | return_stmt | while_stmt | if_stmt | assign | expr , [ "?" ] ;
+let_stmt    = "let" , [ "mut" ] , ident , [ mode ] , "=" , expr ;
+return_stmt = "return" , expr ;
+while_stmt  = "while" , expr , block ;
+if_stmt     = "if" , expr , block , [ "else" , ( if_stmt | block ) ] ;
+assign      = place , "=" , expr ;
+place       = path , { "." , ident } ;
+
+expr        = or_expr ;
+or_expr     = and_expr , { "||" , and_expr } ;
+and_expr    = cmp_expr , { "&&" , cmp_expr } ;
+cmp_expr    = add_expr , { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) , add_expr } ;
+add_expr    = mul_expr , { ( "+" | "-" ) , mul_expr } ;
+mul_expr    = unary , { ( "*" | "/" | "%" ) , unary } ;
+unary       = [ "-" | "!" ] , postfix ;
+postfix     = primary_expr , { call | field | "as" , type | "?" } ;
+call        = "(" , [ expr , { "," , expr } ] , ")" ;
+field       = "." , ident ;
+primary_expr = path , [ struct_lit ]
+            | literal
+            | "(" , expr , ")"
+            | "match" , expr , INDENT , arm , { arm } , DEDENT ;
+struct_lit  = "{" , [ field_init , { "," , field_init } ] , "}" ;
+field_init  = ident , ":" , expr ;
+arm         = pattern , "=>" , expr ;
+pattern     = "_"
+            | literal
+            | path , [ "(" , [ pattern , { "," , pattern } ] , ")" ]
+            | ident ;
+
+literal     = int_lit | float_lit | string | "true" | "false" ;
+ident       = letter , { letter | digit | "_" } ;
+
+(* INDENT and DEDENT are lexer tokens. Newlines inside () or {} do not change indent.
+   A greater column than the current block opens one INDENT. A smaller column emits
+   one DEDENT per closed block. Blank lines and // comments are ignored.
+   Semicolons are optional separators and are not part of the canonical form. *)

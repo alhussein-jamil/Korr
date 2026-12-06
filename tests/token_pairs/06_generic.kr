@@ -1,0 +1,4 @@
+fn id<T>(x own T) T
+  x
+fn both<T>(a own T, b own T) T
+  a

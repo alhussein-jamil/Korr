@@ -1,0 +1,4 @@
+extern "C"
+  fn abs(x r int) int
+fn mag(x r int) int
+  abs(x)

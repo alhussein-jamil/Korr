@@ -1,0 +1,4 @@
+fn push_one(xs w Vec<int>)
+  xs.push(1)
+fn take(xs own Vec<int>) int
+  xs.len()

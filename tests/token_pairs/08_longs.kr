@@ -1,0 +1,6 @@
+fn widen(a r int, b r long) long
+  a as long + b
+fn mask(a r uint, b r ulong) ulong
+  a as ulong + b
+fn scale(a r float, b r float) float
+  a*b

@@ -1,0 +1,3 @@
+fn nest(n r int) int!String
+  let v = parse_byte(n)?
+  Ok(v+1)

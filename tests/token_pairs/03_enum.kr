@@ -1,0 +1,7 @@
+enum Opt<T>
+  None
+  Some(T)
+fn unwrap_or(o r Opt<int>, d r int) int
+  match o
+    None => d
+    Some(v) => v

@@ -1,0 +1,4 @@
+fn sign(n r int) int!String
+  match n
+    0 => Err("zero")
+    _ => Ok(n)

@@ -1,0 +1,2 @@
+fn add(a r int, b r int) int
+  a+b
