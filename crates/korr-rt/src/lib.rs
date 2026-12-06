@@ -79,6 +79,176 @@ pub unsafe extern "C" fn korr_str_eq(a: *const KStr, b: *const KStr) -> i64 {
     unsafe { i64::from(kstr_bytes(a) == kstr_bytes(b)) }
 }
 
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+/// A null `s` is an empty view and is not read.
+unsafe fn kstr_view<'a>(s: *const KStr) -> &'a [u8] {
+    if s.is_null() {
+        &[]
+    } else {
+        unsafe { kstr_bytes(s) }
+    }
+}
+
+fn kstr_from_bytes(bytes: &[u8]) -> *mut KStr {
+    if bytes.len() > isize::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(bytes.len()).is_err() || buf.capacity() < bytes.len() {
+        return std::ptr::null_mut();
+    }
+    if !bytes.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+            buf.set_len(bytes.len());
+        }
+    }
+    leak_kstr(buf)
+}
+
+fn utf8_pair<'a>(hay: &'a [u8], needle: &'a [u8]) -> Option<(&'a str, &'a str)> {
+    Some((
+        std::str::from_utf8(hay).ok()?,
+        std::str::from_utf8(needle).ok()?,
+    ))
+}
+
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if let Some((hay, needle)) = utf8_pair(hay, needle) {
+        return hay.contains(needle);
+    }
+    needle.is_empty() || hay.windows(needle.len()).any(|window| window == needle)
+}
+
+fn bytes_starts_with(hay: &[u8], needle: &[u8]) -> bool {
+    if let Some((hay, needle)) = utf8_pair(hay, needle) {
+        return hay.starts_with(needle);
+    }
+    hay.get(..needle.len()) == Some(needle)
+}
+
+fn bytes_ends_with(hay: &[u8], needle: &[u8]) -> bool {
+    if let Some((hay, needle)) = utf8_pair(hay, needle) {
+        return hay.ends_with(needle);
+    }
+    let Some(start) = hay.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    hay.get(start..) == Some(needle)
+}
+
+fn trim_bytes(bytes: &[u8]) -> &[u8] {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.trim().as_bytes();
+    }
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+fn map_case(bytes: &[u8], upper: bool) -> *mut KStr {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let folded = if upper {
+            text.to_uppercase()
+        } else {
+            text.to_lowercase()
+        };
+        return leak_kstr(folded.into_bytes());
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(bytes.len()).is_err() || out.capacity() < bytes.len() {
+        return std::ptr::null_mut();
+    }
+    out.extend(bytes.iter().map(|byte| {
+        if upper {
+            byte.to_ascii_uppercase()
+        } else {
+            byte.to_ascii_lowercase()
+        }
+    }));
+    leak_kstr(out)
+}
+
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+/// A null `s`, a null data pointer, a zero length, or a length that cannot form a
+/// slice yields 0 and is not read. Valid UTF-8 is counted in scalar values.
+/// Invalid UTF-8 yields the byte length.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_len(s: *const KStr) -> i64 {
+    let bytes = unsafe { kstr_view(s) };
+    let n = match std::str::from_utf8(bytes) {
+        Ok(text) => text.chars().count(),
+        Err(_) => bytes.len(),
+    };
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// # Safety
+/// `hay` and `needle` must each be null or point to a live `KStr`.
+/// A null pointer, a null data pointer, a zero length, or a length that cannot
+/// form a slice is an empty string and is not read. The result is 1 or 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_contains(hay: *const KStr, needle: *const KStr) -> i64 {
+    unsafe { i64::from(bytes_contains(kstr_view(hay), kstr_view(needle))) }
+}
+
+/// # Safety
+/// `hay` and `needle` must each be null or point to a live `KStr`.
+/// A null pointer, a null data pointer, a zero length, or a length that cannot
+/// form a slice is an empty string and is not read. The result is 1 or 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_starts_with(hay: *const KStr, needle: *const KStr) -> i64 {
+    unsafe { i64::from(bytes_starts_with(kstr_view(hay), kstr_view(needle))) }
+}
+
+/// # Safety
+/// `hay` and `needle` must each be null or point to a live `KStr`.
+/// A null pointer, a null data pointer, a zero length, or a length that cannot
+/// form a slice is an empty string and is not read. The result is 1 or 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_ends_with(hay: *const KStr, needle: *const KStr) -> i64 {
+    unsafe { i64::from(bytes_ends_with(kstr_view(hay), kstr_view(needle))) }
+}
+
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+/// A null `s`, a null data pointer, a zero length, or a length that cannot form a
+/// slice trims as empty and is not read. Returns a new string, or null if the
+/// trimmed bytes cannot be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_trim(s: *const KStr) -> *mut KStr {
+    let bytes = unsafe { kstr_view(s) };
+    kstr_from_bytes(trim_bytes(bytes))
+}
+
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+/// A null `s`, a null data pointer, a zero length, or a length that cannot form a
+/// slice folds as empty and is not read. Returns a new string, or null if the
+/// result cannot be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_to_upper(s: *const KStr) -> *mut KStr {
+    unsafe { map_case(kstr_view(s), true) }
+}
+
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+/// A null `s`, a null data pointer, a zero length, or a length that cannot form a
+/// slice folds as empty and is not read. Returns a new string, or null if the
+/// result cannot be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn korr_str_to_lower(s: *const KStr) -> *mut KStr {
+    unsafe { map_case(kstr_view(s), false) }
+}
+
 #[no_mangle]
 pub extern "C" fn korr_vec_new(elem: i64) -> *mut KVec {
     Box::into_raw(Box::new(KVec {
@@ -193,6 +363,37 @@ pub unsafe extern "C" fn korr_vec_get_i64(v: *const KVec, i: i64) -> i64 {
             return 0;
         };
         *(vec.ptr as *const i64).add(idx)
+    }
+}
+
+/// # Safety
+/// `v` must be null or point to a live `KVec` of 8-byte elements.
+/// A null `v`, an empty vector, a null or misaligned data pointer, `len > cap`,
+/// or a byte length that does not fit a slice yields 0 and does not read or write
+/// the buffer. A successful pop reads the last element and shortens `len` by one.
+#[no_mangle]
+pub unsafe extern "C" fn korr_vec_pop_i64(v: *mut KVec) -> i64 {
+    if v.is_null() {
+        return 0;
+    }
+    unsafe {
+        let vec = &mut *v;
+        if vec.ptr.is_null() || vec.len == 0 || vec.len > vec.cap {
+            return 0;
+        }
+        if vec.ptr.align_offset(std::mem::align_of::<i64>()) != 0 {
+            return 0;
+        }
+        let Some(bytes) = vec.len.checked_mul(std::mem::size_of::<i64>()) else {
+            return 0;
+        };
+        if bytes > isize::MAX as usize {
+            return 0;
+        }
+        let idx = vec.len - 1;
+        let val = *(vec.ptr as *const i64).add(idx);
+        vec.len = idx;
+        val
     }
 }
 
@@ -545,5 +746,259 @@ mod tests {
         korr_assert(0);
         assert!(assert_failed());
         reset_assert();
+    }
+
+    fn hosted(bytes: &[u8]) -> *mut KStr {
+        let Ok(len) = i64::try_from(bytes.len()) else {
+            return std::ptr::null_mut();
+        };
+        unsafe { korr_str_new(bytes.as_ptr(), len) }
+    }
+
+    fn hosted_str(text: &str) -> *mut KStr {
+        hosted(text.as_bytes())
+    }
+
+    #[test]
+    fn str_len_null_empty_utf8_huge_and_bounds() {
+        unsafe {
+            assert_eq!(korr_str_len(std::ptr::null()), 0);
+            let empty = korr_str_new(std::ptr::null(), 0);
+            assert_eq!(korr_str_len(empty), 0);
+            assert_eq!(korr_str_len(hosted_str("")), 0);
+            assert_eq!(korr_str_len(hosted_str("héllo")), 5);
+            assert_eq!(korr_str_len(hosted_str("😀")), 1);
+            assert_eq!(korr_str_len(hosted_str("hi 😀")), 4);
+            assert_eq!(korr_str_len(hosted(&[0xff, 0xfe, b'a'])), 3);
+
+            let huge = KStr {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: usize::MAX,
+            };
+            assert_eq!(korr_str_len(&huge), 0);
+
+            let buf = *b"abcd";
+            let short = KStr {
+                ptr: buf.as_ptr() as *mut u8,
+                len: 2,
+            };
+            assert_eq!(korr_str_len(&short), 2);
+            assert_eq!(korr_str_eq(&short, hosted(b"ab")), 1);
+            assert_eq!(korr_str_eq(&short, hosted(b"abcd")), 0);
+            let null_data = KStr {
+                ptr: std::ptr::null_mut(),
+                len: 8,
+            };
+            assert_eq!(korr_str_len(&null_data), 0);
+        }
+    }
+
+    #[test]
+    fn str_search_null_empty_utf8_invalid_and_bounds() {
+        unsafe {
+            let hello = hosted_str("héllo");
+            let empty = hosted_str("");
+            assert_eq!(korr_str_contains(std::ptr::null(), std::ptr::null()), 1);
+            assert_eq!(korr_str_contains(hello, std::ptr::null()), 1);
+            assert_eq!(korr_str_contains(std::ptr::null(), hello), 0);
+            assert_eq!(korr_str_starts_with(std::ptr::null(), std::ptr::null()), 1);
+            assert_eq!(korr_str_ends_with(hello, std::ptr::null()), 1);
+            assert_eq!(korr_str_starts_with(std::ptr::null(), hello), 0);
+            assert_eq!(korr_str_ends_with(std::ptr::null(), hello), 0);
+
+            assert_eq!(korr_str_contains(empty, empty), 1);
+            assert_eq!(korr_str_contains(hello, empty), 1);
+            assert_eq!(korr_str_contains(empty, hello), 0);
+            assert_eq!(korr_str_starts_with(empty, empty), 1);
+            assert_eq!(korr_str_ends_with(empty, empty), 1);
+            assert_eq!(korr_str_starts_with(hello, empty), 1);
+            assert_eq!(korr_str_ends_with(hello, empty), 1);
+
+            assert_eq!(korr_str_contains(hello, hosted_str("él")), 1);
+            assert_eq!(korr_str_starts_with(hello, hosted_str("hé")), 1);
+            assert_eq!(korr_str_ends_with(hello, hosted_str("lo")), 1);
+            assert_eq!(korr_str_contains(hello, hosted_str("hello")), 0);
+            assert_eq!(korr_str_starts_with(hello, hosted_str("lo")), 0);
+            assert_eq!(korr_str_ends_with(hello, hosted_str("hé")), 0);
+            assert_eq!(korr_str_contains(hosted_str("ab"), hosted_str("abc")), 0);
+            assert_eq!(korr_str_starts_with(hosted_str("ab"), hosted_str("abc")), 0);
+            assert_eq!(korr_str_ends_with(hosted_str("ab"), hosted_str("abc")), 0);
+
+            let mixed = [b'a', 0xff];
+            assert_eq!(korr_str_contains(hosted(&mixed), hosted(&[0xff])), 1);
+            assert_eq!(korr_str_starts_with(hosted(&mixed), hosted(b"a")), 1);
+            assert_eq!(korr_str_ends_with(hosted(&mixed), hosted(&[0xff])), 1);
+            assert_eq!(korr_str_contains(hosted(&mixed), hosted(&[0xff, b'b'])), 0);
+
+            let buf = *b"abcd";
+            let short = KStr {
+                ptr: buf.as_ptr() as *mut u8,
+                len: 2,
+            };
+            assert_eq!(korr_str_contains(&short, hosted(b"ab")), 1);
+            assert_eq!(korr_str_contains(&short, hosted(b"cd")), 0);
+            assert_eq!(korr_str_contains(&short, hosted(b"abcd")), 0);
+            assert_eq!(korr_str_starts_with(&short, hosted(b"ab")), 1);
+            assert_eq!(korr_str_ends_with(&short, hosted(b"cd")), 0);
+
+            let huge = KStr {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: usize::MAX,
+            };
+            assert_eq!(korr_str_contains(&huge, empty), 1);
+            assert_eq!(korr_str_contains(&huge, hosted_str("a")), 0);
+            assert_eq!(korr_str_starts_with(&huge, hosted_str("a")), 0);
+            assert_eq!(korr_str_ends_with(&huge, empty), 1);
+            assert_eq!(korr_str_ends_with(&huge, hosted_str("a")), 0);
+        }
+    }
+
+    #[test]
+    fn str_trim_and_case_null_empty_utf8_invalid_and_huge() {
+        unsafe {
+            let empty = hosted_str("");
+            assert!(!korr_str_trim(std::ptr::null()).is_null());
+            assert_eq!(korr_str_eq(korr_str_trim(std::ptr::null()), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_upper(std::ptr::null()), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_lower(std::ptr::null()), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_trim(empty), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_upper(empty), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_lower(empty), empty), 1);
+
+            for sample in ["héllo", "É", "ß", "İ", "abcXYZ", "  héllo\n"] {
+                let upper = korr_str_to_upper(hosted_str(sample));
+                let lower = korr_str_to_lower(hosted_str(sample));
+                assert_eq!(
+                    korr_str_eq(upper, hosted_str(&sample.to_uppercase())),
+                    1,
+                    "{sample}"
+                );
+                assert_eq!(
+                    korr_str_eq(lower, hosted_str(&sample.to_lowercase())),
+                    1,
+                    "{sample}"
+                );
+                let trimmed = korr_str_trim(hosted_str(sample));
+                assert_eq!(
+                    korr_str_eq(trimmed, hosted_str(sample.trim())),
+                    1,
+                    "{sample:?}"
+                );
+            }
+            let nbsp = "\u{00A0}héllo\u{00A0}";
+            assert_eq!(
+                korr_str_eq(korr_str_trim(hosted_str(nbsp)), hosted_str(nbsp.trim())),
+                1
+            );
+            assert_eq!(
+                korr_str_eq(korr_str_to_upper(hosted_str("héllo")), hosted_str("HÉLLO")),
+                1
+            );
+            assert_eq!(
+                korr_str_eq(korr_str_to_lower(hosted_str("HÉLLO")), hosted_str("héllo")),
+                1
+            );
+            assert_eq!(korr_str_len(korr_str_to_upper(hosted_str("ß"))), 2);
+
+            let padded = [b' ', 0xff, b'a', b' '];
+            assert_eq!(
+                korr_str_eq(korr_str_trim(hosted(&padded)), hosted(&[0xff, b'a'])),
+                1
+            );
+            assert_eq!(
+                korr_str_eq(
+                    korr_str_to_upper(hosted(&[b'a', 0xff])),
+                    hosted(&[b'A', 0xff])
+                ),
+                1
+            );
+            assert_eq!(
+                korr_str_eq(
+                    korr_str_to_lower(hosted(&[b'Z', 0xff])),
+                    hosted(&[b'z', 0xff])
+                ),
+                1
+            );
+
+            let buf = *b"  x y";
+            let short = KStr {
+                ptr: buf.as_ptr() as *mut u8,
+                len: 3,
+            };
+            assert_eq!(korr_str_eq(korr_str_trim(&short), hosted(b"x")), 1);
+
+            let huge = KStr {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: usize::MAX,
+            };
+            assert_eq!(korr_str_eq(korr_str_trim(&huge), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_upper(&huge), empty), 1);
+            assert_eq!(korr_str_eq(korr_str_to_lower(&huge), empty), 1);
+        }
+    }
+
+    #[test]
+    fn vec_pop_lifo_empty_null_and_oob() {
+        unsafe {
+            assert_eq!(korr_vec_pop_i64(std::ptr::null_mut()), 0);
+
+            let v = korr_vec_new(8);
+            assert_eq!(korr_vec_pop_i64(v), 0);
+            assert_eq!(korr_vec_len(v), 0);
+            korr_vec_push_i64(v, 0);
+            korr_vec_push_i64(v, i64::MIN);
+            korr_vec_push_i64(v, 20);
+            assert_eq!(korr_vec_pop_i64(v), 20);
+            assert_eq!(korr_vec_len(v), 2);
+            assert_eq!(korr_vec_get_i64(v, 0), 0);
+            assert_eq!(korr_vec_get_i64(v, 1), i64::MIN);
+            korr_vec_push_i64(v, 3);
+            assert_eq!(korr_vec_len(v), 3);
+            assert_eq!(korr_vec_get_i64(v, 2), 3);
+            assert_eq!(korr_vec_pop_i64(v), 3);
+            assert_eq!(korr_vec_pop_i64(v), i64::MIN);
+            assert_eq!(korr_vec_pop_i64(v), 0);
+            assert_eq!(korr_vec_len(v), 0);
+            assert_eq!(korr_vec_pop_i64(v), 0);
+            assert_eq!(korr_vec_len(v), 0);
+            assert_eq!(korr_vec_get_i64(v, 0), 0);
+
+            let bogus = Box::into_raw(Box::new(KVec {
+                ptr: std::ptr::without_provenance_mut(0x1000),
+                len: 5,
+                cap: 1,
+                elem: 8,
+            }));
+            assert_eq!(korr_vec_pop_i64(bogus), 0);
+            assert_eq!(korr_vec_len(bogus), 5);
+
+            let mis = Box::into_raw(Box::new(KVec {
+                ptr: std::ptr::without_provenance_mut(0x1001),
+                len: 1,
+                cap: 1,
+                elem: 8,
+            }));
+            assert_eq!(korr_vec_pop_i64(mis), 0);
+            assert_eq!(korr_vec_len(mis), 1);
+
+            let hole = Box::into_raw(Box::new(KVec {
+                ptr: std::ptr::null_mut(),
+                len: 4,
+                cap: 4,
+                elem: 8,
+            }));
+            assert_eq!(korr_vec_pop_i64(hole), 0);
+            assert_eq!(korr_vec_len(hole), 4);
+            assert_eq!((*hole).ptr, std::ptr::null_mut());
+
+            let wide = Box::into_raw(Box::new(KVec {
+                ptr: std::ptr::without_provenance_mut(0x1000),
+                len: usize::MAX,
+                cap: usize::MAX,
+                elem: 8,
+            }));
+            assert_eq!(korr_vec_pop_i64(wide), 0);
+            assert_eq!((*wide).len, usize::MAX);
+        }
     }
 }

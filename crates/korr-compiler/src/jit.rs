@@ -59,12 +59,22 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
     if let Some(ty) = ck.exprs.get(&e.id) {
         if matches!(
             ty,
-            Ty::Tuple(_, _) | Ty::Iter(_) | Ty::Closure { .. } | Ty::Infer
+            Ty::Tuple(_, _)
+                | Ty::Iter(_)
+                | Ty::Closure { .. }
+                | Ty::Fn { .. }
+                | Ty::Byte
+                | Ty::Json
+                | Ty::Infer
         ) {
             return false;
         }
         if let Ty::Named { path, .. } = ty {
-            if matches!(path.last().map(String::as_str), Some("HashMap" | "Option")) {
+            if matches!(
+                path.last().map(String::as_str),
+                Some("HashMap" | "HashSet" | "Option")
+            ) && !vec_pop_or_get_call(ck, e)
+            {
                 return false;
             }
         }
@@ -83,8 +93,21 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         ExprKind::Index { expr, index } => expr_jit_ok(ck, expr) && expr_jit_ok(ck, index),
         ExprKind::Struct { fields, .. } => fields.iter().all(|(_, v)| expr_jit_ok(ck, v)),
         ExprKind::Match { expr, arms } => {
-            expr_jit_ok(ck, expr) && arms.iter().all(|a| expr_jit_ok(ck, &a.expr))
+            if matches!(
+                ck.exprs.get(&expr.id),
+                Some(Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("Option")
+            ) {
+                return false;
+            }
+            expr_jit_ok(ck, expr)
+                && arms.iter().all(|a| {
+                    a.guard.is_none()
+                        && a.block.is_none()
+                        && expr_jit_ok(ck, &a.expr)
+                        && a.guard.as_ref().is_none_or(|g| expr_jit_ok(ck, g))
+                })
         }
+        ExprKind::Interp(_) => false,
         ExprKind::Call { callee, args } => {
             if let ExprKind::Path(p) = &callee.kind {
                 if p.segs.len() == 1
@@ -94,27 +117,38 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "println"
                             | "eprintln"
                             | "arg"
+                            | "args"
+                            | "env"
                             | "read_string"
+                            | "read_bytes"
                             | "write_string"
+                            | "write_bytes"
                             | "read_line"
                             | "words"
                             | "keys"
                             | "to_string"
                             | "exit"
+                            | "exists"
+                            | "list_dir"
+                            | "mkdir"
+                            | "time_ms"
+                            | "bit_and"
+                            | "bit_or"
+                            | "bit_not"
+                            | "json_parse"
+                            | "json_stringify"
+                            | "spawn"
+                            | "channel"
                     )
                 {
                     return false;
                 }
             }
             if let ExprKind::Field { expr, name } = &callee.kind {
-                if matches!(ck.exprs.get(&expr.id), Some(Ty::String)) {
+                if !method_jit_ok(ck, expr, name) {
                     return false;
                 }
-                if matches!(ck.exprs.get(&expr.id), Some(Ty::Vec(_)))
-                    && !matches!(name.as_str(), "push" | "len" | "get")
-                {
-                    return false;
-                }
+                return expr_jit_ok(ck, expr) && args.iter().all(|a| expr_jit_ok(ck, a));
             }
             expr_jit_ok(ck, callee) && args.iter().all(|a| expr_jit_ok(ck, a))
         }
@@ -125,6 +159,46 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         | ExprKind::Repeat { .. }
         | ExprKind::Let { .. }
         | ExprKind::Range { .. } => false,
+    }
+}
+
+fn vec_pop_or_get_call(ck: &Checked, e: &Expr) -> bool {
+    let ExprKind::Call { callee, .. } = &e.kind else {
+        return false;
+    };
+    let ExprKind::Field { expr, name } = &callee.kind else {
+        return false;
+    };
+    matches!(ck.exprs.get(&expr.id), Some(Ty::Vec(_))) && matches!(name.as_str(), "pop" | "get")
+}
+
+fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
+    if matches!(name, "spawn" | "channel") {
+        return false;
+    }
+    match ck.exprs.get(&recv.id) {
+        Some(Ty::String) => matches!(
+            name,
+            "len"
+                | "is_empty"
+                | "contains"
+                | "starts_with"
+                | "ends_with"
+                | "trim"
+                | "to_upper"
+                | "to_lower"
+        ),
+        Some(Ty::Vec(_)) => matches!(name, "push" | "pop" | "len" | "is_empty" | "get" | "set"),
+        Some(Ty::Json) => false,
+        Some(Ty::Named { path, .. })
+            if matches!(
+                path.last().map(String::as_str),
+                Some("HashSet" | "HashMap" | "Option")
+            ) =>
+        {
+            false
+        }
+        _ => true,
     }
 }
 
@@ -334,7 +408,20 @@ fn walk_expr(
         ExprKind::Match { expr, arms } => {
             walk_expr(ck, expr, subst, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    walk_expr(ck, g, subst, out);
+                }
                 walk_expr(ck, &arm.expr, subst, out);
+                if let Some(b) = &arm.block {
+                    walk_block(ck, b, subst, out);
+                }
+            }
+        }
+        ExprKind::Interp(parts) => {
+            for part in parts {
+                if let crate::ast::InterpPart::Hole(h) = part {
+                    walk_expr(ck, h, subst, out);
+                }
             }
         }
         _ => {}
@@ -770,7 +857,8 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         | ExprKind::List(_)
         | ExprKind::Repeat { .. }
         | ExprKind::Let { .. }
-        | ExprKind::Range { .. } => bcx.ins().iconst(types::I64, 0),
+        | ExprKind::Range { .. }
+        | ExprKind::Interp(_) => bcx.ins().iconst(types::I64, 0),
         ExprKind::Path(_) => bcx.ins().iconst(types::I64, 0),
     }
 }
@@ -788,12 +876,31 @@ fn gen_bin(
     let float = matches!(lty, Ty::Float) || matches!(rty, Ty::Float);
     if matches!(
         op,
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::BitXor
     ) {
         if float {
+            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::BitXor) {
+                return bcx.ins().iconst(types::I64, 0);
+            }
             return num_bin(module, bcx, env, op, l, r, &Ty::Float);
         }
         return num_bin(module, bcx, env, op, l, r, lty);
+    }
+    if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(lty, Ty::String) && matches!(rty, Ty::String)
+    {
+        let eq = call_import(module, bcx, env, "korr_str_eq", &[l, r]);
+        if matches!(op, BinOp::Eq) {
+            return eq;
+        }
+        let one = bcx.ins().iconst(types::I64, 1);
+        return bcx.ins().bxor(eq, one);
     }
     if float {
         return match op {
@@ -816,12 +923,23 @@ fn gen_bin(
         BinOp::Ge => cmp_i(bcx, IntCC::SignedGreaterThanOrEqual, l, r),
         BinOp::And => ins.band(l, r),
         BinOp::Or => ins.bor(l, r),
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => ins.iconst(types::I64, 0),
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::BitXor => ins.iconst(types::I64, 0),
     }
 }
 
 fn fit_int(bcx: &mut FunctionBuilder, v: Value, ty: &Ty) -> Value {
     match ty {
+        Ty::Byte => {
+            let mask = bcx.ins().iconst(types::I64, 0xff);
+            bcx.ins().band(v, mask)
+        }
         Ty::Int => {
             let sh = bcx.ins().iconst(types::I64, 32);
             let wide = bcx.ins().ishl(v, sh);
@@ -861,9 +979,32 @@ fn num_bin(
         BinOp::Mul => bcx.ins().imul(l, r),
         BinOp::Div => idiv(module, bcx, env, l, r, false),
         BinOp::Rem => idiv(module, bcx, env, l, r, true),
+        BinOp::Shl => {
+            let sh = shift_mask(bcx, r, ty);
+            bcx.ins().ishl(l, sh)
+        }
+        BinOp::Shr => {
+            let sh = shift_mask(bcx, r, ty);
+            if matches!(ty, Ty::Int | Ty::Long) {
+                bcx.ins().sshr(l, sh)
+            } else {
+                bcx.ins().ushr(l, sh)
+            }
+        }
+        BinOp::BitXor => bcx.ins().bxor(l, r),
         _ => bcx.ins().iconst(types::I64, 0),
     };
     fit_int(bcx, wide, ty)
+}
+
+fn shift_mask(bcx: &mut FunctionBuilder, r: Value, ty: &Ty) -> Value {
+    let bits = match ty {
+        Ty::Byte => 7,
+        Ty::Int | Ty::Uint => 31,
+        _ => 63,
+    };
+    let m = bcx.ins().iconst(types::I64, bits);
+    bcx.ins().band(r, m)
 }
 
 fn idiv(
@@ -1011,17 +1152,106 @@ fn gen_call(
         }
     }
     if let ExprKind::Field { expr, name } = &callee.kind {
-        let recv = gen_expr(module, bcx, env, expr);
-        if name == "push" {
-            let v = gen_expr(module, bcx, env, &args[0]);
-            call_import(module, bcx, env, "korr_vec_push_i64", &[recv, v]);
-            return bcx.ins().iconst(types::I64, 0);
-        }
-        if name == "len" {
-            return call_import(module, bcx, env, "korr_vec_len", &[recv]);
+        if let Some(value) = gen_method(module, bcx, env, expr, name, args) {
+            return value;
         }
     }
     bcx.ins().iconst(types::I64, 0)
+}
+
+fn gen_method(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    expr: &Expr,
+    name: &str,
+    args: &[Expr],
+) -> Option<Value> {
+    let ty = expr_ty(env, expr);
+    let recv = gen_expr(module, bcx, env, expr);
+    match (name, &ty) {
+        ("push", Ty::Vec(_)) => {
+            let value = gen_expr(module, bcx, env, &args[0]);
+            Some(call_import(
+                module,
+                bcx,
+                env,
+                "korr_vec_push_i64",
+                &[recv, value],
+            ))
+        }
+        ("pop", Ty::Vec(_)) => Some(call_import(module, bcx, env, "korr_vec_pop_i64", &[recv])),
+        ("get", Ty::Vec(_)) => {
+            let index = gen_expr(module, bcx, env, &args[0]);
+            Some(call_import(
+                module,
+                bcx,
+                env,
+                "korr_vec_get_i64",
+                &[recv, index],
+            ))
+        }
+        ("set", Ty::Vec(_)) => {
+            let index = gen_expr(module, bcx, env, &args[0]);
+            let value = gen_expr(module, bcx, env, &args[1]);
+            Some(call_import(
+                module,
+                bcx,
+                env,
+                "korr_vec_set_i64",
+                &[recv, index, value],
+            ))
+        }
+        ("len", Ty::String) => Some(call_import(module, bcx, env, "korr_str_len", &[recv])),
+        ("len", _) => Some(call_import(module, bcx, env, "korr_vec_len", &[recv])),
+        ("is_empty", Ty::String) => {
+            let len = call_import(module, bcx, env, "korr_str_len", &[recv]);
+            Some(i64_is_zero(bcx, len))
+        }
+        ("is_empty", Ty::Vec(_)) => {
+            let len = call_import(module, bcx, env, "korr_vec_len", &[recv]);
+            Some(i64_is_zero(bcx, len))
+        }
+        ("contains", Ty::String) => {
+            Some(str_pred(module, bcx, env, "korr_str_contains", recv, args))
+        }
+        ("starts_with", Ty::String) => Some(str_pred(
+            module,
+            bcx,
+            env,
+            "korr_str_starts_with",
+            recv,
+            args,
+        )),
+        ("ends_with", Ty::String) => {
+            Some(str_pred(module, bcx, env, "korr_str_ends_with", recv, args))
+        }
+        ("trim", Ty::String) => Some(call_import(module, bcx, env, "korr_str_trim", &[recv])),
+        ("to_upper", Ty::String) => {
+            Some(call_import(module, bcx, env, "korr_str_to_upper", &[recv]))
+        }
+        ("to_lower", Ty::String) => {
+            Some(call_import(module, bcx, env, "korr_str_to_lower", &[recv]))
+        }
+        _ => None,
+    }
+}
+
+fn str_pred(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    symbol: &str,
+    recv: Value,
+    args: &[Expr],
+) -> Value {
+    let needle = gen_expr(module, bcx, env, &args[0]);
+    call_import(module, bcx, env, symbol, &[recv, needle])
+}
+
+fn i64_is_zero(bcx: &mut FunctionBuilder, value: Value) -> Value {
+    let zero = bcx.ins().iconst(types::I64, 0);
+    cmp_i(bcx, IntCC::Equal, value, zero)
 }
 
 fn pack_tag(
@@ -1268,9 +1498,18 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     decl(module, imports, "korr_print_i64", 1, false);
     decl(module, imports, "korr_print_str", 1, false);
     decl(module, imports, "korr_str_new", 2, true);
+    decl(module, imports, "korr_str_eq", 2, true);
+    decl(module, imports, "korr_str_len", 1, true);
+    decl(module, imports, "korr_str_contains", 2, true);
+    decl(module, imports, "korr_str_starts_with", 2, true);
+    decl(module, imports, "korr_str_ends_with", 2, true);
+    decl(module, imports, "korr_str_trim", 1, true);
+    decl(module, imports, "korr_str_to_upper", 1, true);
+    decl(module, imports, "korr_str_to_lower", 1, true);
     decl(module, imports, "korr_alloc", 1, true);
     decl(module, imports, "korr_vec_new", 1, true);
     decl(module, imports, "korr_vec_push_i64", 2, false);
+    decl(module, imports, "korr_vec_pop_i64", 1, true);
     decl(module, imports, "korr_vec_len", 1, true);
     decl(module, imports, "korr_vec_get_i64", 2, true);
     decl(module, imports, "korr_vec_set_i64", 3, false);
@@ -1325,11 +1564,41 @@ fn register_hosts(builder: &mut JITBuilder) {
         (korr_rt::korr_print_str as *const ()).cast(),
     );
     builder.symbol("korr_str_new", (korr_rt::korr_str_new as *const ()).cast());
+    builder.symbol("korr_str_eq", (korr_rt::korr_str_eq as *const ()).cast());
+    builder.symbol("korr_str_len", (korr_rt::korr_str_len as *const ()).cast());
+    builder.symbol(
+        "korr_str_contains",
+        (korr_rt::korr_str_contains as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_str_starts_with",
+        (korr_rt::korr_str_starts_with as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_str_ends_with",
+        (korr_rt::korr_str_ends_with as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_str_trim",
+        (korr_rt::korr_str_trim as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_str_to_upper",
+        (korr_rt::korr_str_to_upper as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_str_to_lower",
+        (korr_rt::korr_str_to_lower as *const ()).cast(),
+    );
     builder.symbol("korr_alloc", (korr_rt::korr_alloc as *const ()).cast());
     builder.symbol("korr_vec_new", (korr_rt::korr_vec_new as *const ()).cast());
     builder.symbol(
         "korr_vec_push_i64",
         (korr_rt::korr_vec_push_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_vec_pop_i64",
+        (korr_rt::korr_vec_pop_i64 as *const ()).cast(),
     );
     builder.symbol("korr_vec_len", (korr_rt::korr_vec_len as *const ()).cast());
     builder.symbol(
