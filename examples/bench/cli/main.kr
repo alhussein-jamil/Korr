@@ -1,0 +1,6 @@
+fn main()
+  let parts = words("get --n 4")
+  for i in 0..parts.len()
+    if parts[i]=="--n"
+      println(parts.get(i+1).unwrap_or(""))
+      break

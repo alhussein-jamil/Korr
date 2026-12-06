@@ -1,0 +1,11 @@
+fn main()
+  let mut n = 0
+  let mut cur = ""
+  for c in "{\"a\":1,\"b\":20}".chars()
+    if c.is_digit()
+      cur.push_str(c)
+    else
+    if !cur.is_empty()
+      n+=cur.parse_int().unwrap_or(0)
+      cur=""
+  println(n+cur.parse_int().unwrap_or(0))

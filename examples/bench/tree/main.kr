@@ -1,0 +1,20 @@
+enum Tree
+  Empty
+  Node(int, Tree, Tree)
+
+fn insert(t own Tree, v r int) Tree
+  match t
+    Empty => Node(v, Empty, Empty)
+    Node(x, l, r) => if v<x
+      Node(x, insert(l, v), r)
+    else
+      Node(x, l, insert(r, v))
+
+fn walk(t r Tree) String
+  match t
+    Empty => ""
+    Node(x, l, r) => [walk(l), to_string(x), walk(r)].iter().filter(|s| !s.is_empty()).collect().join(" ")
+
+fn main()
+  let t = insert(insert(insert(Tree::Empty, 2), 1), 3)
+  println(walk(t))

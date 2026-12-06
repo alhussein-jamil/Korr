@@ -1,0 +1,6 @@
+fn main()
+  let mut n = 0
+  for row in "alice,3\nbob,4\n".lines()
+    if let Some(cell) = row.split(",").get(1)
+      n+=cell.parse_int().unwrap_or(0)
+  println(n)

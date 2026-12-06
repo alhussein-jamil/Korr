@@ -1,0 +1,15 @@
+fn main()
+  let mut line = ""
+  let mut out = []
+  for w in words("hello world")
+    if line.is_empty()
+      line=w
+    else
+    if line.len()+1+w.len()<=5
+      line+=" "+w
+    else
+      out.push(line)
+      line=w
+  if !line.is_empty()
+    out.push(line)
+  println(out.join("\n"))

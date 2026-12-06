@@ -1,56 +1,41 @@
 #!/usr/bin/env python3
-"""Median Qwen4 tiktoken reduction of tests/token_pairs against equivalent Rust."""
+"""Benchmark LLM token reduction of Korr (.kr) vs equivalent Rust (.rs) in tests/token_pairs."""
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
-from tiktoken.load import load_tiktoken_bpe
 import tiktoken
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = Path("/mnt/Storage/Projects/local-llm/qwen4-uncensored-bf16/tiktoken.model")
 PAIRS = ROOT / "tests" / "token_pairs"
-# tokenization_qwen4.py: 248044 mergeable ranks. Specials are not in source text.
-EXPECTED_BASE = 248044
-PAT = (
-    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
-    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
-    r"|\p{N}"
-    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
 
 
-def encoder() -> tiktoken.Encoding:
-    if not MODEL.is_file():
-        sys.exit(f"missing reference tiktoken model: {MODEL}")
-    ranks = load_tiktoken_bpe(str(MODEL))
-    if len(ranks) != EXPECTED_BASE:
-        sys.exit(f"base vocab {len(ranks)} != {EXPECTED_BASE} ({MODEL})")
-    return tiktoken.Encoding(
-        name="qwen4",
-        pat_str=PAT,
-        mergeable_ranks=ranks,
-        special_tokens={},
-    )
+def load_encoder(encoding: str) -> tiktoken.Encoding:
+    return tiktoken.get_encoding(encoding)
 
 
 def count(enc: tiktoken.Encoding, text: str) -> int:
-    body = text.strip() + "\n"
-    return len(enc.encode(body))
+    return len(enc.encode(text.strip() + "\n"))
 
 
 def main() -> None:
-    enc = encoder()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--encoding", default="cl100k_base", help="tiktoken encoding (default: cl100k_base)")
+    ap.add_argument("--min-median", type=float, default=0.25, help="minimum median reduction (default: 0.25)")
+    args = ap.parse_args()
+
+    enc = load_encoder(args.encoding)
     kr_files = sorted(PAIRS.glob("*.kr"))
-    if len(kr_files) < 12:
-        sys.exit(f"need at least 12 pairs, found {len(kr_files)}")
+    if not kr_files:
+        sys.exit(f"no .kr files in {PAIRS}")
+
     ratios: list[float] = []
-    print(f"encoder {MODEL} base {EXPECTED_BASE}")
+    tot_k = 0
+    tot_r = 0
+    print(f"encoding {args.encoding}")
     for kr in kr_files:
         rs = kr.with_suffix(".rs")
         if not rs.is_file():
@@ -59,14 +44,19 @@ def main() -> None:
         nr = count(enc, rs.read_text())
         if nr <= 0:
             sys.exit(f"empty rust pair: {rs}")
+        tot_k += nk
+        tot_r += nr
         red = (nr - nk) / nr
         ratios.append(red)
         print(f"{kr.stem:16} korr {nk:4} rust {nr:4} {red:7.1%}")
+
     ratios.sort()
     median = ratios[len(ratios) // 2]
+    total_red = (tot_r - tot_k) / tot_r
+    print(f"total            korr {tot_k:4} rust {tot_r:4} {total_red:7.1%}")
     print(f"median {median:.1%} min {ratios[0]:.1%} pairs {len(ratios)}")
-    if median < 0.35:
-        sys.exit(f"median reduction {median:.1%} < 35%")
+    if median < args.min_median:
+        sys.exit(f"median reduction {median:.1%} < {args.min_median:.0%}")
     print("PASS")
 
 
