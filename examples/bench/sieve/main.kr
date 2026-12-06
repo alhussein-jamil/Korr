@@ -1,16 +1,15 @@
 fn main()
-  let limit = 20
-  let mut mark = [0;limit]
+  let mut bad = HashSet::new()
   let mut p = 2
-  while p*p<limit
-    if mark[p]==0
+  while p*p<20
+    if !bad.contains(p)
       let mut j = p*p
-      while j<limit
-        mark[j]=1
+      while j<20
+        bad.insert(j)
         j+=p
     p+=1
   let mut out = []
-  for k in 2..limit
-    if mark[k]==0
+  for k in 2..20
+    if !bad.contains(k)
       out.push(to_string(k))
   println(out.join(" "))

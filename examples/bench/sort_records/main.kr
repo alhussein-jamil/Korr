@@ -1,0 +1,8 @@
+fn key(s r String) int
+  s.split(" ").get(1).unwrap_or("0").parse_int().unwrap_or(0)
+
+fn main()
+  let mut rows = ["b 2","a 9","c 1"]
+  rows.sort_by(|a, b| key(a)-key(b))
+  for row in rows
+    println("row {row}")
