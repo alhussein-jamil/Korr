@@ -11,6 +11,8 @@ pub(crate) enum Kind {
     IntMin,
     Float(f64),
     Str(String),
+    /// String with interpolation holes. Hole text is raw source, not yet parsed.
+    Template(Vec<TplPart>),
     AtTest,
     Indent,
     Dedent,
@@ -46,6 +48,9 @@ pub(crate) enum Kind {
     NotEq,
     LtEq,
     GtEq,
+    Shl,
+    Shr,
+    Caret,
     AndAnd,
     OrOr,
     Pipe,
@@ -75,6 +80,12 @@ pub(crate) enum Kind {
     KwFalse,
     KwSelf,
     KwMove,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TplPart {
+    Lit(String),
+    Hole(String),
 }
 
 #[derive(Clone, Debug)]
@@ -294,78 +305,7 @@ fn lex_one(
     let start_col = *col;
     let c = b[*i];
     if c == b'"' {
-        *i += 1;
-        *col += 1;
-        let mut s = String::new();
-        loop {
-            if *i >= b.len() || b[*i] == b'\n' {
-                break;
-            }
-            if b[*i] == b'"' {
-                break;
-            }
-            if b[*i] == b'\\' {
-                let esc_col = *col;
-                *i += 1;
-                *col += 1;
-                if *i >= b.len() || b[*i] == b'\n' {
-                    break;
-                }
-                let e = match b[*i] {
-                    b'n' => '\n',
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    _ => {
-                        return Err(Diag {
-                            code: "E_PARSE",
-                            line: *line,
-                            col: esc_col,
-                            message: "bad escape".into(),
-                            fix: None,
-                        });
-                    }
-                };
-                s.push(e);
-                *i += 1;
-                *col += 1;
-                continue;
-            }
-            let rest = match std::str::from_utf8(&b[*i..]) {
-                Ok(text) => text,
-                Err(_) => {
-                    return Err(Diag {
-                        code: "E_PARSE",
-                        line: *line,
-                        col: *col,
-                        message: "bad utf-8".into(),
-                        fix: None,
-                    });
-                }
-            };
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            s.push(ch);
-            *i += ch.len_utf8();
-            *col += 1;
-        }
-        if *i >= b.len() || b[*i] != b'"' {
-            return Err(Diag {
-                code: "E_PARSE",
-                line: *line,
-                col: start_col,
-                message: "unterminated string".into(),
-                fix: None,
-            });
-        }
-        *i += 1;
-        *col += 1;
-        return Ok(Tok {
-            kind: Kind::Str(s),
-            line: *line,
-            col: start_col,
-            width: 0,
-        });
+        return lex_string(b, i, line, col, start_col);
     }
     if c.is_ascii_digit() {
         let begin = *i;
@@ -587,6 +527,7 @@ fn lex_one(
                 Kind::Eq
             }
         }
+        b'^' => Kind::Caret,
         b'!' => {
             if *i < b.len() && b[*i] == b'=' {
                 *i += 1;
@@ -601,6 +542,10 @@ fn lex_one(
                 *i += 1;
                 *col += 1;
                 Kind::LtEq
+            } else if *i < b.len() && b[*i] == b'<' {
+                *i += 1;
+                *col += 1;
+                Kind::Shl
             } else {
                 Kind::Lt
             }
@@ -610,6 +555,10 @@ fn lex_one(
                 *i += 1;
                 *col += 1;
                 Kind::GtEq
+            } else if *i < b.len() && b[*i] == b'>' {
+                *i += 1;
+                *col += 1;
+                Kind::Shr
             } else {
                 Kind::Gt
             }
@@ -632,6 +581,202 @@ fn lex_one(
                 fix: None,
             });
         }
+    };
+    Ok(Tok {
+        kind,
+        line: *line,
+        col: start_col,
+        width: 0,
+    })
+}
+
+struct Hole {
+    text: String,
+    depth: u32,
+    in_str: bool,
+    resume_i: usize,
+    resume_col: u32,
+}
+
+fn lex_string(
+    b: &[u8],
+    i: &mut usize,
+    line: &mut u32,
+    col: &mut u32,
+    start_col: u32,
+) -> Result<Tok, Diag> {
+    *i += 1;
+    *col += 1;
+    let mut parts: Vec<TplPart> = Vec::new();
+    let mut buf = String::new();
+    let mut hole: Option<Hole> = None;
+    loop {
+        if *i >= b.len() || b[*i] == b'\n' {
+            if let Some(h) = hole.take() {
+                buf.push('{');
+                *i = h.resume_i;
+                *col = h.resume_col;
+                continue;
+            }
+            return Err(Diag {
+                code: "E_PARSE",
+                line: *line,
+                col: start_col,
+                message: "unterminated string".into(),
+                fix: None,
+            });
+        }
+        if hole.is_none() && b[*i] == b'"' {
+            break;
+        }
+        if b[*i] == b'\\' {
+            let esc_col = *col;
+            *i += 1;
+            *col += 1;
+            if *i >= b.len() || b[*i] == b'\n' {
+                if let Some(h) = hole.take() {
+                    buf.push('{');
+                    *i = h.resume_i;
+                    *col = h.resume_col;
+                    continue;
+                }
+                return Err(Diag {
+                    code: "E_PARSE",
+                    line: *line,
+                    col: start_col,
+                    message: "unterminated string".into(),
+                    fix: None,
+                });
+            }
+            let e = match b[*i] {
+                b'n' => '\n',
+                b'"' => '"',
+                b'\\' => '\\',
+                _ => {
+                    return Err(Diag {
+                        code: "E_PARSE",
+                        line: *line,
+                        col: esc_col,
+                        message: "bad escape".into(),
+                        fix: None,
+                    });
+                }
+            };
+            if let Some(h) = hole.as_mut() {
+                h.text.push(e);
+            } else {
+                buf.push(e);
+            }
+            *i += 1;
+            *col += 1;
+            continue;
+        }
+        let rest = match std::str::from_utf8(&b[*i..]) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err(Diag {
+                    code: "E_PARSE",
+                    line: *line,
+                    col: *col,
+                    message: "bad utf-8".into(),
+                    fix: None,
+                });
+            }
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if hole.is_some() {
+            let closed = {
+                let h = hole.as_mut().unwrap();
+                if ch == '"' {
+                    h.in_str = !h.in_str;
+                    h.text.push(ch);
+                    false
+                } else if h.in_str {
+                    h.text.push(ch);
+                    false
+                } else if ch == '{' {
+                    h.depth += 1;
+                    h.text.push(ch);
+                    false
+                } else if ch == '}' {
+                    h.depth -= 1;
+                    if h.depth == 0 {
+                        true
+                    } else {
+                        h.text.push(ch);
+                        false
+                    }
+                } else {
+                    h.text.push(ch);
+                    false
+                }
+            };
+            if closed {
+                let src = hole.take().unwrap().text;
+                parts.push(TplPart::Hole(src));
+            }
+            *i += ch.len_utf8();
+            *col += 1;
+            continue;
+        }
+        if ch == '{' && *i + 1 < b.len() && b[*i + 1] == b'{' {
+            buf.push('{');
+            *i += 2;
+            *col += 2;
+            continue;
+        }
+        if ch == '}' && *i + 1 < b.len() && b[*i + 1] == b'}' {
+            buf.push('}');
+            *i += 2;
+            *col += 2;
+            continue;
+        }
+        if ch == '{' {
+            if !buf.is_empty() {
+                parts.push(TplPart::Lit(std::mem::take(&mut buf)));
+            }
+            hole = Some(Hole {
+                text: String::new(),
+                depth: 1,
+                in_str: false,
+                resume_i: *i + 1,
+                resume_col: *col + 1,
+            });
+            *i += 1;
+            *col += 1;
+            continue;
+        }
+        buf.push(ch);
+        *i += ch.len_utf8();
+        *col += 1;
+    }
+    if *i >= b.len() || b[*i] != b'"' {
+        return Err(Diag {
+            code: "E_PARSE",
+            line: *line,
+            col: start_col,
+            message: "unterminated string".into(),
+            fix: None,
+        });
+    }
+    *i += 1;
+    *col += 1;
+    if !buf.is_empty() {
+        parts.push(TplPart::Lit(buf));
+    }
+    let kind = if parts.iter().any(|p| matches!(p, TplPart::Hole(_))) {
+        Kind::Template(parts)
+    } else {
+        let s = parts
+            .into_iter()
+            .map(|p| match p {
+                TplPart::Lit(s) => s,
+                TplPart::Hole(_) => String::new(),
+            })
+            .collect::<String>();
+        Kind::Str(s)
     };
     Ok(Tok {
         kind,

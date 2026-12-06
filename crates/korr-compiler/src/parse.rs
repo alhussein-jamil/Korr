@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::diag::Diag;
-use crate::lex::{lex, span_of, Kind, Tok};
+use crate::lex::{lex, span_of, Kind, Tok, TplPart};
 
 const MAX_NEST: u32 = 64;
 
@@ -12,6 +12,8 @@ struct P {
     ids: u32,
     errors: Vec<Diag>,
     nest: u32,
+    /// One `>` left over after a `>>` token closed an inner type argument list.
+    pending_gt: bool,
 }
 
 pub(crate) struct Parsed {
@@ -35,6 +37,7 @@ pub(crate) fn parse(src: &str) -> Parsed {
         ids: 1,
         errors: vec![],
         nest: 0,
+        pending_gt: false,
     };
     let items = p.parse_items();
     Parsed {
@@ -49,6 +52,9 @@ impl P {
     }
 
     fn kind(&self) -> Kind {
+        if self.pending_gt {
+            return Kind::Gt;
+        }
         self.cur().kind.clone()
     }
 
@@ -60,11 +66,28 @@ impl P {
     }
 
     fn bump(&mut self) -> Tok {
-        let t = self.cur().clone();
+        if self.pending_gt {
+            self.pending_gt = false;
+            let t = self.cur();
+            return Tok {
+                kind: Kind::Gt,
+                line: t.line,
+                col: t.col,
+                width: 0,
+            };
+        }
+        let t = self.toks[self.i.min(self.toks.len() - 1)].clone();
         if self.i + 1 < self.toks.len() {
             self.i += 1;
         }
         t
+    }
+
+    fn split_shr(&mut self) {
+        if self.i + 1 < self.toks.len() {
+            self.i += 1;
+        }
+        self.pending_gt = true;
     }
 
     fn err_here(&mut self, message: &str) {
@@ -136,7 +159,7 @@ impl P {
             }
         }
         match self.kind() {
-            Kind::KwFn => Item::Fn(self.parse_fn(test, true)),
+            Kind::KwFn => Item::Fn(self.parse_fn(test, true, false)),
             Kind::KwStruct => {
                 self.reject_test(test);
                 Item::Struct(self.parse_struct())
@@ -180,10 +203,10 @@ impl P {
         }
     }
 
-    fn parse_fn(&mut self, test: bool, require_body: bool) -> FnItem {
+    fn parse_fn(&mut self, test: bool, require_body: bool, extern_item: bool) -> FnItem {
         let span = self.span();
         self.bump();
-        let name = match self.kind() {
+        let mut name = match self.kind() {
             Kind::Ident(n) => {
                 let n = n.clone();
                 self.bump();
@@ -194,6 +217,13 @@ impl P {
                 String::new()
             }
         };
+        if extern_item {
+            while self.errors.is_empty() && matches!(self.kind(), Kind::ColonColon) {
+                self.bump();
+                name.push_str("::");
+                name.push_str(&self.expect_ident("expected name"));
+            }
+        }
         let generics = self.parse_generics();
         if !matches!(self.kind(), Kind::LParen) {
             self.err_here("expected (");
@@ -260,7 +290,11 @@ impl P {
             };
         }
         let name = self.expect_ident("expected parameter name");
-        let mode = self.parse_mode();
+        let mode = if matches!(self.kind(), Kind::KwFn) {
+            Mode::Own
+        } else {
+            self.parse_mode()
+        };
         let ty = if self.type_start() {
             Some(self.parse_type())
         } else {
@@ -316,7 +350,7 @@ impl P {
     }
 
     fn type_start(&self) -> bool {
-        matches!(self.kind(), Kind::Ident(_))
+        matches!(self.kind(), Kind::Ident(_) | Kind::KwFn)
     }
 
     fn parse_type(&mut self) -> Type {
@@ -336,6 +370,9 @@ impl P {
     fn parse_primary_type(&mut self) -> Type {
         if !self.errors.is_empty() {
             return self.dummy_type();
+        }
+        if matches!(self.kind(), Kind::KwFn) {
+            return self.parse_fn_type();
         }
         if matches!(self.kind(), Kind::LParen) {
             if !self.push_nest() {
@@ -371,6 +408,44 @@ impl P {
         Type {
             span,
             kind: TypeKind::Path(path, args),
+        }
+    }
+
+    fn parse_fn_type(&mut self) -> Type {
+        let span = self.span();
+        self.bump();
+        if !matches!(self.kind(), Kind::LParen) {
+            self.err_here("expected (");
+            return self.dummy_type();
+        }
+        if !self.push_nest() {
+            return self.dummy_type();
+        }
+        self.bump();
+        let mut params = Vec::new();
+        if !matches!(self.kind(), Kind::RParen) && self.errors.is_empty() {
+            params.push(self.parse_type());
+            while matches!(self.kind(), Kind::Comma) && self.errors.is_empty() {
+                self.bump();
+                if matches!(self.kind(), Kind::RParen) {
+                    break;
+                }
+                params.push(self.parse_type());
+            }
+        }
+        if matches!(self.kind(), Kind::RParen) {
+            self.bump();
+        } else {
+            self.err_here("expected )");
+        }
+        self.pop_nest();
+        let ret = self.parse_type();
+        Type {
+            span,
+            kind: TypeKind::Fn {
+                params,
+                ret: Box::new(ret),
+            },
         }
     }
 
@@ -423,6 +498,8 @@ impl P {
         }
         if matches!(self.kind(), Kind::Gt) {
             self.bump();
+        } else if matches!(self.kind(), Kind::Shr) {
+            self.split_shr();
         } else {
             self.err_here("expected >");
         }
@@ -503,7 +580,7 @@ impl P {
         let mut fns = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
             if matches!(self.kind(), Kind::KwFn) {
-                fns.push(self.parse_fn(false, true));
+                fns.push(self.parse_fn(false, true, false));
             } else {
                 self.err_here("expected fn");
                 break;
@@ -515,7 +592,7 @@ impl P {
 
     fn parse_extern(&mut self) -> ExternItem {
         self.bump();
-        let abi = match self.kind() {
+        let mut abi = match self.kind() {
             Kind::Str(s) => {
                 let s = s.clone();
                 self.bump();
@@ -526,12 +603,22 @@ impl P {
                 "C".into()
             }
         };
+        // `Rust\n{prefix}` stashes an optional crate prefix; `C` stays `C`.
+        if abi == "Rust" {
+            if let Kind::Str(prefix) = self.kind() {
+                let prefix = prefix.clone();
+                self.bump();
+                if !prefix.is_empty() {
+                    abi = format!("Rust\n{prefix}");
+                }
+            }
+        }
         self.expect_nl();
         self.expect_indent();
         let mut fns = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
             if matches!(self.kind(), Kind::KwFn) {
-                fns.push(self.parse_fn(false, false));
+                fns.push(self.parse_fn(false, false, true));
             } else {
                 self.err_here("expected fn");
                 break;
@@ -826,18 +913,38 @@ impl P {
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
             let aspan = self.span();
             let pat = self.parse_pat();
+            let guard = if matches!(self.kind(), Kind::KwIf) {
+                self.bump();
+                Some(self.parse_expr())
+            } else {
+                None
+            };
             if matches!(self.kind(), Kind::FatArrow) {
                 self.bump();
             } else {
                 self.err_here("expected =>");
             }
-            let arm_expr = self.parse_expr();
-            self.expect_nl();
-            arms.push(Arm {
-                pat,
-                expr: arm_expr,
-                span: aspan,
-            });
+            if matches!(self.kind(), Kind::Newline) && matches!(self.next_kind(), Kind::Indent) {
+                self.bump();
+                let block = self.parse_block();
+                arms.push(Arm {
+                    pat,
+                    expr: self.expr(aspan, ExprKind::Int(0)),
+                    span: aspan,
+                    guard,
+                    block: Some(block),
+                });
+            } else {
+                let arm_expr = self.parse_expr();
+                self.expect_nl();
+                arms.push(Arm {
+                    pat,
+                    expr: arm_expr,
+                    span: aspan,
+                    guard,
+                    block: None,
+                });
+            }
         }
         self.expect_dedent();
         self.pop_nest();
@@ -985,7 +1092,7 @@ impl P {
     }
 
     fn parse_cmp(&mut self) -> Expr {
-        let mut left = self.parse_add();
+        let mut left = self.parse_bitxor();
         loop {
             if !self.errors.is_empty() {
                 break;
@@ -997,6 +1104,50 @@ impl P {
                 Kind::Gt => BinOp::Gt,
                 Kind::LtEq => BinOp::Le,
                 Kind::GtEq => BinOp::Ge,
+                _ => break,
+            };
+            let span = left.span;
+            self.bump();
+            let right = self.parse_bitxor();
+            left = self.expr(
+                span,
+                ExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            );
+        }
+        left
+    }
+
+    fn parse_bitxor(&mut self) -> Expr {
+        let mut left = self.parse_shift();
+        while self.errors.is_empty() && matches!(self.kind(), Kind::Caret) {
+            let span = left.span;
+            self.bump();
+            let right = self.parse_shift();
+            left = self.expr(
+                span,
+                ExprKind::Binary {
+                    op: BinOp::BitXor,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            );
+        }
+        left
+    }
+
+    fn parse_shift(&mut self) -> Expr {
+        let mut left = self.parse_add();
+        loop {
+            if !self.errors.is_empty() {
+                break;
+            }
+            let op = match self.kind() {
+                Kind::Shl => BinOp::Shl,
+                Kind::Shr => BinOp::Shr,
                 _ => break,
             };
             let span = left.span;
@@ -1229,6 +1380,11 @@ impl P {
                 self.bump();
                 self.expr(span, ExprKind::Str(s))
             }
+            Kind::Template(parts) => {
+                self.bump();
+                let interp = self.interp_parts(parts);
+                self.expr(span, ExprKind::Interp(interp))
+            }
             Kind::KwTrue => {
                 self.bump();
                 self.expr(span, ExprKind::Bool(true))
@@ -1436,6 +1592,20 @@ impl P {
         }
     }
 
+    fn interp_parts(&mut self, parts: Vec<TplPart>) -> Vec<InterpPart> {
+        let mut out = Vec::new();
+        for part in parts {
+            match part {
+                TplPart::Lit(s) => out.push(InterpPart::Lit(s)),
+                TplPart::Hole(src) => match parse_hole(&src, &mut self.ids) {
+                    Some(expr) => out.push(InterpPart::Hole(expr)),
+                    None => out.push(InterpPart::Lit(format!("{{{src}}}"))),
+                },
+            }
+        }
+        out
+    }
+
     fn expect_nl(&mut self) {
         self.skip_semi();
         if matches!(self.kind(), Kind::Newline) {
@@ -1464,6 +1634,172 @@ impl P {
             self.bump();
         } else if !matches!(self.kind(), Kind::Eof) {
             self.err_here("expected dedent");
+        }
+    }
+}
+
+fn parse_hole(src: &str, ids: &mut u32) -> Option<Expr> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    let toks = lex(src).ok()?;
+    let mut p = P {
+        toks,
+        i: 0,
+        ids: 1,
+        errors: vec![],
+        nest: 0,
+        pending_gt: false,
+    };
+    let mut expr = p.parse_expr();
+    if matches!(p.kind(), Kind::Newline) {
+        p.bump();
+    }
+    if !p.errors.is_empty() || !matches!(p.kind(), Kind::Eof) {
+        return None;
+    }
+    renumber_expr(&mut expr, ids);
+    Some(expr)
+}
+
+fn renumber_expr(e: &mut Expr, ids: &mut u32) {
+    e.id = *ids;
+    *ids += 1;
+    match &mut e.kind {
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Try(expr)
+        | ExprKind::Field { expr, .. }
+        | ExprKind::Cast { expr, .. } => renumber_expr(expr, ids),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index {
+            expr: left,
+            index: right,
+        } => {
+            renumber_expr(left, ids);
+            renumber_expr(right, ids);
+        }
+        ExprKind::Call { callee, args } => {
+            renumber_expr(callee, ids);
+            for a in args {
+                renumber_expr(a, ids);
+            }
+        }
+        ExprKind::Struct { fields, .. } => {
+            for (_, v) in fields {
+                renumber_expr(v, ids);
+            }
+        }
+        ExprKind::Match { expr, arms } => {
+            renumber_expr(expr, ids);
+            for arm in arms {
+                renumber_pat(&mut arm.pat, ids);
+                if let Some(g) = arm.guard.as_mut() {
+                    renumber_expr(g, ids);
+                }
+                renumber_expr(&mut arm.expr, ids);
+                if let Some(b) = arm.block.as_mut() {
+                    renumber_block(b, ids);
+                }
+            }
+        }
+        ExprKind::Closure { body, .. } => renumber_expr(body, ids),
+        ExprKind::Tuple(a, b) => {
+            renumber_expr(a, ids);
+            renumber_expr(b, ids);
+        }
+        ExprKind::List(items) => {
+            for it in items {
+                renumber_expr(it, ids);
+            }
+        }
+        ExprKind::Repeat { value, count }
+        | ExprKind::Range {
+            start: value,
+            end: count,
+            ..
+        } => {
+            renumber_expr(value, ids);
+            renumber_expr(count, ids);
+        }
+        ExprKind::Let { pat, expr } => {
+            renumber_pat(pat, ids);
+            renumber_expr(expr, ids);
+        }
+        ExprKind::If(s) => renumber_stmt(s, ids),
+        ExprKind::Interp(parts) => {
+            for p in parts {
+                if let InterpPart::Hole(h) = p {
+                    renumber_expr(h, ids);
+                }
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_) => {}
+    }
+}
+
+fn renumber_block(b: &mut Block, ids: &mut u32) {
+    for s in &mut b.stmts {
+        renumber_stmt(s, ids);
+    }
+}
+
+fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
+    match &mut s.kind {
+        StmtKind::Let { pat, init, .. } => {
+            renumber_pat(pat, ids);
+            renumber_expr(init, ids);
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => renumber_expr(e, ids),
+        StmtKind::While { cond, body } => {
+            renumber_expr(cond, ids);
+            renumber_block(body, ids);
+        }
+        StmtKind::For {
+            start, end, body, ..
+        } => {
+            renumber_expr(start, ids);
+            renumber_expr(end, ids);
+            renumber_block(body, ids);
+        }
+        StmtKind::ForIn { pat, iter, body } => {
+            renumber_pat(pat, ids);
+            renumber_expr(iter, ids);
+            renumber_block(body, ids);
+        }
+        StmtKind::If { cond, then, els } => {
+            renumber_expr(cond, ids);
+            renumber_block(then, ids);
+            if let Some(Else::Block(b)) = els {
+                renumber_block(b, ids);
+            } else if let Some(Else::If(inner)) = els {
+                renumber_stmt(inner, ids);
+            }
+        }
+        StmtKind::Assign { place, expr, .. } => {
+            renumber_expr(place, ids);
+            renumber_expr(expr, ids);
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn renumber_pat(pat: &mut Pat, ids: &mut u32) {
+    match pat {
+        Pat::Wild | Pat::Bind(_) => {}
+        Pat::Lit(e) => renumber_expr(e, ids),
+        Pat::Variant { fields, .. } => {
+            for f in fields {
+                renumber_pat(f, ids);
+            }
+        }
+        Pat::Tuple(a, b, _) => {
+            renumber_pat(a, ids);
+            renumber_pat(b, ids);
         }
     }
 }

@@ -183,6 +183,444 @@ pub fn korr_rem_u64(a: u64, b: u64) -> u64 {
     }
     a.wrapping_rem(b)
 }
+#[allow(dead_code)]
+pub fn korr_div_u8(a: u8, b: u8) -> u8 {
+    if b == 0 {
+        eprintln!("division by zero");
+        std::process::exit(1);
+    }
+    a.wrapping_div(b)
+}
+#[allow(dead_code)]
+pub fn korr_rem_u8(a: u8, b: u8) -> u8 {
+    if b == 0 {
+        eprintln!("division by zero");
+        std::process::exit(1);
+    }
+    a.wrapping_rem(b)
+}
+#[allow(dead_code)]
+pub fn korr_args() -> Vec<String> {
+    std::env::args().skip(1).collect()
+}
+#[allow(dead_code)]
+pub fn korr_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+#[allow(dead_code)]
+pub fn korr_read_bytes(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_write_bytes(path: &str, bytes: &[u8]) -> Result<i32, String> {
+    std::fs::write(path, bytes).map(|_| 0).map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+#[allow(dead_code)]
+pub fn korr_list_dir(path: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for ent in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+        let ent = ent.map_err(|e| e.to_string())?;
+        names.push(ent.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+#[allow(dead_code)]
+pub fn korr_mkdir(path: &str) -> Result<i32, String> {
+    std::fs::create_dir_all(path).map(|_| 0).map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+#[allow(dead_code)]
+pub fn korr_channel<T>() -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Receiver<T>) {
+    std::sync::mpsc::channel()
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub enum KorrJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Arr(Vec<KorrJson>),
+    Obj(Vec<(String, KorrJson)>),
+}
+
+#[allow(dead_code)]
+impl KorrJson {
+    pub fn get(&self, k: &str) -> KorrJson {
+        if let KorrJson::Obj(pairs) = self {
+            for (key, val) in pairs {
+                if key == k {
+                    return val.clone();
+                }
+            }
+        }
+        KorrJson::Null
+    }
+    pub fn at(&self, i: i32) -> KorrJson {
+        if i < 0 {
+            return KorrJson::Null;
+        }
+        match self {
+            KorrJson::Arr(items) => items.get(i as usize).cloned().unwrap_or(KorrJson::Null),
+            _ => KorrJson::Null,
+        }
+    }
+    pub fn as_str(&self) -> String {
+        match self {
+            KorrJson::Str(s) => s.clone(),
+            KorrJson::Int(n) => n.to_string(),
+            KorrJson::Float(n) => korr_json_num(*n),
+            _ => String::new(),
+        }
+    }
+    pub fn as_int(&self) -> i32 {
+        match self {
+            KorrJson::Int(n) => i32::try_from(*n).unwrap_or(if *n < 0 { i32::MIN } else { i32::MAX }),
+            KorrJson::Float(n) if n.is_finite() => {
+                if *n >= i32::MAX as f64 {
+                    i32::MAX
+                } else if *n <= i32::MIN as f64 {
+                    i32::MIN
+                } else {
+                    *n as i32
+                }
+            }
+            _ => 0,
+        }
+    }
+    pub fn as_float(&self) -> f64 {
+        match self {
+            KorrJson::Float(n) if n.is_finite() => *n,
+            KorrJson::Int(n) => *n as f64,
+            _ => 0.0,
+        }
+    }
+    pub fn as_bool(&self) -> bool {
+        matches!(self, KorrJson::Bool(true))
+    }
+    pub fn is_null(&self) -> bool {
+        matches!(self, KorrJson::Null)
+    }
+    pub fn len(&self) -> i32 {
+        let n = match self {
+            KorrJson::Arr(items) => items.len(),
+            KorrJson::Obj(pairs) => pairs.len(),
+            KorrJson::Str(s) => s.chars().count(),
+            _ => 0,
+        };
+        i32::try_from(n).unwrap_or(0)
+    }
+}
+
+fn korr_json_num(n: f64) -> String {
+    if !n.is_finite() {
+        return "null".into();
+    }
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+#[allow(dead_code)]
+pub fn korr_json_parse(text: &str) -> Result<KorrJson, String> {
+    let mut p = KorrJp { s: text.as_bytes(), i: 0 };
+    p.skip();
+    let v = p.value(0)?;
+    p.skip();
+    if p.i != p.s.len() {
+        return Err("trailing json".into());
+    }
+    Ok(v)
+}
+
+struct KorrJp<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> KorrJp<'a> {
+    fn skip(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self, depth: u32) -> Result<KorrJson, String> {
+        self.skip();
+        if self.i >= self.s.len() {
+            return Err("unexpected end of json".into());
+        }
+        match self.s[self.i] {
+            b'n' => self.eat(b"null").map(|_| KorrJson::Null),
+            b't' => self.eat(b"true").map(|_| KorrJson::Bool(true)),
+            b'f' => self.eat(b"false").map(|_| KorrJson::Bool(false)),
+            b'"' => Ok(KorrJson::Str(self.string()?)),
+            b'[' => self.array(depth),
+            b'{' => self.object(depth),
+            b'-' | b'0'..=b'9' => self.number(),
+            _ => Err("bad json".into()),
+        }
+    }
+    fn eat(&mut self, word: &[u8]) -> Result<(), String> {
+        if self.s[self.i..].starts_with(word) {
+            self.i += word.len();
+            Ok(())
+        } else {
+            Err("bad json".into())
+        }
+    }
+    fn array(&mut self, depth: u32) -> Result<KorrJson, String> {
+        if depth >= 64 {
+            return Err("json nesting too deep".into());
+        }
+        self.i += 1;
+        self.skip();
+        let mut items = Vec::new();
+        if self.i < self.s.len() && self.s[self.i] != b']' {
+            loop {
+                items.push(self.value(depth + 1)?);
+                self.skip();
+                if self.i < self.s.len() && self.s[self.i] == b',' {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        if self.i >= self.s.len() || self.s[self.i] != b']' {
+            return Err("expected ]".into());
+        }
+        self.i += 1;
+        Ok(KorrJson::Arr(items))
+    }
+    fn object(&mut self, depth: u32) -> Result<KorrJson, String> {
+        if depth >= 64 {
+            return Err("json nesting too deep".into());
+        }
+        self.i += 1;
+        self.skip();
+        let mut pairs = Vec::new();
+        if self.i < self.s.len() && self.s[self.i] != b'}' {
+            loop {
+                self.skip();
+                if self.i >= self.s.len() || self.s[self.i] != b'"' {
+                    return Err("expected key".into());
+                }
+                let key = self.string()?;
+                self.skip();
+                if self.i >= self.s.len() || self.s[self.i] != b':' {
+                    return Err("expected :".into());
+                }
+                self.i += 1;
+                let val = self.value(depth + 1)?;
+                pairs.push((key, val));
+                self.skip();
+                if self.i < self.s.len() && self.s[self.i] == b',' {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        if self.i >= self.s.len() || self.s[self.i] != b'}' {
+            return Err("expected }".into());
+        }
+        self.i += 1;
+        Ok(KorrJson::Obj(pairs))
+    }
+    fn number(&mut self) -> Result<KorrJson, String> {
+        let start = self.i;
+        if self.s[self.i] == b'-' {
+            self.i += 1;
+        }
+        if self.i >= self.s.len() || !self.s[self.i].is_ascii_digit() {
+            return Err("bad number".into());
+        }
+        if self.s[self.i] == b'0' {
+            self.i += 1;
+        } else {
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        let mut real = false;
+        if self.i < self.s.len() && self.s[self.i] == b'.' {
+            real = true;
+            self.i += 1;
+            if self.i >= self.s.len() || !self.s[self.i].is_ascii_digit() {
+                return Err("bad number".into());
+            }
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        if self.i < self.s.len() && matches!(self.s[self.i], b'e' | b'E') {
+            real = true;
+            self.i += 1;
+            if self.i < self.s.len() && matches!(self.s[self.i], b'+' | b'-') {
+                self.i += 1;
+            }
+            if self.i >= self.s.len() || !self.s[self.i].is_ascii_digit() {
+                return Err("bad number".into());
+            }
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| "bad number".to_string())?;
+        if real {
+            let n: f64 = text.parse().map_err(|_| "bad number".to_string())?;
+            if !n.is_finite() {
+                return Err("bad number".into());
+            }
+            Ok(KorrJson::Float(n))
+        } else {
+            match text.parse::<i64>() {
+                Ok(n) => Ok(KorrJson::Int(n)),
+                Err(_) => {
+                    let n: f64 = text.parse().map_err(|_| "bad number".to_string())?;
+                    if !n.is_finite() {
+                        return Err("bad number".into());
+                    }
+                    Ok(KorrJson::Float(n))
+                }
+            }
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1;
+        let mut out = String::new();
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c == b'"' {
+                self.i += 1;
+                return Ok(out);
+            }
+            if c == b'\\' {
+                self.i += 1;
+                if self.i >= self.s.len() {
+                    return Err("bad escape".into());
+                }
+                match self.s[self.i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        self.i += 1;
+                        let mut n = 0u32;
+                        for _ in 0..4 {
+                            if self.i >= self.s.len() {
+                                return Err("bad unicode".into());
+                            }
+                            n = n * 16 + hex_val(self.s[self.i])?;
+                            self.i += 1;
+                        }
+                        let ch = char::from_u32(n).ok_or_else(|| "bad unicode".to_string())?;
+                        out.push(ch);
+                        continue;
+                    }
+                    _ => return Err("bad escape".into()),
+                }
+                self.i += 1;
+                continue;
+            }
+            if c < 0x20 {
+                return Err("bad string".into());
+            }
+            let rest = std::str::from_utf8(&self.s[self.i..]).map_err(|_| "bad utf-8".to_string())?;
+            let ch = rest.chars().next().ok_or_else(|| "bad string".to_string())?;
+            out.push(ch);
+            self.i += ch.len_utf8();
+        }
+        Err("unterminated string".into())
+    }
+}
+
+fn hex_val(c: u8) -> Result<u32, String> {
+    match c {
+        b'0'..=b'9' => Ok((c - b'0') as u32),
+        b'a'..=b'f' => Ok((c - b'a' + 10) as u32),
+        b'A'..=b'F' => Ok((c - b'A' + 10) as u32),
+        _ => Err("bad unicode".into()),
+    }
+}
+
+#[allow(dead_code)]
+pub fn korr_json_stringify(v: &KorrJson) -> String {
+    let mut out = String::new();
+    korr_json_write(&mut out, v);
+    out
+}
+
+fn korr_json_write(out: &mut String, v: &KorrJson) {
+    match v {
+        KorrJson::Null => out.push_str("null"),
+        KorrJson::Bool(true) => out.push_str("true"),
+        KorrJson::Bool(false) => out.push_str("false"),
+        KorrJson::Int(n) => out.push_str(&n.to_string()),
+        KorrJson::Float(n) => out.push_str(&korr_json_num(*n)),
+        KorrJson::Str(s) => korr_json_escape(out, s),
+        KorrJson::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                korr_json_write(out, item);
+            }
+            out.push(']');
+        }
+        KorrJson::Obj(pairs) => {
+            out.push('{');
+            for (i, (k, val)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                korr_json_escape(out, k);
+                out.push(':');
+                korr_json_write(out, val);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn korr_json_escape(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
 "#;
 
@@ -435,6 +873,13 @@ fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
 }
 
 fn emit_extern(out: &mut Out, ck: &Checked, ex: &ExternItem, prefix: &[String]) {
+    if let Some(crate_prefix) = rust_crate_prefix(&ex.abi) {
+        let public = !prefix.is_empty();
+        for f in &ex.fns {
+            emit_rust_extern(out, ck, f, crate_prefix, public);
+        }
+        return;
+    }
     if ex.abi == "C" {
         out.line("extern \"C\" {");
         out.level += 1;
@@ -447,6 +892,81 @@ fn emit_extern(out: &mut Out, ck: &Checked, ex: &ExternItem, prefix: &[String]) 
     }
     for f in &ex.fns {
         emit_fn(out, ck, f, prefix, false, Some(&ex.abi));
+    }
+}
+
+fn rust_crate_prefix(abi: &str) -> Option<&str> {
+    // `Rust\n{prefix}` stashes the crate prefix; bare `Rust` has none.
+    if abi == "Rust" {
+        Some("")
+    } else {
+        abi.strip_prefix("Rust\n")
+    }
+}
+
+fn emit_rust_extern(out: &mut Out, ck: &Checked, f: &FnItem, crate_prefix: &str, public: bool) {
+    let korr_name = last_path_seg(&f.name);
+    let mut sig = String::new();
+    if public {
+        sig.push_str("pub ");
+    }
+    sig.push_str("fn ");
+    sig.push_str(korr_name);
+    sig.push_str(&gen_list(&f.generics));
+    sig.push('(');
+    for (i, p) in f.params.iter().enumerate() {
+        if i > 0 {
+            sig.push_str(", ");
+        }
+        sig.push_str(&emit_param(ck, p, &f.generics));
+    }
+    sig.push(')');
+    let ret = f.ret.as_ref().map(|t| ty_of(t, &f.generics));
+    if let Some(ret) = &ret {
+        sig.push_str(" -> ");
+        sig.push_str(&ret.rust());
+    }
+    sig.push_str(" {");
+    out.line(&sig);
+    out.level += 1;
+    let target = if crate_prefix.is_empty() {
+        f.name.clone()
+    } else {
+        format!("{crate_prefix}::{}", f.name)
+    };
+    let args = f
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let call = format!("{target}({args})");
+    // Korr `T!String` is Result<T, String>; foreign Results need an error adapter.
+    let body = if ret.as_ref().is_some_and(result_string_err) {
+        format!("{call}.map_err(|e| e.to_string())")
+    } else {
+        call
+    };
+    out.line(&body);
+    out.level -= 1;
+    out.line("}");
+}
+
+fn result_string_err(ty: &Ty) -> bool {
+    matches!(ty, Ty::Result(_, err) if err.as_ref() == &Ty::String)
+}
+
+fn last_path_seg(name: &str) -> &str {
+    name.rsplit_once("::").map_or(name, |(_, last)| last)
+}
+
+fn channel_type_arg(ck: &Checked, call: &Expr) -> String {
+    let Some(Ty::Tuple(left, _)) = ck.exprs.get(&call.id) else {
+        return "_".into();
+    };
+    match left.as_ref() {
+        Ty::Named { args, .. } => args.first().map(Ty::rust).unwrap_or_else(|| "_".into()),
+        _ => "_".into(),
     }
 }
 
@@ -606,6 +1126,7 @@ fn emit_place(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
 fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
     match &e.kind {
         ExprKind::Int(n) => match ck.exprs.get(&e.id) {
+            Some(Ty::Byte) => format!("{n}_u8"),
             Some(Ty::Long) => format!("{n}_i64"),
             Some(Ty::Uint) => format!("{n}_u32"),
             Some(Ty::Ulong) => format!("{n}_u64"),
@@ -623,6 +1144,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             }
         }
         ExprKind::Str(s) => format!("String::from(\"{}\")", escape(s)),
+        ExprKind::Interp(parts) => emit_interp(ck, parts, prefix),
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Path(p) => {
             if p.segs.len() == 1 {
@@ -792,13 +1314,35 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             for arm in arms {
                 s.push_str("        ");
                 s.push_str(&emit_pat(&arm.pat, scrut_ty));
+                if let Some(guard) = &arm.guard {
+                    s.push_str(" if ");
+                    s.push_str(&emit_expr(ck, guard, prefix));
+                }
                 s.push_str(" => ");
                 let rebinds = match_rebinds(ck, &arm.pat, scrut_ty, borrowed);
-                let body = emit_expr(ck, &arm.expr, prefix);
-                if rebinds.is_empty() {
-                    s.push_str(&body);
+                if let Some(block) = &arm.block {
+                    let mut nested = Out {
+                        buf: String::new(),
+                        level: 0,
+                        pending: None,
+                        spans: false,
+                    };
+                    emit_block(&mut nested, ck, block, prefix, true);
+                    s.push_str("{\n");
+                    if !rebinds.is_empty() {
+                        s.push_str("        ");
+                        s.push_str(&rebinds);
+                        s.push('\n');
+                    }
+                    s.push_str(&nested.buf);
+                    s.push_str("    }");
                 } else {
-                    s.push_str(&format!("{{ {rebinds} {body} }}"));
+                    let body = emit_expr(ck, &arm.expr, prefix);
+                    if rebinds.is_empty() {
+                        s.push_str(&body);
+                    } else {
+                        s.push_str(&format!("{{ {rebinds} {body} }}"));
+                    }
                 }
                 s.push_str(",\n");
             }
@@ -911,6 +1455,15 @@ fn emit_std_method(
         (Ty::Vec(_), "remove") => format!("{r}.remove(({a0}) as usize)"),
         (Ty::Vec(_), "contains") => format!("{r}.contains(&{a0})"),
         (Ty::Vec(_), "sort") => format!("{r}.sort()"),
+        (Ty::Vec(_), "sort_by") => {
+            let cmp = args
+                .first()
+                .map(|a| emit_expr(ck, a, prefix))
+                .unwrap_or_default();
+            format!(
+                "{r}.sort_by(|a, b| {{ let c = ({cmp})(a.clone(), b.clone()); if c < 0 {{ std::cmp::Ordering::Less }} else if c > 0 {{ std::cmp::Ordering::Greater }} else {{ std::cmp::Ordering::Equal }} }})"
+            )
+        }
         (Ty::Vec(_), "reverse") => format!("{r}.reverse()"),
         (Ty::Vec(_), "extend") => format!("{r}.extend({a0})"),
         (Ty::Named { path, .. }, "get") if path.last().map(String::as_str) == Some("HashMap") => {
@@ -939,6 +1492,32 @@ fn emit_std_method(
         {
             format!("{r}.values().cloned().collect::<Vec<_>>()")
         }
+        (Ty::Named { path, .. }, "insert")
+            if path.last().map(String::as_str) == Some("HashSet") =>
+        {
+            format!("{r}.insert({a0})")
+        }
+        (Ty::Named { path, .. }, "remove")
+            if path.last().map(String::as_str) == Some("HashSet") =>
+        {
+            format!("{r}.remove(&{a0})")
+        }
+        (Ty::Named { path, .. }, "contains")
+            if path.last().map(String::as_str) == Some("HashSet") =>
+        {
+            format!("{r}.contains(&{a0})")
+        }
+        (Ty::Named { path, .. }, "iter") if path.last().map(String::as_str) == Some("HashSet") => {
+            format!("{r}.iter().cloned()")
+        }
+        (Ty::Json, "get") => format!("{r}.get({a0}.as_str())"),
+        (Ty::Json, "at") => format!("{r}.at({a0})"),
+        (Ty::Json, "as_str") => format!("{r}.as_str()"),
+        (Ty::Json, "as_int") => format!("{r}.as_int()"),
+        (Ty::Json, "as_float") => format!("{r}.as_float()"),
+        (Ty::Json, "as_bool") => format!("{r}.as_bool()"),
+        (Ty::Json, "is_null") => format!("{r}.is_null()"),
+        (Ty::Json, "len") => format!("{r}.len()"),
         (Ty::Named { path, .. }, "unwrap_or")
             if path.last().map(String::as_str) == Some("Option") =>
         {
@@ -1001,6 +1580,15 @@ fn emit_std_method(
         }
         (Ty::Iter(_), "fold") => format!("{r}.fold({a0}, {a1})"),
         (Ty::Iter(_), "rev") => format!("{r}.rev()"),
+        (Ty::Named { path, .. }, "join") if path.last().map(String::as_str) == Some("Handle") => {
+            format!("{r}.join().unwrap_or_else(|_| panic!(\"thread panicked\"))")
+        }
+        (Ty::Named { path, .. }, "send") if path.last().map(String::as_str) == Some("Sender") => {
+            format!("{r}.send({a0}).is_ok()")
+        }
+        (Ty::Named { path, .. }, "recv") if path.last().map(String::as_str) == Some("Receiver") => {
+            format!("{r}.recv().ok()")
+        }
         _ => return None,
     };
     Some(text)
@@ -1056,11 +1644,65 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
                     rendered.get(1).cloned().unwrap_or_default()
                 )),
                 "read_line" => Some("korr_read_line()".into()),
+                "args" => Some("korr_args()".into()),
+                "env" => Some(format!(
+                    "korr_env(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "read_bytes" => Some(format!(
+                    "korr_read_bytes(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "write_bytes" => Some(format!(
+                    "korr_write_bytes(&{}, &{})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
+                "exists" => Some(format!(
+                    "korr_exists(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "list_dir" => Some(format!(
+                    "korr_list_dir(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "mkdir" => Some(format!(
+                    "korr_mkdir(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "time_ms" => Some("korr_time_ms()".into()),
+                "bit_and" => Some(format!(
+                    "({} & {})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
+                "bit_or" => Some(format!(
+                    "({} | {})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
+                "bit_not" => Some(format!(
+                    "(!{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "json_parse" => Some(format!(
+                    "korr_json_parse(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "json_stringify" => Some(format!(
+                    "korr_json_stringify(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
                 "eprintln" => Some(fmt_print("eprintln")),
                 "exit" => Some(format!(
                     "std::process::exit({})",
                     rendered.first().cloned().unwrap_or_default()
                 )),
+                "spawn" => Some(format!(
+                    "std::thread::spawn(move || {{{}}}())",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "channel" => Some(format!("korr_channel::<{}>()", channel_type_arg(ck, call))),
                 _ => None,
             };
             if let Some(text) = builtin {
@@ -1232,7 +1874,10 @@ fn emit_path(p: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("::");
-    if p.segs.first().is_some_and(|s| s.name == "HashMap") {
+    if p.segs
+        .first()
+        .is_some_and(|s| s.name == "HashMap" || s.name == "HashSet")
+    {
         format!("std::collections::{body}")
     } else {
         body
@@ -1315,6 +1960,7 @@ fn assign_sym(op: &AssignOp) -> &'static str {
 
 fn int_suffix(ty: &Ty) -> &'static str {
     match ty {
+        Ty::Byte => "u8",
         Ty::Long => "i64",
         Ty::Uint => "u32",
         Ty::Ulong => "u64",
@@ -1324,12 +1970,19 @@ fn int_suffix(ty: &Ty) -> &'static str {
 
 fn emit_int_binop(ty: Option<&Ty>, op: BinOp, l: &str, r: &str) -> Option<String> {
     let ty = ty?;
-    if !matches!(ty, Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong) {
+    if !ty.integer() {
         return None;
     }
     if !matches!(
         op,
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::BitXor
     ) {
         return None;
     }
@@ -1341,6 +1994,9 @@ fn emit_int_binop(ty: Option<&Ty>, op: BinOp, l: &str, r: &str) -> Option<String
         BinOp::Mul => format!("{rust}::wrapping_mul({l}, {r})"),
         BinOp::Div => format!("korr_div_{suf}({l}, {r})"),
         BinOp::Rem => format!("korr_rem_{suf}({l}, {r})"),
+        BinOp::Shl => format!("{rust}::wrapping_shl({l}, ({r}) as u32)"),
+        BinOp::Shr => format!("{rust}::wrapping_shr({l}, ({r}) as u32)"),
+        BinOp::BitXor => format!("({l} ^ {r})"),
         _ => return None,
     })
 }
@@ -1395,7 +2051,62 @@ fn bin(op: BinOp) -> &'static str {
         BinOp::Ge => ">=",
         BinOp::And => "&&",
         BinOp::Or => "||",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::BitXor => "^",
     }
+}
+
+fn emit_interp(ck: &Checked, parts: &[InterpPart], prefix: &[String]) -> String {
+    if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) {
+        let mut text = String::new();
+        for part in parts {
+            if let InterpPart::Lit(s) = part {
+                text.push_str(s);
+            }
+        }
+        return format!("String::from(\"{}\")", rust_string(&text));
+    }
+    let mut fmt = String::new();
+    let mut args = Vec::new();
+    for part in parts {
+        match part {
+            InterpPart::Lit(s) => fmt.push_str(&format_lit(s)),
+            InterpPart::Hole(e) => {
+                fmt.push_str("{}");
+                args.push(emit_expr(ck, e, prefix));
+            }
+        }
+    }
+    format!("format!(\"{fmt}\", {})", args.join(", "))
+}
+
+fn rust_string(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_lit(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn escape(s: &str) -> String {

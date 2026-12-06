@@ -70,6 +70,7 @@ pub enum TypeKind {
     Path(Path, Vec<Type>),
     Bang(Box<Type>, Box<Type>),
     Tuple(Box<Type>, Box<Type>),
+    Fn { params: Vec<Type>, ret: Box<Type> },
 }
 
 #[derive(Clone, Debug)]
@@ -261,6 +262,13 @@ pub enum ExprKind {
         end: Box<Expr>,
         inclusive: bool,
     },
+    Interp(Vec<InterpPart>),
+}
+
+#[derive(Clone, Debug)]
+pub enum InterpPart {
+    Lit(String),
+    Hole(Expr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +302,9 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    Shl,
+    Shr,
+    BitXor,
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +312,8 @@ pub struct Arm {
     pub pat: Pat,
     pub expr: Expr,
     pub span: Span,
+    pub guard: Option<Expr>,
+    pub block: Option<Block>,
 }
 
 #[derive(Clone, Debug)]

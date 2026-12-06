@@ -11,12 +11,14 @@ pub(crate) enum Ty {
     Unit,
     Never,
     Bool,
+    Byte,
     Int,
     Long,
     Uint,
     Ulong,
     Float,
     String,
+    Json,
     Vec(Box<Ty>),
     Named {
         path: Vec<String>,
@@ -30,6 +32,10 @@ pub(crate) enum Ty {
         params: Vec<Ty>,
         ret: Option<Box<Ty>>,
     },
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
     Infer,
 }
 
@@ -39,12 +45,14 @@ impl Ty {
             Ty::Unit => "unit".into(),
             Ty::Never => "never".into(),
             Ty::Bool => "bool".into(),
+            Ty::Byte => "byte".into(),
             Ty::Int => "int".into(),
             Ty::Long => "long".into(),
             Ty::Uint => "uint".into(),
             Ty::Ulong => "ulong".into(),
             Ty::Float => "float".into(),
             Ty::String => "String".into(),
+            Ty::Json => "Json".into(),
             Ty::Vec(t) => format!("Vec<{}>", t.korr()),
             Ty::Named { path, args } => {
                 let n = path.last().cloned().unwrap_or_default();
@@ -60,6 +68,10 @@ impl Ty {
             Ty::Tuple(a, b) => format!("({}, {})", a.korr(), b.korr()),
             Ty::Iter(t) => format!("Iter<{}>", t.korr()),
             Ty::Closure { .. } => "closure".into(),
+            Ty::Fn { params, ret } => {
+                let ps = params.iter().map(Ty::korr).collect::<Vec<_>>().join(", ");
+                format!("fn({ps}) {}", ret.korr())
+            }
             Ty::Infer => "_".into(),
         }
     }
@@ -69,19 +81,29 @@ impl Ty {
             Ty::Unit => "()".into(),
             Ty::Never => "()".into(),
             Ty::Bool => "bool".into(),
+            Ty::Byte => "u8".into(),
             Ty::Int => "i32".into(),
             Ty::Long => "i64".into(),
             Ty::Uint => "u32".into(),
             Ty::Ulong => "u64".into(),
             Ty::Float => "f64".into(),
             Ty::String => "String".into(),
+            Ty::Json => "KorrJson".into(),
             Ty::Vec(t) => format!("Vec<{}>", t.rust()),
             Ty::Named { path, args } => {
                 let args_s = args.iter().map(Ty::rust).collect::<Vec<_>>().join(", ");
                 if path.last().map(String::as_str) == Some("HashMap") {
                     format!("std::collections::HashMap<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("HashSet") {
+                    format!("std::collections::HashSet<{args_s}>")
                 } else if path.last().map(String::as_str) == Some("Option") {
                     format!("Option<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("Handle") {
+                    format!("std::thread::JoinHandle<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("Sender") {
+                    format!("std::sync::mpsc::Sender<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("Receiver") {
+                    format!("std::sync::mpsc::Receiver<{args_s}>")
                 } else if args.is_empty() {
                     path.join("::")
                 } else {
@@ -93,12 +115,23 @@ impl Ty {
             Ty::Tuple(a, b) => format!("({}, {})", a.rust(), b.rust()),
             Ty::Iter(_) => "/*iter*/ ()".into(),
             Ty::Closure { .. } => "/*closure*/ ()".into(),
+            Ty::Fn { params, ret } => {
+                let ps = params.iter().map(Ty::rust).collect::<Vec<_>>().join(", ");
+                format!("impl Fn({ps}) -> {}", ret.rust())
+            }
             Ty::Infer => "_".into(),
         }
     }
 
     pub(crate) fn numeric(&self) -> bool {
-        matches!(self, Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float)
+        matches!(
+            self,
+            Ty::Byte | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float
+        )
+    }
+
+    pub(crate) fn integer(&self) -> bool {
+        matches!(self, Ty::Byte | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong)
     }
 }
 
@@ -359,7 +392,14 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
 }
 
 fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Index) {
-    let path = join(prefix, &f.name);
+    // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment.
+    let abi = abi.map(indexed_abi);
+    let visible = if abi.as_deref() == Some("Rust") {
+        last_path_seg(&f.name)
+    } else {
+        f.name.as_str()
+    };
+    let path = join(prefix, visible);
     let params = f
         .params
         .iter()
@@ -407,6 +447,18 @@ fn self_ty(prefix: &[String]) -> Ty {
     }
 }
 
+fn indexed_abi(abi: String) -> String {
+    if abi == "Rust" || abi.starts_with("Rust\n") {
+        "Rust".into()
+    } else {
+        abi
+    }
+}
+
+fn last_path_seg(name: &str) -> &str {
+    name.rsplit_once("::").map_or(name, |(_, last)| last)
+}
+
 fn join(prefix: &[String], name: &str) -> Vec<String> {
     let mut p = prefix.to_vec();
     p.push(name.to_string());
@@ -441,6 +493,10 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
             Box::new(ty_of(ok, generics)),
             Box::new(ty_of(err, generics)),
         ),
+        TypeKind::Fn { params, ret } => Ty::Fn {
+            params: params.iter().map(|t| ty_of(t, generics)).collect(),
+            ret: Box::new(ty_of(ret, generics)),
+        },
         TypeKind::Path(path, args) => {
             let name = path.segs.last().map(|s| s.name.as_str()).unwrap_or("");
             let args: Vec<Ty> = args.iter().map(|t| ty_of(t, generics)).collect();
@@ -449,12 +505,14 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
             }
             match name {
                 "bool" => Ty::Bool,
+                "byte" => Ty::Byte,
                 "int" => Ty::Int,
                 "long" => Ty::Long,
                 "uint" => Ty::Uint,
                 "ulong" => Ty::Ulong,
                 "float" => Ty::Float,
                 "String" | "Error" => Ty::String,
+                "Json" => Ty::Json,
                 "Vec" => Ty::Vec(Box::new(args.first().cloned().unwrap_or(Ty::Int))),
                 "Option" => Ty::Named {
                     path: vec!["Option".into()],
@@ -462,6 +520,10 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
                 },
                 "HashMap" => Ty::Named {
                     path: vec!["HashMap".into()],
+                    args,
+                },
+                "HashSet" => Ty::Named {
+                    path: vec!["HashSet".into()],
                     args,
                 },
                 "Result" if args.len() == 2 => {
@@ -638,16 +700,19 @@ impl Index {
             Ty::Unit
             | Ty::Never
             | Ty::Bool
+            | Ty::Byte
             | Ty::Int
             | Ty::Long
             | Ty::Uint
             | Ty::Ulong
             | Ty::Float => true,
             Ty::String
+            | Ty::Json
             | Ty::Vec(_)
             | Ty::Param(_)
             | Ty::Iter(_)
             | Ty::Closure { .. }
+            | Ty::Fn { .. }
             | Ty::Infer => false,
             Ty::Tuple(a, b) | Ty::Result(a, b) => {
                 self.is_copy_seen(a, seen) && self.is_copy_seen(b, seen)
@@ -711,7 +776,7 @@ fn ty_inline_recursive(
                 || ty_inline_recursive(index, b, structs, tys, depth + 1)
         }
         Ty::Named { path, args } => {
-            if path.last().map(String::as_str) == Some("HashMap") {
+            if matches!(path.last().map(String::as_str), Some("HashMap" | "HashSet")) {
                 return false;
             }
             if tys.iter().any(|prev| prev == ty) {
@@ -787,6 +852,10 @@ fn fix_ty(ty: Ty, canon: &dyn Fn(Vec<String>) -> Vec<String>) -> Ty {
             params: params.into_iter().map(|t| fix_ty(t, canon)).collect(),
             ret: ret.map(|t| Box::new(fix_ty(*t, canon))),
         },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params.into_iter().map(|t| fix_ty(t, canon)).collect(),
+            ret: Box::new(fix_ty(*ret, canon)),
+        },
         Ty::Result(a, b) => Ty::Result(Box::new(fix_ty(*a, canon)), Box::new(fix_ty(*b, canon))),
         Ty::Named { path, args } => Ty::Named {
             path: canon(path),
@@ -809,6 +878,10 @@ pub(crate) fn apply(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
         Ty::Closure { params, ret } => Ty::Closure {
             params: params.iter().map(|t| apply(t, map)).collect(),
             ret: ret.as_ref().map(|t| Box::new(apply(t, map))),
+        },
+        Ty::Fn { params, ret } => Ty::Fn {
+            params: params.iter().map(|t| apply(t, map)).collect(),
+            ret: Box::new(apply(ret, map)),
         },
         Ty::Result(a, b) => Ty::Result(Box::new(apply(a, map)), Box::new(apply(b, map))),
         Ty::Named { path, args } => Ty::Named {
@@ -1256,6 +1329,17 @@ impl Ck<'_> {
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Str(_) => Ty::String,
             ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let InterpPart::Hole(h) = part {
+                        let t = self.check_expr(h, None, Need::R);
+                        if !Self::is_displayable(&t) {
+                            self.err(h.span, "E_TYPE", format!("cannot interpolate {}", t.korr()));
+                        }
+                    }
+                }
+                Ty::String
+            }
             ExprKind::Path(path) => {
                 let ty = self.check_path(path, expected, need, e.span);
                 if path.segs.len() == 1 {
@@ -1269,6 +1353,16 @@ impl Ck<'_> {
                 let t = self.check_expr(expr, None, Need::Read);
                 match op {
                     UnOp::Neg => {
+                        if let Some(Ty::Byte) = expected {
+                            if let Some(n) = const_int(e) {
+                                self.err(
+                                    e.span,
+                                    "E_TYPE",
+                                    format!("integer literal {n} does not fit byte"),
+                                );
+                                return Ty::Byte;
+                            }
+                        }
                         if !t.numeric() {
                             self.err(
                                 expr.span,
@@ -1416,6 +1510,23 @@ impl Ck<'_> {
                 }
                 Ty::Bool
             }
+            BinOp::Shl | BinOp::Shr | BinOp::BitXor => {
+                if !a.integer() {
+                    self.err(
+                        left.span,
+                        "E_TYPE",
+                        format!("expected integer, found {}", a.korr()),
+                    );
+                }
+                if a != b && b != Ty::Never {
+                    self.err(
+                        right.span,
+                        "E_TYPE",
+                        format!("expected {}, found {}", a.korr(), b.korr()),
+                    );
+                }
+                a
+            }
             _ => {
                 if !a.numeric() {
                     self.err(
@@ -1467,13 +1578,20 @@ impl Ck<'_> {
             }
         }
         match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
-            Some(Found::Fn(_)) => {
-                self.err(
-                    span,
-                    "E_TYPE",
-                    format!("function {names:?} used as a value"),
-                );
-                Ty::Unit
+            Some(Found::Fn(id)) => {
+                let func = &self.index.funcs[id];
+                if func.params.iter().any(|p| p.name == "self") {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("function {names:?} used as a value"),
+                    );
+                    return Ty::Unit;
+                }
+                Ty::Fn {
+                    params: func.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: Box::new(func.ret.clone()),
+                }
             }
             Some(Found::Struct(id)) => Ty::Named {
                 path: self.index.structs[id].path.clone(),
@@ -1552,6 +1670,12 @@ impl Ck<'_> {
                 self.exprs.insert(callee.id, Ty::Unit);
                 return Ty::Unit;
             }
+            if path.segs.len() == 1 && path.segs[0].name == "spawn" {
+                return self.builtin_spawn(args, callee.id, span);
+            }
+            if path.segs.len() == 1 && path.segs[0].name == "channel" {
+                return self.builtin_channel(&path.segs[0], args, expected, callee.id, span);
+            }
             if path.segs.len() == 1
                 && matches!(
                     path.segs[0].name.as_str(),
@@ -1566,6 +1690,19 @@ impl Ck<'_> {
                         | "read_line"
                         | "eprintln"
                         | "exit"
+                        | "args"
+                        | "env"
+                        | "read_bytes"
+                        | "write_bytes"
+                        | "exists"
+                        | "list_dir"
+                        | "mkdir"
+                        | "time_ms"
+                        | "bit_and"
+                        | "bit_or"
+                        | "bit_not"
+                        | "json_parse"
+                        | "json_stringify"
                 )
             {
                 return self.builtin_call(&path.segs[0].name, args, callee.id, span);
@@ -1649,6 +1786,40 @@ impl Ck<'_> {
                 self.exprs.insert(callee.id, ty.clone());
                 return ty;
             }
+            if path.segs.first().map(|s| s.name.as_str()) == Some("HashSet")
+                && path.segs.last().map(|s| s.name.as_str()) == Some("new")
+            {
+                let mut tys: Vec<Ty> = path.segs[0]
+                    .tys
+                    .iter()
+                    .map(|t| ty_of(t, &self.generics))
+                    .collect();
+                if tys.is_empty() {
+                    tys = match expected {
+                        Some(Ty::Named { path, args })
+                            if path.last().map(String::as_str) == Some("HashSet")
+                                && args.len() == 1 =>
+                        {
+                            args.clone()
+                        }
+                        _ => vec![Ty::Infer],
+                    };
+                } else if tys.len() != 1 {
+                    self.err(span, "E_TYPE", "HashSet::new needs HashSet<T>".into());
+                }
+                if !args.is_empty() {
+                    self.err(span, "E_TYPE", "HashSet::new takes no arguments".into());
+                }
+                let ty = Ty::Named {
+                    path: vec!["HashSet".into()],
+                    args: tys,
+                };
+                self.exprs.insert(callee.id, ty.clone());
+                return ty;
+            }
+            if path.segs.len() == 1 && self.lookup_local(&path.segs[0].name).is_some() {
+                return self.call_value(callee, args, span);
+            }
             let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
             if let Some(Found::Fn(id)) =
                 lookup_any(self.index, &self.index.root, &self.mod_path, &names)
@@ -1665,8 +1836,12 @@ impl Ck<'_> {
                     "print",
                     "eprintln",
                     "arg",
+                    "args",
+                    "env",
                     "read_string",
+                    "read_bytes",
                     "write_string",
+                    "write_bytes",
                     "read_line",
                     "words",
                     "keys",
@@ -1674,6 +1849,17 @@ impl Ck<'_> {
                     "exit",
                     "assert",
                     "assert_eq",
+                    "exists",
+                    "list_dir",
+                    "mkdir",
+                    "time_ms",
+                    "bit_and",
+                    "bit_or",
+                    "bit_not",
+                    "json_parse",
+                    "json_stringify",
+                    "spawn",
+                    "channel",
                 ];
                 let user_fns = self
                     .index
@@ -1706,8 +1892,34 @@ impl Ck<'_> {
             }
             return self.check_method(&base, expr, name, args, span, callee.id);
         }
-        self.err(span, "E_TYPE", "cannot call this expression".into());
-        Ty::Unit
+        self.call_value(callee, args, span)
+    }
+
+    fn call_value(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
+        let ty = self.check_expr(callee, None, Need::R);
+        let (params, ret) = match ty {
+            Ty::Fn { params, ret } => (params, *ret),
+            Ty::Closure {
+                params,
+                ret: Some(ret),
+            } => (params, *ret),
+            other => {
+                self.err(span, "E_TYPE", format!("cannot call {}", other.korr()));
+                return Ty::Unit;
+            }
+        };
+        if params.len() != args.len() {
+            self.err(
+                span,
+                "E_TYPE",
+                format!("expected {} arguments, found {}", params.len(), args.len()),
+            );
+        }
+        for (want, arg) in params.iter().zip(args.iter()) {
+            let got = self.check_expr(arg, Some(want), Need::Own);
+            self.unify(want, &got, arg.span, "call");
+        }
+        ret
     }
 
     fn infer_call(&mut self, func: &FuncInfo, args: &[Expr], span: Span) -> HashMap<String, Ty> {
@@ -1829,7 +2041,14 @@ impl Ck<'_> {
     fn is_displayable(ty: &Ty) -> bool {
         matches!(
             ty,
-            Ty::Bool | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float | Ty::String
+            Ty::Bool
+                | Ty::Byte
+                | Ty::Int
+                | Ty::Long
+                | Ty::Uint
+                | Ty::Ulong
+                | Ty::Float
+                | Ty::String
         )
     }
 
@@ -1906,6 +2125,96 @@ impl Ck<'_> {
                 }
                 Ty::Never
             }
+            "args" => {
+                if !args.is_empty() {
+                    self.err(span, "E_TYPE", "args takes no arguments".into());
+                }
+                Ty::Vec(Box::new(Ty::String))
+            }
+            "env" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                self.option_of(Ty::String)
+            }
+            "read_bytes" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::Vec(Box::new(Ty::Byte))), Box::new(Ty::String))
+            }
+            "write_bytes" => {
+                if self.expect_args(args, 2, span, name) {
+                    let p = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    let want = Ty::Vec(Box::new(Ty::Byte));
+                    let b = self.check_expr(&args[1], Some(&want), Need::R);
+                    self.unify(&Ty::String, &p, args[0].span, name);
+                    self.unify(&want, &b, args[1].span, name);
+                }
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
+            }
+            "exists" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Bool
+            }
+            "list_dir" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Vec(Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                )
+            }
+            "mkdir" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
+            }
+            "time_ms" => {
+                if !args.is_empty() {
+                    self.err(span, "E_TYPE", "time_ms takes no arguments".into());
+                }
+                Ty::Long
+            }
+            "bit_and" | "bit_or" => self.check_bit_binop(name, args, span),
+            "bit_not" => {
+                let t = if self.expect_args(args, 1, span, name) {
+                    self.check_expr(&args[0], None, Need::Read)
+                } else {
+                    Ty::Int
+                };
+                if !t.integer() {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("expected integer, found {}", t.korr()),
+                    );
+                }
+                t
+            }
+            "json_parse" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::Json), Box::new(Ty::String))
+            }
+            "json_stringify" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::Json), Need::R);
+                    self.unify(&Ty::Json, &t, args[0].span, name);
+                }
+                Ty::String
+            }
             "keys" => {
                 if let Some(a) = args.first() {
                     let t = self.check_expr(a, None, Need::R);
@@ -1938,6 +2247,143 @@ impl Ck<'_> {
         ty
     }
 
+    fn builtin_spawn(&mut self, args: &[Expr], callee_id: u32, span: Span) -> Ty {
+        let ret = if self.expect_args(args, 1, span, "spawn") {
+            self.spawn_ret(&args[0])
+        } else {
+            Ty::Unit
+        };
+        let ty = named1("Handle", ret);
+        self.exprs.insert(callee_id, ty.clone());
+        ty
+    }
+
+    fn spawn_ret(&mut self, arg: &Expr) -> Ty {
+        let got = self.check_expr(
+            arg,
+            Some(&Ty::Fn {
+                params: vec![],
+                ret: Box::new(Ty::Infer),
+            }),
+            Need::Own,
+        );
+        match got {
+            Ty::Fn { params, ret } if params.is_empty() => *ret,
+            Ty::Closure {
+                params,
+                ret: Some(ret),
+            } if params.is_empty() => *ret,
+            other => {
+                self.err(
+                    arg.span,
+                    "E_TYPE",
+                    format!("expected fn() T, found {}", other.korr()),
+                );
+                Ty::Unit
+            }
+        }
+    }
+
+    fn builtin_channel(
+        &mut self,
+        seg: &Seg,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        callee_id: u32,
+        span: Span,
+    ) -> Ty {
+        if !args.is_empty() {
+            self.err(span, "E_TYPE", "channel takes no arguments".into());
+        }
+        let explicit = self.channel_explicit(seg, span);
+        let inferred = self.channel_expected(expected, span);
+        let inner = match (explicit, inferred) {
+            (Some(t), Some(u)) => {
+                if !Self::ty_matches(&t, &u) {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("expected {}, found {}", u.korr(), t.korr()),
+                    );
+                }
+                if t == Ty::Infer {
+                    u
+                } else {
+                    t
+                }
+            }
+            (Some(t), None) | (None, Some(t)) => t,
+            (None, None) => Ty::Infer,
+        };
+        let ty = channel_ty(inner);
+        self.exprs.insert(callee_id, ty.clone());
+        ty
+    }
+
+    fn channel_explicit(&mut self, seg: &Seg, span: Span) -> Option<Ty> {
+        if seg.tys.is_empty() {
+            return None;
+        }
+        if seg.tys.len() != 1 {
+            self.err(span, "E_TYPE", "channel takes one type argument".into());
+            return None;
+        }
+        Some(ty_of(&seg.tys[0], &self.generics))
+    }
+
+    fn channel_expected(&mut self, expected: Option<&Ty>, span: Span) -> Option<Ty> {
+        let expected = expected?;
+        if matches!(expected, Ty::Unit | Ty::Infer) {
+            return None;
+        }
+        let Ty::Tuple(a, b) = expected else {
+            self.err(
+                span,
+                "E_TYPE",
+                format!(
+                    "expected (Sender<T>, Receiver<T>), found {}",
+                    expected.korr()
+                ),
+            );
+            return None;
+        };
+        let (Some(t), Some(u)) = (named_arg(a, "Sender"), named_arg(b, "Receiver")) else {
+            self.err(span, "E_TYPE", "expected (Sender<T>, Receiver<T>)".into());
+            return None;
+        };
+        if !Self::ty_matches(&t, &u) {
+            self.err(
+                span,
+                "E_TYPE",
+                format!("channel type {} does not match {}", t.korr(), u.korr()),
+            );
+        }
+        Some(if t == Ty::Infer { u } else { t })
+    }
+
+    fn check_bit_binop(&mut self, name: &str, args: &[Expr], span: Span) -> Ty {
+        if !self.expect_args(args, 2, span, name) {
+            return Ty::Int;
+        }
+        let a = self.check_expr(&args[0], None, Need::Read);
+        let b = self.check_expr(&args[1], Some(&a), Need::Read);
+        if !a.integer() {
+            self.err(
+                args[0].span,
+                "E_TYPE",
+                format!("expected integer, found {}", a.korr()),
+            );
+        }
+        if a != b && b != Ty::Never {
+            self.err(
+                args[1].span,
+                "E_TYPE",
+                format!("expected {}, found {}", a.korr(), b.korr()),
+            );
+        }
+        a
+    }
+
     fn check_closure(
         &mut self,
         movable: bool,
@@ -1946,8 +2392,12 @@ impl Ck<'_> {
         expected: Option<&Ty>,
     ) -> Ty {
         let hinted: Vec<Ty> = match expected {
-            Some(Ty::Closure { params, .. }) => params.clone(),
+            Some(Ty::Closure { params, .. }) | Some(Ty::Fn { params, .. }) => params.clone(),
             _ => Vec::new(),
+        };
+        let ret_hint = match expected {
+            Some(Ty::Fn { ret, .. }) => Some((**ret).clone()),
+            _ => None,
         };
         let mut tys = Vec::new();
         self.scopes.push(HashMap::new());
@@ -1977,12 +2427,22 @@ impl Ck<'_> {
         }
         let prev = self.capture;
         self.capture = Some(if movable { Need::Own } else { Need::R });
-        let ret = self.check_expr(body, None, Need::Own);
+        let ret = self.check_expr(body, ret_hint.as_ref(), Need::Own);
+        if let Some(want) = &ret_hint {
+            self.unify(want, &ret, body.span, "closure");
+        }
         self.capture = prev;
         self.scopes.pop();
-        Ty::Closure {
-            params: tys,
-            ret: Some(Box::new(ret)),
+        if matches!(expected, Some(Ty::Fn { .. })) {
+            Ty::Fn {
+                params: tys,
+                ret: Box::new(ret),
+            }
+        } else {
+            Ty::Closure {
+                params: tys,
+                ret: Some(Box::new(ret)),
+            }
         }
     }
 
@@ -2126,12 +2586,27 @@ impl Ck<'_> {
         if base.numeric() {
             return self.num_method(base, recv, name, args, span);
         }
+        if base == &Ty::Json {
+            return self.json_method(recv, name, args, span);
+        }
         if let Ty::Named { path, args: targs } = base {
             if path.last().map(String::as_str) == Some("HashMap") && targs.len() == 2 {
                 return self.map_method(&targs[0], &targs[1], recv, name, args, span);
             }
+            if path.last().map(String::as_str) == Some("HashSet") && targs.len() == 1 {
+                return self.set_method(&targs[0], recv, name, args, span);
+            }
             if path.last().map(String::as_str) == Some("Option") && targs.len() == 1 {
                 return self.option_method(&targs[0], recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("Handle") && targs.len() == 1 {
+                return self.handle_method(&targs[0], recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("Sender") && targs.len() == 1 {
+                return self.sender_method(&targs[0], recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("Receiver") && targs.len() == 1 {
+                return self.receiver_method(&targs[0], recv, name, args, span);
             }
         }
         if let Ty::Result(ok, err) = base {
@@ -2158,12 +2633,12 @@ impl Ck<'_> {
     ) -> Option<Ty> {
         let write = matches!(
             name,
-            "push" | "insert" | "remove" | "pop" | "sort" | "reverse" | "extend"
+            "push" | "insert" | "remove" | "pop" | "sort" | "sort_by" | "reverse" | "extend"
         );
         let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
         match name {
             "push" | "pop" | "len" | "is_empty" | "get" | "insert" | "remove" | "contains"
-            | "sort" | "reverse" | "extend" | "iter" | "join" => {
+            | "sort" | "sort_by" | "reverse" | "extend" | "iter" | "join" => {
                 if !write {
                     self.reborrow(recv, Need::R);
                 }
@@ -2274,6 +2749,17 @@ impl Ck<'_> {
                     self.unify(inner, &got, args[0].span, name);
                 }
                 Ty::Bool
+            }
+            "sort_by" => {
+                if self.expect_args(args, 1, span, name) {
+                    let hint = Ty::Fn {
+                        params: vec![inner.clone(), inner.clone()],
+                        ret: Box::new(Ty::Int),
+                    };
+                    let got = self.check_expr(&args[0], Some(&hint), Need::Own);
+                    self.unify(&hint, &got, args[0].span, name);
+                }
+                Ty::Unit
             }
             "sort" | "reverse" => {
                 self.expect_args(args, 0, span, name);
@@ -2655,11 +3141,170 @@ impl Ck<'_> {
         Some(ty)
     }
 
+    fn set_method(
+        &mut self,
+        elem: &Ty,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let write = matches!(name, "insert" | "remove");
+        let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
+        match name {
+            "insert" | "remove" | "contains" | "len" | "is_empty" | "iter" => {
+                if !write {
+                    self.reborrow(recv, Need::R);
+                }
+            }
+            _ => return None,
+        }
+        let ty = match name {
+            "insert" | "remove" | "contains" => {
+                if self.expect_args(args, 1, span, name) {
+                    let hint = if *elem == Ty::Infer { None } else { Some(elem) };
+                    let need = if name == "contains" {
+                        Need::R
+                    } else {
+                        Need::Own
+                    };
+                    let got = self.check_expr(&args[0], hint, need);
+                    if *elem == Ty::Infer && got != Ty::Infer {
+                        self.refine_local(
+                            recv,
+                            Ty::Named {
+                                path: vec!["HashSet".into()],
+                                args: vec![got],
+                            },
+                        );
+                    } else {
+                        self.unify(elem, &got, args[0].span, name);
+                    }
+                }
+                Ty::Bool
+            }
+            "len" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Int
+            }
+            "is_empty" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Bool
+            }
+            "iter" => {
+                self.expect_args(args, 0, span, name);
+                return Some(Ty::Iter(Box::new(elem.clone())));
+            }
+            _ => Ty::Unit,
+        };
+        if write {
+            self.loans_r.truncate(r0);
+            self.loans_w.truncate(w0);
+            self.reborrow(recv, Need::W);
+        }
+        Some(ty)
+    }
+
+    fn json_method(&mut self, recv: &Expr, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+        match name {
+            "get" | "at" | "as_str" | "as_int" | "as_float" | "as_bool" | "is_null" | "len" => {
+                self.reborrow(recv, Need::R);
+            }
+            _ => return None,
+        }
+        let ty = match name {
+            "get" => {
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &got, args[0].span, name);
+                }
+                Ty::Json
+            }
+            "at" => {
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Ty::Json
+            }
+            "as_str" => {
+                self.expect_args(args, 0, span, name);
+                Ty::String
+            }
+            "as_int" | "len" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Int
+            }
+            "as_float" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Float
+            }
+            "as_bool" | "is_null" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Bool
+            }
+            _ => Ty::Unit,
+        };
+        Some(ty)
+    }
+
     fn option_of(&self, inner: Ty) -> Ty {
         Ty::Named {
             path: vec!["Option".into()],
             args: vec![inner],
         }
+    }
+
+    fn handle_method(
+        &mut self,
+        inner: &Ty,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        if name != "join" {
+            return None;
+        }
+        self.reborrow(recv, Need::Own);
+        self.expect_args(args, 0, span, name);
+        Some(inner.clone())
+    }
+
+    fn sender_method(
+        &mut self,
+        elem: &Ty,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        if name != "send" {
+            return None;
+        }
+        self.reborrow(recv, Need::R);
+        if self.expect_args(args, 1, span, name) {
+            let hint = if *elem == Ty::Infer { None } else { Some(elem) };
+            let got = self.check_expr(&args[0], hint, Need::Own);
+            self.unify(elem, &got, args[0].span, name);
+        }
+        Some(Ty::Bool)
+    }
+
+    fn receiver_method(
+        &mut self,
+        elem: &Ty,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        if name != "recv" {
+            return None;
+        }
+        self.reborrow(recv, Need::R);
+        self.expect_args(args, 0, span, name);
+        Some(self.option_of(elem.clone()))
     }
 
     fn check_method(
@@ -2733,7 +3378,10 @@ impl Ck<'_> {
             ],
             Ty::Vec(_) => vec![
                 "push", "pop", "len", "is_empty", "get", "insert", "remove", "contains", "sort",
-                "reverse", "extend", "iter", "join",
+                "sort_by", "reverse", "extend", "iter", "join",
+            ],
+            Ty::Json => vec![
+                "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
             ],
             Ty::Iter(_) => vec![
                 "map",
@@ -2759,7 +3407,11 @@ impl Ck<'_> {
                     "values",
                     "keys",
                 ],
+                Some("HashSet") => vec!["insert", "remove", "contains", "len", "is_empty", "iter"],
                 Some("Option") => vec!["unwrap_or", "is_some", "is_none", "ok_or"],
+                Some("Handle") => vec!["join"],
+                Some("Sender") => vec!["send"],
+                Some("Receiver") => vec!["recv"],
                 Some(tname) => self
                     .index
                     .funcs
@@ -2829,7 +3481,15 @@ impl Ck<'_> {
             self.set_moved(&before);
             self.scopes.push(HashMap::new());
             self.bind_pat_mode(&arm.pat, &scrut, false, bind_mode);
-            let t = self.check_expr(&arm.expr, expected, Need::Own);
+            if let Some(guard) = &arm.guard {
+                let g = self.check_expr(guard, Some(&Ty::Bool), Need::Read);
+                self.unify(&Ty::Bool, &g, guard.span, "guard");
+            }
+            let t = if let Some(block) = &arm.block {
+                self.check_block(block, expected.unwrap_or(&Ty::Unit))
+            } else {
+                self.check_expr(&arm.expr, expected, Need::Own)
+            };
             self.scopes.pop();
             union.extend(self.moved_set());
             out = Some(match out {
@@ -2927,7 +3587,7 @@ impl Ck<'_> {
                 self.err(span, "E_TYPE", format!("no variant {name}"));
                 vec![]
             }
-            Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong => vec![],
+            Ty::Byte | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong => vec![],
             _ => {
                 self.err(span, "E_TYPE", format!("cannot match {}", ty.korr()));
                 vec![]
@@ -3190,6 +3850,11 @@ impl Ck<'_> {
             Ty::Vec(t) | Ty::Iter(t) => Self::has_infer(t),
             Ty::Result(a, b) | Ty::Tuple(a, b) => Self::has_infer(a) || Self::has_infer(b),
             Ty::Named { args, .. } => args.iter().any(Self::has_infer),
+            Ty::Fn { params, ret } => params.iter().any(Self::has_infer) || Self::has_infer(ret),
+            Ty::Closure { params, ret } => {
+                params.iter().any(Self::has_infer)
+                    || ret.as_ref().is_some_and(|t| Self::has_infer(t))
+            }
             _ => false,
         }
     }
@@ -3214,6 +3879,23 @@ impl Ck<'_> {
                     && a1.len() == a2.len()
                     && a1.iter().zip(a2).all(|(x, y)| Self::ty_matches(x, y))
             }
+            (Ty::Fn { params: a, ret: ar }, Ty::Fn { params: b, ret: br }) => {
+                Self::fn_matches(a, ar, b, br)
+            }
+            (
+                Ty::Fn { params: a, ret: ar },
+                Ty::Closure {
+                    params: b,
+                    ret: Some(br),
+                },
+            )
+            | (
+                Ty::Closure {
+                    params: a,
+                    ret: Some(ar),
+                },
+                Ty::Fn { params: b, ret: br },
+            ) => Self::fn_matches(a, ar, b, br),
             _ => false,
         }
     }
@@ -3251,6 +3933,30 @@ impl Ck<'_> {
     }
 }
 
+fn named1(name: &str, arg: Ty) -> Ty {
+    Ty::Named {
+        path: vec![name.to_string()],
+        args: vec![arg],
+    }
+}
+
+fn channel_ty(inner: Ty) -> Ty {
+    Ty::Tuple(
+        Box::new(named1("Sender", inner.clone())),
+        Box::new(named1("Receiver", inner)),
+    )
+}
+
+fn named_arg(ty: &Ty, name: &str) -> Option<Ty> {
+    let Ty::Named { path, args } = ty else {
+        return None;
+    };
+    if path.last().map(String::as_str) != Some(name) || args.len() != 1 {
+        return None;
+    }
+    args.first().cloned()
+}
+
 fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
     match param {
         Ty::Param(n) => {
@@ -3274,12 +3980,25 @@ fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
                 }
             }
         }
+        Ty::Fn { params, ret } => {
+            if let Ty::Fn {
+                params: gparams,
+                ret: gret,
+            } = got
+            {
+                for (p, g) in params.iter().zip(gparams.iter()) {
+                    bind_subst(p, g, subst);
+                }
+                bind_subst(ret, gret, subst);
+            }
+        }
         _ => {}
     }
 }
 
 fn lit_fits(n: i64, ty: &Ty) -> bool {
     match ty {
+        Ty::Byte => (0..=255).contains(&n),
         Ty::Int => (i32::MIN as i64) <= n && n <= (i32::MAX as i64),
         Ty::Uint => n >= 0 && n <= (u32::MAX as i64),
         Ty::Ulong => n >= 0,
@@ -3290,11 +4009,20 @@ fn lit_fits(n: i64, ty: &Ty) -> bool {
 
 fn coerce_lit(expected: Option<&Ty>) -> Ty {
     match expected {
+        Some(Ty::Byte) => Ty::Byte,
         Some(Ty::Long) => Ty::Long,
         Some(Ty::Uint) => Ty::Uint,
         Some(Ty::Ulong) => Ty::Ulong,
         Some(Ty::Float) => Ty::Float,
         Some(Ty::Int) => Ty::Int,
         _ => Ty::Int,
+    }
+}
+
+impl Ck<'_> {
+    fn fn_matches(a: &[Ty], ar: &Ty, b: &[Ty], br: &Ty) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| Self::ty_matches(x, y))
+            && Self::ty_matches(ar, br)
     }
 }
