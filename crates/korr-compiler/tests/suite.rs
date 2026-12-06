@@ -72,12 +72,14 @@ fn bad(xs w Vec<int>) Vec<int>
 #[test]
 fn borrow_json() {
     let src = "\
+fn both(a w Vec<int>, b r Vec<int>)
+  a.push(b.len())
 fn bad(xs w Vec<int>)
-  xs.push(xs.len())
+  both(xs, xs)
 ";
     assert_eq!(
         diagnostics_json(src),
-        r#"{"errors":[{"code":"E_BORROW","line":2,"col":11,"message":"cannot borrow xs as r while borrowed as w"}]}"#
+        r#"{"errors":[{"code":"E_BORROW","line":4,"col":12,"message":"cannot borrow xs as r while borrowed as w"}]}"#
     );
 }
 
@@ -87,7 +89,7 @@ fn emit_add() {
         emit_rust("fn add(a r int, b r int) int\n  a+b\n").unwrap(),
         "\
 fn add(a: i32, b: i32) -> i32 {
-    a + b
+    i32::wrapping_add(a, b)
 }
 "
     );
@@ -115,9 +117,9 @@ pub struct Point {
 }
 fn manhattan(p: Point) -> i32 {
     if p.x < 0 {
-        0 - p.x
+        i32::wrapping_sub(0, p.x)
     } else {
-        p.x + p.y
+        i32::wrapping_add(p.x, p.y)
     }
 }
 "
@@ -149,11 +151,11 @@ pub struct Rect {
     pub h: i32,
 }
 fn area(r: Rect) -> i32 {
-    r.w * r.h
+    i32::wrapping_mul(r.w, r.h)
 }
 fn move_by(r: &mut Rect, dx: i32, dy: i32) {
-    r.x = r.x + dx;
-    r.y = r.y + dy;
+    r.x = i32::wrapping_add(r.x, dx);
+    r.y = i32::wrapping_add(r.y, dy);
 }
 "
     );
@@ -161,7 +163,13 @@ fn move_by(r: &mut Rect, dx: i32, dy: i32) {
 
 #[test]
 fn emit_enum() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("03_enum.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("03_enum.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
@@ -208,7 +216,13 @@ fn parse_byte(n: i32) -> Result<i32, String> {
 
 #[test]
 fn emit_loop() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("09_loop.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("09_loop.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
@@ -216,8 +230,8 @@ fn sum_to(n: i32) -> i32 {
     let mut t = 0;
     let mut i = 1;
     while i <= n {
-        t = t + i;
-        i = i + 1;
+        t = i32::wrapping_add(t, i);
+        i = i32::wrapping_add(i, 1);
     }
     t
 }
@@ -227,7 +241,13 @@ fn sum_to(n: i32) -> i32 {
 
 #[test]
 fn emit_generic() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("06_generic.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("06_generic.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
@@ -243,7 +263,13 @@ fn both<T>(a: T, b: T) -> T {
 
 #[test]
 fn emit_vec() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("18_vec.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("18_vec.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
@@ -272,7 +298,7 @@ extern \"C\" {
     fn abs(x: i32) -> i32;
 }
 fn mag(x: i32) -> i32 {
-    unsafe { abs(x) }
+    i32::wrapping_abs(x)
 }
 "
     );
@@ -280,13 +306,19 @@ fn mag(x: i32) -> i32 {
 
 #[test]
 fn emit_mod() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("11_modules.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("11_modules.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
 mod math {
     pub fn double(n: i32) -> i32 {
-        n + n
+        i32::wrapping_add(n, n)
     }
 }
 use math::double;
@@ -319,7 +351,7 @@ impl Point {
         Point { x: 0, y: 0 }
     }
     fn dx(&self, o: Point) -> i32 {
-        self.x - o.x
+        i32::wrapping_sub(self.x, o.x)
     }
 }
 "
@@ -328,15 +360,21 @@ impl Point {
 
 #[test]
 fn emit_longs() {
-    let src = std::fs::read_to_string(pairs().into_iter().find(|p| p.ends_with("08_longs.kr")).unwrap()).unwrap();
+    let src = std::fs::read_to_string(
+        pairs()
+            .into_iter()
+            .find(|p| p.ends_with("08_longs.kr"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         emit_rust(&src).unwrap(),
         "\
 fn widen(a: i32, b: i64) -> i64 {
-    a as i64 + b
+    i64::wrapping_add(a as i64, b)
 }
 fn mask(a: u32, b: u64) -> u64 {
-    a as u64 + b
+    u64::wrapping_add(a as u64, b)
 }
 fn scale(a: f64, b: f64) -> f64 {
     a * b
@@ -358,7 +396,7 @@ fn add_ok()
         emit_rust(src).unwrap(),
         "\
 fn add(a: i32, b: i32) -> i32 {
-    a + b
+    i32::wrapping_add(a, b)
 }
 #[test]
 fn add_ok() {
