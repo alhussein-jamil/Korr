@@ -7,27 +7,30 @@ use std::process::Command;
 
 use korr_compiler::{diagnostics_json, emit_units, jit_project, jit_tests};
 
+mod lsp;
+
 const SPEC: &str = "\
 # Korr (.kr) — Compact LLM Language Card
 Blocks: 2-space indent (no braces, no semicolons). Comments: //
 Modes in fn params ONLY: r (shared loan), w (exclusive), own (move). Never write & or &mut at call sites.
-Types: bool int long uint ulong float String Vec<T> HashMap<K,V> Option<T> (A,B) T!E (Result) Error (String)
+Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> (A,B) fn(A) B T!E Error Handle<T> Sender<T> Receiver<T>
 Errors: return Ok(v) / Err(e), propagate with ?. Unused T!E is an error.
-Decls: fn f<T>(x r T) int | struct S (fields) | enum E (variants; recursive fields auto-boxed) | impl S | mod m | use p
-Control: if cond / if let Pat = e / else if / else (also expressions), while cond / while let Pat = e, for i in a..b / a..=b, for x in xs, match e (Pat => expr), break, continue, return e
-Literals & bindings: let [mut] x = e, let [mut] (a,b) = pair, [1,2,3], [0;n], [] (inferred), HashMap::new() (inferred)
-Ops: + - * / % == != < > <= >= && || ! as, assign = += -= *= /= %=
+Decls: fn f<T>(x r T) int | struct S | enum E (recursive fields auto-boxed) | impl S | extern \"C\" / \"Rust\" | mod m | use p
+Control: if / if let / else if / else (also exprs), while / while let, for i in a..b / a..=b, for x in xs, match e (Pat [if guard] => expr | indented block), break, continue, return e
+Literals & bindings: let [mut] x = e, let [mut] (a,b) = pair, [1,2,3], [0;n], [] / HashMap::new() / HashSet::new() (inferred), \"hi {x}\" (escape {{}})
+Ops: + - * / % << >> ^ == != < > <= >= && || ! as, assign = += -= *= /= %=; bit_and bit_or bit_not
 Closures & iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
 String: len is_empty is_digit is_alpha trim split lines chars contains starts_with ends_with replace to_upper to_lower parse_int parse_float push_str
-Vec: push pop len is_empty get insert remove contains sort reverse extend join iter
-HashMap: get insert remove contains_key len keys values
+Vec: push pop len is_empty get insert remove contains sort sort_by reverse extend join iter
+HashMap/HashSet: get insert remove contains_key contains len is_empty keys values iter
+Json: json_parse(s) json_stringify(j) .get(k) .at(i) .as_str() .as_int() .as_float() .as_bool() .is_null() .len()
 Option/T!E: unwrap_or is_some is_none ok_or map_err | Numeric: abs min max pow
-Prelude: print/println/eprintln(a, b, ...) to_string(x) arg(i) read_string(p) write_string(p,s) read_line() words(s) keys(m) exit(code) assert(b) assert_eq(a,b)
-Tests: @test fn name() (runs via Cranelift JIT in ms, falls back to incremental dev build for full stdlib)
-CLI: korr check <path|-> | korr test <path> | korr run <path> [args] | korr build [--release] <path> | korr fmt <path> | korr --spec
+Prelude & OS: print/println/eprintln(a, b, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir time_ms words keys spawn(f) channel() exit assert assert_eq
+Tests: @test fn name() (Cranelift JIT in ms; auto-fallback to incremental dev build for full stdlib)
+CLI: korr check <path|-> | korr test <path> | korr run <path> [args] | korr build [--release] <path> | korr fmt [--check] <path> | korr lsp | korr --spec | korr --version
 ";
 
-const USAGE: &str = "usage: korr check <path|-> | korr test <path> | korr run <path> [args...] | korr build [--release] <path> | korr fmt [--check] <path> | korr --spec | korr --version | korr --help";
+const USAGE: &str = "usage: korr check <path|-> | korr test <path> | korr run <path> [args...] | korr build [--release] <path> | korr fmt [--check] <path> | korr lsp | korr --spec | korr --version | korr --help";
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -62,6 +65,7 @@ fn main() {
             run(&path, &rest)
         }
         "fmt" => fmt_cmd(args),
+        "lsp" => lsp::serve(),
         "--spec" | "spec" => {
             print!("{SPEC}");
             0
