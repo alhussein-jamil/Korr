@@ -139,6 +139,8 @@ impl Ty {
                     "KorrTcpListener".into()
                 } else if path.last().map(String::as_str) == Some("TcpStream") && args.is_empty() {
                     "KorrTcpStream".into()
+                } else if path.last().map(String::as_str) == Some("UdpSocket") && args.is_empty() {
+                    "KorrUdpSocket".into()
                 } else if path.last().map(String::as_str) == Some("HttpResponse") && args.is_empty()
                 {
                     "KorrHttpResponse".into()
@@ -1101,6 +1103,9 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             "last",
             "clear",
             "slice",
+            "dedup",
+            "retain",
+            "chunk",
             "as_ptr",
             "as_mut_ptr",
         ],
@@ -1132,6 +1137,7 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
                     "len",
                     "values",
                     "keys",
+                    "get_or_insert",
                 ]
             }
             Some("HashSet") => vec!["insert", "remove", "contains", "len", "is_empty", "iter"],
@@ -1140,12 +1146,23 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             Some("Sender") => vec!["send"],
             Some("Receiver") => vec!["recv", "try_recv", "recv_timeout"],
             Some("TcpListener") => vec!["accept", "local_addr"],
-            Some("TcpStream") => vec!["write", "read_line", "read_all", "peer_addr"],
+            Some("TcpStream") => vec![
+                "write",
+                "read_line",
+                "read_all",
+                "peer_addr",
+                "set_read_timeout",
+                "set_write_timeout",
+            ],
+            Some("UdpSocket") => vec!["local_addr", "send_to", "recv_from"],
             Some("HttpResponse") => vec!["status", "body", "header"],
             _ => vec![],
         },
-        Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
-        other if other.numeric() => vec!["abs", "min", "max", "pow"],
+        Ty::Float => vec![
+            "abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round", "sin", "cos", "tan",
+            "log", "exp", "clamp",
+        ],
+        other if other.numeric() => vec!["abs", "min", "max", "pow", "clamp"],
         _ => vec![],
     }
 }
@@ -1482,6 +1499,14 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "channel" => "fn channel() (Sender<T>, Receiver<T>)",
         "tcp_listen" => "fn tcp_listen(addr r String) TcpListener!Error",
         "tcp_connect" => "fn tcp_connect(addr r String) TcpStream!Error",
+        "udp_bind" => "fn udp_bind(addr r String) UdpSocket!Error",
+        "walk_dir" => "fn walk_dir(path r String) Vec<String>!Error",
+        "temp_dir" => "fn temp_dir() String",
+        "is_dir" => "fn is_dir(path r String) bool",
+        "is_file" => "fn is_file(path r String) bool",
+        "remove_dir_all" => "fn remove_dir_all(path r String) int!Error",
+        "stdin_read_all" => "fn stdin_read_all() String!Error",
+        "env_vars" => "fn env_vars() HashMap<String, String>",
         "http_get" => "fn http_get(url r String) String!Error",
         "http_post" => "fn http_post(url r String, body r String) String!Error",
         "http_request" => "fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error",
@@ -1510,6 +1535,14 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "write" => "write(data r String) int!Error",
         "read_all" => "read_all() String!Error",
         "peer_addr" => "peer_addr() String!Error",
+        "set_read_timeout" => "set_read_timeout(ms r int) int!Error",
+        "set_write_timeout" => "set_write_timeout(ms r int) int!Error",
+        "send_to" => "send_to(data r String, addr r String) int!Error",
+        "recv_from" => "recv_from() (String, String)!Error",
+        "dedup" => "dedup()",
+        "retain" => "retain(pred)",
+        "chunk" => "chunk(size r int) Vec<Vec<T>>",
+        "get_or_insert" => "get_or_insert(key own K, default own V) V",
         "exit" => "fn exit(code r int)",
         "len" => "len() int",
         "push" => "push(value)",
@@ -3876,6 +3909,14 @@ impl Ck<'_> {
                         | "json_stringify"
                         | "tcp_listen"
                         | "tcp_connect"
+                        | "udp_bind"
+                        | "walk_dir"
+                        | "temp_dir"
+                        | "is_dir"
+                        | "is_file"
+                        | "remove_dir_all"
+                        | "stdin_read_all"
+                        | "env_vars"
                         | "http_get"
                         | "http_post"
                         | "http_request"
@@ -4149,6 +4190,14 @@ impl Ck<'_> {
                     "channel",
                     "tcp_listen",
                     "tcp_connect",
+                    "udp_bind",
+                    "walk_dir",
+                    "temp_dir",
+                    "is_dir",
+                    "is_file",
+                    "remove_dir_all",
+                    "stdin_read_all",
+                    "env_vars",
                     "http_get",
                     "http_post",
                     "http_request",
@@ -4778,6 +4827,58 @@ impl Ck<'_> {
                     Box::new(Ty::String),
                 )
             }
+            "udp_bind" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["UdpSocket".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                )
+            }
+            "walk_dir" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Vec(Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                )
+            }
+            "temp_dir" => {
+                self.expect_args(args, 0, span, name);
+                Ty::String
+            }
+            "is_dir" | "is_file" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Bool
+            }
+            "remove_dir_all" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
+            }
+            "stdin_read_all" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
+            }
+            "env_vars" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Named {
+                    path: vec!["HashMap".into()],
+                    args: vec![Ty::String, Ty::String],
+                }
+            }
             "http_get" => {
                 if self.expect_args(args, 1, span, name) {
                     let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
@@ -5405,6 +5506,9 @@ impl Ck<'_> {
             if path.last().map(String::as_str) == Some("TcpStream") && targs.is_empty() {
                 return self.tcp_stream_method(recv, name, args, span);
             }
+            if path.last().map(String::as_str) == Some("UdpSocket") && targs.is_empty() {
+                return self.udp_socket_method(recv, name, args, span);
+            }
             if path.last().map(String::as_str) == Some("HttpResponse") && targs.is_empty() {
                 return self.http_response_method(recv, name, args, span);
             }
@@ -5444,13 +5548,15 @@ impl Ck<'_> {
                 | "reverse"
                 | "extend"
                 | "clear"
+                | "dedup"
+                | "retain"
                 | "as_mut_ptr"
         );
         let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
         match name {
             "push" | "pop" | "len" | "is_empty" | "get" | "insert" | "remove" | "contains"
             | "sort" | "sort_by" | "reverse" | "extend" | "iter" | "join" | "first" | "last"
-            | "clear" | "slice" | "as_ptr" | "as_mut_ptr" => {
+            | "clear" | "slice" | "dedup" | "retain" | "chunk" | "as_ptr" | "as_mut_ptr" => {
                 if !write {
                     self.reborrow(recv, Need::R);
                 }
@@ -5616,6 +5722,47 @@ impl Ck<'_> {
                 self.expect_args(args, 0, span, name);
                 Ty::Unit
             }
+            "dedup" => {
+                self.expect_args(args, 0, span, name);
+                if *inner != Ty::Infer
+                    && !matches!(
+                        inner,
+                        Ty::Int
+                            | Ty::Long
+                            | Ty::Uint
+                            | Ty::Ulong
+                            | Ty::Float
+                            | Ty::Bool
+                            | Ty::Byte
+                            | Ty::String
+                    )
+                {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("dedup needs a primitive element, found {}", inner.korr()),
+                    );
+                }
+                Ty::Unit
+            }
+            "retain" => {
+                if self.expect_args(args, 1, span, name) {
+                    let hint = Ty::Fn {
+                        params: vec![inner.clone()],
+                        ret: Box::new(Ty::Bool),
+                    };
+                    let got = self.check_expr(&args[0], Some(&hint), Need::Own);
+                    self.unify(&hint, &got, args[0].span, name);
+                }
+                Ty::Unit
+            }
+            "chunk" => {
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Ty::Vec(Box::new(Ty::Vec(Box::new(inner.clone()))))
+            }
             "slice" => {
                 if self.expect_args(args, 2, span, name) {
                     let a = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
@@ -5758,9 +5905,8 @@ impl Ck<'_> {
         span: Span,
     ) -> Option<Ty> {
         match name {
-            "abs" | "min" | "max" | "pow" | "sqrt" | "floor" | "ceil" | "round" => {
-                self.reborrow(recv, Need::R)
-            }
+            "abs" | "min" | "max" | "pow" | "sqrt" | "floor" | "ceil" | "round" | "sin" | "cos"
+            | "tan" | "log" | "exp" | "clamp" => self.reborrow(recv, Need::R),
             _ => return None,
         }
         let ty = match name {
@@ -5800,7 +5946,7 @@ impl Ck<'_> {
                 }
                 base.clone()
             }
-            "sqrt" | "floor" | "ceil" | "round" => {
+            "sqrt" | "floor" | "ceil" | "round" | "sin" | "cos" | "tan" | "log" | "exp" => {
                 self.expect_args(args, 0, span, name);
                 if *base != Ty::Float {
                     self.err(
@@ -5810,6 +5956,15 @@ impl Ck<'_> {
                     );
                 }
                 Ty::Float
+            }
+            "clamp" => {
+                if self.expect_args(args, 2, span, name) {
+                    let lo = self.check_expr(&args[0], Some(base), Need::Read);
+                    self.unify(base, &lo, args[0].span, name);
+                    let hi = self.check_expr(&args[1], Some(base), Need::Read);
+                    self.unify(base, &hi, args[1].span, name);
+                }
+                base.clone()
             }
             _ => Ty::Unit,
         };
@@ -5825,10 +5980,11 @@ impl Ck<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<Ty> {
-        let write = matches!(name, "insert" | "remove");
+        let write = matches!(name, "insert" | "remove" | "get_or_insert");
         let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
         match name {
-            "get" | "insert" | "remove" | "contains_key" | "len" | "values" | "keys" => {
+            "get" | "insert" | "remove" | "contains_key" | "len" | "values" | "keys"
+            | "get_or_insert" => {
                 if !write {
                     self.reborrow(recv, Need::R);
                 }
@@ -5938,6 +6094,38 @@ impl Ck<'_> {
                     );
                 }
                 Ty::Vec(Box::new(val.clone()))
+            }
+            "get_or_insert" => {
+                let mut out_val = val.clone();
+                if self.expect_args(args, 2, span, name) {
+                    let kh = if *key == Ty::Infer { None } else { Some(key) };
+                    let vh = if *val == Ty::Infer { None } else { Some(val) };
+                    let gk = self.check_expr(&args[0], kh, Need::Own);
+                    let gv = self.check_expr(&args[1], vh, Need::Own);
+                    let nk = if *key == Ty::Infer && gk != Ty::Infer {
+                        gk.clone()
+                    } else {
+                        key.clone()
+                    };
+                    let nv = if *val == Ty::Infer && gv != Ty::Infer {
+                        gv.clone()
+                    } else {
+                        val.clone()
+                    };
+                    if *key == Ty::Infer || *val == Ty::Infer {
+                        self.refine_local(
+                            recv,
+                            Ty::Named {
+                                path: vec!["HashMap".into()],
+                                args: vec![nk, nv.clone()],
+                            },
+                        );
+                    }
+                    self.unify(key, &gk, args[0].span, name);
+                    self.unify(val, &gv, args[1].span, name);
+                    out_val = nv;
+                }
+                out_val
             }
             _ => Ty::Unit,
         };
@@ -6285,6 +6473,49 @@ impl Ck<'_> {
                 self.reborrow(recv, Need::R);
                 self.expect_args(args, 0, span, name);
                 Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            "set_read_timeout" | "set_write_timeout" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+            }
+            _ => None,
+        }
+    }
+
+    fn udp_socket_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "local_addr" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            "send_to" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 2, span, name) {
+                    let d = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &d, args[0].span, name);
+                    let a = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[1].span, name);
+                }
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+            }
+            "recv_from" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(
+                    Box::new(Ty::Tuple(vec![Ty::String, Ty::String])),
+                    Box::new(Ty::String),
+                ))
             }
             _ => None,
         }

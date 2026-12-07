@@ -359,6 +359,58 @@ impl KorrTcpStream {
             .map(|a| a.to_string())
             .map_err(|e| e.to_string())
     }
+    pub fn set_read_timeout(&self, ms: i32) -> Result<i32, String> {
+        let dur = if ms > 0 {
+            Some(std::time::Duration::from_millis(ms as u64))
+        } else {
+            None
+        };
+        self.0
+            .set_read_timeout(dur)
+            .map(|_| 0)
+            .map_err(|e| e.to_string())
+    }
+    pub fn set_write_timeout(&self, ms: i32) -> Result<i32, String> {
+        let dur = if ms > 0 {
+            Some(std::time::Duration::from_millis(ms as u64))
+        } else {
+            None
+        };
+        self.0
+            .set_write_timeout(dur)
+            .map(|_| 0)
+            .map_err(|e| e.to_string())
+    }
+}
+#[allow(dead_code)]
+pub struct KorrUdpSocket(pub std::net::UdpSocket);
+#[allow(dead_code)]
+impl KorrUdpSocket {
+    pub fn local_addr(&self) -> Result<String, String> {
+        self.0
+            .local_addr()
+            .map(|a| a.to_string())
+            .map_err(|e| e.to_string())
+    }
+    pub fn send_to(&self, data: &str, addr: &str) -> Result<i32, String> {
+        self.0
+            .send_to(data.as_bytes(), addr)
+            .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+            .map_err(|e| e.to_string())
+    }
+    pub fn recv_from(&self) -> Result<(String, String), String> {
+        let mut buf = vec![0u8; 65536];
+        let (n, peer) = self.0.recv_from(&mut buf).map_err(|e| e.to_string())?;
+        buf.truncate(n);
+        let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
+        Ok((text, peer.to_string()))
+    }
+}
+#[allow(dead_code)]
+pub fn korr_udp_bind(addr: &str) -> Result<KorrUdpSocket, String> {
+    std::net::UdpSocket::bind(addr)
+        .map(KorrUdpSocket)
+        .map_err(|e| e.to_string())
 }
 #[allow(dead_code)]
 pub fn korr_tcp_listen(addr: &str) -> Result<KorrTcpListener, String> {
@@ -1472,6 +1524,57 @@ pub fn korr_regex_find(pat: &str, text: &str) -> Option<String> {
         }
     }
     None
+}
+#[allow(dead_code)]
+pub fn korr_walk_dir(path: &str) -> Result<Vec<String>, String> {
+    fn visit(dir: &std::path::Path, out: &mut Vec<String>) -> Result<(), String> {
+        for ent in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let ent = ent.map_err(|e| e.to_string())?;
+            let p = ent.path();
+            let ft = ent.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
+                visit(&p, out)?;
+            } else {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(std::path::Path::new(path), &mut out)?;
+    out.sort();
+    Ok(out)
+}
+#[allow(dead_code)]
+pub fn korr_temp_dir() -> String {
+    std::env::temp_dir().to_string_lossy().into_owned()
+}
+#[allow(dead_code)]
+pub fn korr_is_dir(path: &str) -> bool {
+    std::path::Path::new(path).is_dir()
+}
+#[allow(dead_code)]
+pub fn korr_is_file(path: &str) -> bool {
+    std::path::Path::new(path).is_file()
+}
+#[allow(dead_code)]
+pub fn korr_remove_dir_all(path: &str) -> Result<i32, String> {
+    std::fs::remove_dir_all(path)
+        .map(|_| 0)
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_stdin_read_all() -> Result<String, String> {
+    use std::io::Read;
+    let mut out = String::new();
+    std::io::stdin()
+        .read_to_string(&mut out)
+        .map(|_| out)
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_env_vars() -> std::collections::HashMap<String, String> {
+    std::env::vars().collect()
 }
 
 "#;
@@ -3048,6 +3151,11 @@ fn emit_std_method(
         (Ty::Vec(_), "first") => format!("{r}.first().cloned()"),
         (Ty::Vec(_), "last") => format!("{r}.last().cloned()"),
         (Ty::Vec(_), "clear") => format!("{r}.clear()"),
+        (Ty::Vec(_), "dedup") => format!("{r}.dedup()"),
+        (Ty::Vec(_), "retain") => format!("{r}.retain(|x| ({a0})(x.clone()))"),
+        (Ty::Vec(_), "chunk") => {
+            format!("{r}.chunks(({a0}).max(1) as usize).map(|c| c.to_vec()).collect::<Vec<_>>()")
+        }
         (Ty::Vec(_), "slice") => format!(
             "{{ let __v = &{r}; let __a = (({a0}).max(0) as usize).min(__v.len()); let __b = (({a1}).max(0) as usize).min(__v.len()); if __a <= __b {{ __v[__a..__b].to_vec() }} else {{ Vec::new() }} }}"
         ),
@@ -3106,6 +3214,11 @@ fn emit_std_method(
         {
             format!("{r}.values().cloned().collect::<Vec<_>>()")
         }
+        (Ty::Named { path, .. }, "get_or_insert")
+            if path.last().map(String::as_str) == Some("HashMap") =>
+        {
+            format!("{r}.entry({a0}).or_insert({a1}).clone()")
+        }
         (Ty::Named { path, .. }, "insert")
             if path.last().map(String::as_str) == Some("HashSet") =>
         {
@@ -3160,11 +3273,16 @@ fn emit_std_method(
         (Ty::Float, "min") => format!("{r}.min({a0})"),
         (Ty::Float, "max") => format!("{r}.max({a0})"),
         (Ty::Float, "pow") => format!("{r}.powi({a0})"),
-        (Ty::Float, "sqrt" | "floor" | "ceil" | "round") => format!("{r}.{name}()"),
+        (Ty::Float, "sqrt" | "floor" | "ceil" | "round" | "sin" | "cos" | "tan" | "exp") => {
+            format!("{r}.{name}()")
+        }
+        (Ty::Float, "log") => format!("{r}.ln()"),
+        (Ty::Float, "clamp") => format!("f64::clamp({r}, {a0}, {a1})"),
         (ty, "abs") if ty.numeric() => format!("{}::wrapping_abs({r})", ty.rust()),
         (ty, "min") if ty.numeric() => format!("{r}.min({a0})"),
         (ty, "max") if ty.numeric() => format!("{r}.max({a0})"),
         (ty, "pow") if ty.numeric() => format!("{r}.pow({a0} as u32)"),
+        (ty, "clamp") if ty.numeric() => format!("{}::clamp({r}, {a0}, {a1})", ty.rust()),
         (Ty::Vec(_), "iter") => format!("{r}.iter().cloned()"),
         (Ty::Iter(_), "map" | "any" | "all") => format!("{r}.{name}({a0})"),
         (Ty::Iter(_), "filter") => match args.first().map(|e| &e.kind) {
@@ -3251,6 +3369,31 @@ fn emit_std_method(
             if path.last().map(String::as_str) == Some("TcpStream") =>
         {
             format!("{r}.peer_addr()")
+        }
+        (Ty::Named { path, .. }, "set_read_timeout")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.set_read_timeout({a0})")
+        }
+        (Ty::Named { path, .. }, "set_write_timeout")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.set_write_timeout({a0})")
+        }
+        (Ty::Named { path, .. }, "local_addr")
+            if path.last().map(String::as_str) == Some("UdpSocket") =>
+        {
+            format!("{r}.local_addr()")
+        }
+        (Ty::Named { path, .. }, "send_to")
+            if path.last().map(String::as_str) == Some("UdpSocket") =>
+        {
+            format!("{r}.send_to({}, {})", str_arg(0), str_arg(1))
+        }
+        (Ty::Named { path, .. }, "recv_from")
+            if path.last().map(String::as_str) == Some("UdpSocket") =>
+        {
+            format!("{r}.recv_from()")
         }
         (Ty::Named { path, .. }, "status")
             if path.last().map(String::as_str) == Some("HttpResponse") =>
@@ -3522,6 +3665,16 @@ fn emit_call(
                     rendered.get(1).cloned().unwrap_or_default()
                 )),
                 "now_iso" => Some("korr_now_iso()".into()),
+                "udp_bind" | "walk_dir" | "is_dir" | "is_file" | "remove_dir_all" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_{name}({s0})"))
+                }
+                "temp_dir" => Some("korr_temp_dir()".into()),
+                "stdin_read_all" => Some("korr_stdin_read_all()".into()),
+                "env_vars" => Some("korr_env_vars()".into()),
                 _ => None,
             };
             if let Some(text) = builtin {

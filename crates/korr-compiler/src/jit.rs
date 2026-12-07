@@ -188,8 +188,8 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
         if let Ty::Named { path, .. } = ty {
             match path.last().map(String::as_str) {
                 Some(
-                    "HashSet" | "TcpListener" | "TcpStream" | "HttpResponse" | "Handle" | "Sender"
-                    | "Receiver",
+                    "HashSet" | "TcpListener" | "TcpStream" | "UdpSocket" | "HttpResponse"
+                    | "Handle" | "Sender" | "Receiver",
                 ) => return false,
                 Some("Option") if !vec_pop_or_get_call(ck, e) && !map_get_or_remove_call(ck, e) => {
                     return false;
@@ -315,6 +315,14 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
                             | "exec"
                             | "tcp_listen"
                             | "tcp_connect"
+                            | "udp_bind"
+                            | "walk_dir"
+                            | "temp_dir"
+                            | "is_dir"
+                            | "is_file"
+                            | "remove_dir_all"
+                            | "stdin_read_all"
+                            | "env_vars"
                             | "http_get"
                             | "http_post"
                             | "http_request"
@@ -451,6 +459,7 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
                         | "Option"
                         | "TcpListener"
                         | "TcpStream"
+                        | "UdpSocket"
                         | "HttpResponse"
                         | "Handle"
                         | "Sender"
@@ -460,6 +469,7 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
         {
             false
         }
+        Some(t) if *t == Ty::Float || t.numeric() => false,
         Some(Ty::Array(elem, _)) => is_jit_array_elem(elem) && name == "len",
         Some(Ty::Param(_)) => false,
         _ => true,
