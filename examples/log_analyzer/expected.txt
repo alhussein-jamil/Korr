@@ -1,0 +1,14 @@
+rows 5
+errors 1
+fastest ERROR api 3
+ERROR 1
+INFO 2
+WARN 2
+api 4
+db 1
+slow 2
+row ERROR api 3
+row INFO api 7
+row INFO api 12
+row WARN api 30
+row WARN db 40

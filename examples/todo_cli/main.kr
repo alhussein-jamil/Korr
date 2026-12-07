@@ -1,0 +1,4 @@
+fn main() int!Error
+  store::run(args())
+
+mod store

@@ -1,0 +1,17 @@
+fn parts(line r String) (String, String, int)
+  let bits = line.split(" ")
+  let level = bits.get(0).unwrap_or("")
+  let svc = bits.get(1).unwrap_or("")
+  let ms = bits.get(2).unwrap_or("0").parse_int().unwrap_or(0)
+  (level, svc, ms)
+
+fn latency(line r String) int
+  let (_level, _svc, ms) = parts(line)
+  ms
+
+fn error_code(line r String) int
+  let (level, _svc, _ms) = parts(line)
+  if level=="ERROR"
+    1
+  else
+    0

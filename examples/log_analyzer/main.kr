@@ -1,0 +1,119 @@
+use parser::parts
+use parser::latency
+use parser::error_code
+
+fn half(lines r Vec<String>, from r int, to r int) Vec<String>
+  let mut out = []
+  let mut i = from
+  while i<to
+    out.push(lines[i])
+    i = i+1
+  out
+
+fn count_errors(lines r Vec<String>) int
+  let mut n = 0
+  let mut i = 0
+  while i<lines.len()
+    n = n+error_code(lines[i])
+    i = i+1
+  n
+
+fn worker(lines own Vec<String>, tx own Sender<int>) int
+  let n = count_errors(lines)
+  let ok = tx.send(n)
+  if ok
+    n
+  else
+    0
+
+fn launch(lines own Vec<String>, tx own Sender<int>) Handle<int>
+  spawn(move || worker(lines, tx))
+
+fn parallel_errors(lines r Vec<String>) int
+  let mid = lines.len()/2
+  let left = half(lines, 0, mid)
+  let right = half(lines, mid, lines.len())
+  let (tx1, rx1) = channel<int>()
+  let (tx2, rx2) = channel<int>()
+  let h1 = launch(left, tx1)
+  let h2 = launch(right, tx2)
+  let got1 = rx1.recv() ?? 0
+  let got2 = rx2.recv() ?? 0
+  let joined1 = h1.join()
+  let joined2 = h2.join()
+  if got1==joined1
+    if got2==joined2
+      got1+got2
+    else
+      joined1+joined2
+  else
+    joined1+joined2
+
+fn count_levels(lines r Vec<String>) HashMap<String, int>
+  let mut counts = HashMap::new()
+  let mut i = 0
+  while i<lines.len()
+    let (level, svc, ms) = parts(lines[i])
+    let n = counts.get(level) ?? 0
+    counts.insert(level, n+1)
+    let sn = counts.get(svc) ?? 0
+    counts.insert(svc, sn+1)
+    if ms>=30
+      let slow = counts.get("slow") ?? 0
+      counts.insert("slow", slow+1)
+    i = i+1
+  counts
+
+fn print_counts(counts r HashMap<String, int>)
+  for key in keys(counts)
+    let n = counts.get(key) ?? 0
+    println("{key} {n}")
+
+fn show_lines(lines w Vec<String>)
+  let found = parallel_errors(lines)
+  lines.sort_by(|a, b| latency(a)-latency(b))
+  let counts = count_levels(lines)
+  let (rows, errs, fastest) = (lines.len(), found, lines[0])
+  println("rows {rows}")
+  println("errors {errs}")
+  println("fastest {fastest}")
+  print_counts(counts)
+  let mut i = 0
+  while i<lines.len()
+    let row = lines[i]
+    println("row {row}")
+    i = i+1
+
+fn sample_lines() Vec<String>
+  ["INFO api 12", "WARN db 40", "INFO api 7", "ERROR api 3", "WARN api 30"]
+
+fn main()
+  let argv = args()
+  if argv.len()==0
+    let mut lines = sample_lines()
+    show_lines(lines)
+  else
+    let mut lines = argv
+    show_lines(lines)
+
+@test
+fn sample_summary()
+  let mut lines = sample_lines()
+  assert(lines.len()==5)
+  assert(parallel_errors(lines)==1)
+  lines.sort_by(|a, b| latency(a)-latency(b))
+  assert(lines[0]=="ERROR api 3")
+  assert(lines[4]=="WARN db 40")
+  let counts = count_levels(lines)
+  assert((counts.get("ERROR") ?? 0)==1)
+  assert((counts.get("INFO") ?? 0)==2)
+  assert((counts.get("WARN") ?? 0)==2)
+  assert((counts.get("api") ?? 0)==4)
+  assert((counts.get("db") ?? 0)==1)
+  assert((counts.get("slow") ?? 0)==2)
+  let (level, svc, ms) = parts(lines[0])
+  assert(level=="ERROR")
+  assert(svc=="api")
+  assert(ms==3)
+
+mod parser

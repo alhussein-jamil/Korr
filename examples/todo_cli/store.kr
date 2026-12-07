@@ -1,0 +1,225 @@
+struct Book
+  ids Vec<int>
+  titles Vec<String>
+  done Vec<int>
+
+fn store_path() String
+  "/tmp/korr-todo-cli.json"
+
+fn empty() Book
+  Book{ids: [], titles: [], done: []}
+
+fn sample() String
+  "[{{\"id\":1,\"title\":\"buy milk\",\"done\":false}},{{\"id\":2,\"title\":\"walk\",\"done\":true}}]"
+
+fn state(bit r int) String
+  if bit==1
+    "done"
+  else
+    "open"
+
+fn escape_title(title r String) String
+  title.replace("\\", "\\\\").replace("\"", "\\\"")
+
+fn encode(book r Book) String
+  let mut out = ""
+  let mut i = 0
+  while i<book.ids.len()
+    if i>0
+      out += ","
+    let mut flag = "false"
+    if book.done[i]==1
+      flag = "true"
+    let id = book.ids[i]
+    let title = escape_title(book.titles[i])
+    let piece = "{{\"id\":{id},\"title\":\"{title}\",\"done\":{flag}}}"
+    out += piece
+    i = i+1
+  "[" + out + "]"
+
+fn decode(text own String) Book!Error
+  let doc = json_parse(text)?
+  let mut ids = []
+  let mut titles = []
+  let mut done = []
+  let mut i = 0
+  let n = doc.len()
+  while i<n
+    let item = doc.at(i)
+    ids.push(item.get("id").as_int())
+    titles.push(item.get("title").as_str())
+    let mut bit = 0
+    if item.get("done").as_bool()
+      bit = 1
+    done.push(bit)
+    i = i+1
+  Ok(Book{ids: ids, titles: titles, done: done})
+
+fn load() Book!Error
+  let path = store_path()
+  if exists(path)
+    let text = read_string(path)?
+    return decode(text)
+  Ok(empty())
+
+fn save(book r Book) int!Error
+  let text = encode(book)
+  let doc = json_parse(text)?
+  let body = json_stringify(doc)
+  write_string(store_path(), body)
+
+fn add(book w Book, title own String)
+  let id = book.ids.len()+1
+  book.ids.push(id)
+  book.titles.push(title)
+  book.done.push(0)
+
+fn mark(book w Book, id r int)
+  let mut i = 0
+  while i<book.ids.len()
+    if book.ids[i]==id
+      book.done[i] = 1
+    i = i+1
+
+fn tally(book r Book) HashMap<String, int>
+  let mut counts = HashMap::new()
+  counts.insert("open", 0)
+  counts.insert("done", 0)
+  let mut i = 0
+  while i<book.done.len()
+    if book.done[i]==1
+      let n = counts.get("done") ?? 0
+      counts.insert("done", n+1)
+    else
+      let n = counts.get("open") ?? 0
+      counts.insert("open", n+1)
+    i = i+1
+  counts
+
+fn print_book(book r Book)
+  let mut i = 0
+  while i<book.ids.len()
+    println(book.ids[i], book.titles[i], state(book.done[i]))
+    i = i+1
+
+fn finish(book r Book) int!Error
+  let _code = save(book)?
+  let loaded = load()?
+  print_book(loaded)
+  let counts = tally(loaded)
+  println("open", counts.get("open") ?? 0)
+  println("done", counts.get("done") ?? 0)
+  Ok(0)
+
+fn tail(argv r Vec<String>) String
+  let mut out = ""
+  let mut i = 1
+  while i<argv.len()
+    if i>1
+      out += " "
+    out += argv[i]
+    i = i+1
+  out
+
+fn apply(book w Book, argv r Vec<String>) int!Error
+  let cmd = argv[0]
+  let n = argv.len()
+  if cmd=="add"
+    if n<2
+      return Err("missing title")
+    add(book, tail(argv))
+    return Ok(0)
+  if cmd=="done"
+    if n<2
+      return Err("missing id")
+    let id = argv[1].parse_int()?
+    mark(book, id)
+    return Ok(0)
+  if cmd=="list"
+    return Ok(0)
+  Err("unknown command")
+
+fn demo() int!Error
+  let mut book = decode(sample())?
+  mark(book, 1)
+  add(book, "ship korr")
+  finish(book)
+
+fn run(argv own Vec<String>) int!Error
+  if argv.len()==0
+    demo()
+  else
+    cli(argv)
+
+fn cli(argv own Vec<String>) int!Error
+  let mut book = load()?
+  let code = apply(book, argv)?
+  if code==0
+    finish(book)
+  else
+    Err("command failed")
+
+@test
+fn cli_add_done_list()
+  let mut book = empty()
+  let added = apply(book, ["add", "milk"])
+  match added
+    Ok(_) =>
+      assert(book.ids[0]==1)
+      assert(book.titles[0]=="milk")
+      assert(book.done[0]==0)
+    Err(_) => assert(false)
+  let marked = apply(book, ["done", "1"])
+  match marked
+    Ok(_) => assert(book.done[0]==1)
+    Err(_) => assert(false)
+  let listed = apply(book, ["list"])
+  match listed
+    Ok(_) => assert(book.titles.len()==1)
+    Err(_) => assert(false)
+  let missing = apply(book, ["add"])
+  match missing
+    Ok(_) => assert(false)
+    Err(_) => assert(true)
+  let unknown = apply(book, ["nope"])
+  match unknown
+    Ok(_) => assert(false)
+    Err(_) => assert(true)
+
+@test
+fn decodes_sample()
+  match decode(sample())
+    Ok(book) =>
+      assert(book.ids.len()==2)
+      assert(book.titles[0]=="buy milk")
+      assert(book.titles[1]=="walk")
+      assert(book.done[0]==0)
+      assert(book.done[1]==1)
+      let counts = tally(book)
+      assert((counts.get("open") ?? 0)==1)
+      assert((counts.get("done") ?? 0)==1)
+      assert((counts.get("later") ?? 0)==0)
+    Err(_) => assert(false)
+
+@test
+fn stores_round_trip()
+  let mut book = empty()
+  add(book, "buy milk")
+  add(book, "walk")
+  mark(book, 2)
+  match save(book)
+    Ok(_) => assert(exists(store_path()))
+    Err(_) => assert(false)
+  match load()
+    Ok(loaded) =>
+      assert(loaded.ids.len()==2)
+      assert(loaded.ids[0]==1)
+      assert(loaded.ids[1]==2)
+      assert(loaded.titles[0]=="buy milk")
+      assert(loaded.titles[1]=="walk")
+      assert(loaded.done[0]==0)
+      assert(loaded.done[1]==1)
+      let counts = tally(loaded)
+      assert((counts.get("open") ?? 0)==1)
+      assert((counts.get("done") ?? 0)==1)
+    Err(_) => assert(false)

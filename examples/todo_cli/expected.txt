@@ -1,0 +1,5 @@
+1 buy milk done
+2 walk done
+3 ship korr open
+open 1
+done 2
