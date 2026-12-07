@@ -33,27 +33,32 @@ else:
 print("theme", icons / "korr-seti.json")
 PY
 
+ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$src/package.json")
+folder=korr.korr-$ver
+
 install_one() {
   dest=$1
   mkdir -p "$dest"
-  rm -rf "$dest/korr.korr-0.1.0"
-  mkdir -p "$dest/korr.korr-0.1.0"
-  cp -a "$src/." "$dest/korr.korr-0.1.0/"
+  rm -rf "$dest/$folder"
+  mkdir -p "$dest/$folder"
+  cp -a "$src/." "$dest/$folder/"
 }
 
 install_one "$HOME/.cursor/extensions"
 mkdir -p "$HOME/.vscode/extensions"
 install_one "$HOME/.vscode/extensions"
 
-python3 - << 'PY'
-import json
+KORR_EXT_VER=$ver python3 - << 'PY'
+import json, os
 from pathlib import Path
+ver = os.environ["KORR_EXT_VER"]
 ext = Path.home() / ".cursor/extensions/extensions.json"
+folder = Path.home() / ".cursor/extensions" / f"korr.korr-{ver}"
 entry = {
     "identifier": {"id": "korr.korr"},
-    "version": "0.1.0",
-    "location": {"$mid": 1, "path": str(Path.home() / ".cursor/extensions/korr.korr-0.1.0"), "scheme": "file"},
-    "relativeLocation": "korr.korr-0.1.0",
+    "version": ver,
+    "location": {"$mid": 1, "path": str(folder), "scheme": "file"},
+    "relativeLocation": f"korr.korr-{ver}",
     "metadata": {
         "installedTimestamp": 1790000000000,
         "pinned": True,

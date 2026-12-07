@@ -2,7 +2,7 @@
   "name": "korr",
   "displayName": "Korr",
   "description": "Syntax coloring, diagnostics, and the file icon for Korr (.kr).",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "korr",
   "engines": {
     "vscode": "^1.80.0"
