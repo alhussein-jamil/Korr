@@ -4,6 +4,7 @@ mod ast;
 mod check;
 mod diag;
 mod emit;
+mod ide;
 mod jit;
 mod lex;
 mod parse;
@@ -37,10 +38,27 @@ pub fn emit_units(entry: &str, files: &[(&str, &str)]) -> Result<Vec<(String, St
 }
 
 pub fn jit_tests(src: &str) -> Result<(), String> {
+    jit_tests_only(src, None)
+}
+
+pub fn jit_tests_only(src: &str, only: Option<&str>) -> Result<(), String> {
     let checked = check_source(src, &|_| None);
-    jit::run_tests(&checked)
+    jit::run_tests(&checked, only)
 }
 
 pub fn jit_project(entry: &str, files: &[(&str, &str)]) -> Result<(), String> {
-    jit::run_tests(&checked_with(entry, files))
+    jit_project_only(entry, files, None)
 }
+
+pub fn jit_project_only(
+    entry: &str,
+    files: &[(&str, &str)],
+    only: Option<&str>,
+) -> Result<(), String> {
+    jit::run_tests(&checked_with(entry, files), only)
+}
+
+pub use ide::{
+    format_source, IdeCompletion, IdeError, IdeFold, IdeHint, IdeLens, IdePos, IdeSession, IdeSig,
+    IdeSymbol, IdeToken, TOKEN_TYPES,
+};

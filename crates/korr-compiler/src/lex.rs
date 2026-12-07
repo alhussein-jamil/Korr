@@ -129,6 +129,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                     col,
                     message: "tabs are not allowed".into(),
                     fix: None,
+                    file: String::new(),
                 });
             }
             if i >= b.len() {
@@ -196,6 +197,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
             col: 1,
             message: "unclosed delimiter".into(),
             fix: None,
+            file: String::new(),
         });
     }
     if let Some(last) = cur {
@@ -231,6 +233,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                     col: (ind as u32) + 1,
                     message: "inconsistent indent".into(),
                     fix: None,
+                    file: String::new(),
                 });
             }
         }
@@ -329,6 +332,7 @@ fn lex_one(
                 col: start_col,
                 message: "bad float".into(),
                 fix: None,
+                file: String::new(),
             })?;
             return Ok(Tok {
                 kind: Kind::Float(v),
@@ -352,6 +356,7 @@ fn lex_one(
             col: start_col,
             message: "bad integer".into(),
             fix: None,
+            file: String::new(),
         })?;
         return Ok(Tok {
             kind: Kind::Int(v),
@@ -376,6 +381,7 @@ fn lex_one(
                 col: start_col,
                 message: "expected @test".into(),
                 fix: None,
+                file: String::new(),
             });
         }
         return Ok(Tok {
@@ -512,6 +518,7 @@ fn lex_one(
                     col: start_col,
                     message: "unexpected & (Korr uses r/w/own in signatures and plain names at call sites)".into(),
                     fix: Some("remove &".into()),
+                    file: String::new(),
                 });
             }
         }
@@ -589,6 +596,7 @@ fn lex_one(
                 col: start_col,
                 message: format!("unexpected character {}", c as char),
                 fix: None,
+                file: String::new(),
             });
         }
     };
@@ -634,6 +642,7 @@ fn lex_string(
                 col: start_col,
                 message: "unterminated string".into(),
                 fix: None,
+                file: String::new(),
             });
         }
         if hole.is_none() && b[*i] == b'"' {
@@ -656,6 +665,7 @@ fn lex_string(
                     col: start_col,
                     message: "unterminated string".into(),
                     fix: None,
+                    file: String::new(),
                 });
             }
             let e = match b[*i] {
@@ -669,6 +679,7 @@ fn lex_string(
                         col: esc_col,
                         message: "bad escape".into(),
                         fix: None,
+                        file: String::new(),
                     });
                 }
             };
@@ -690,6 +701,7 @@ fn lex_string(
                     col: *col,
                     message: "bad utf-8".into(),
                     fix: None,
+                    file: String::new(),
                 });
             }
         };
@@ -769,6 +781,7 @@ fn lex_string(
             col: start_col,
             message: "unterminated string".into(),
             fix: None,
+            file: String::new(),
         });
     }
     *i += 1;

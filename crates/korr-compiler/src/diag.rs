@@ -7,6 +7,8 @@ pub(crate) struct Diag {
     pub col: u32,
     pub message: String,
     pub fix: Option<String>,
+    /// Empty for the entry file. Otherwise the module stem the diagnostic belongs to.
+    pub file: String,
 }
 
 pub fn span_before(rs: &str, line: u32) -> Option<(u32, u32)> {

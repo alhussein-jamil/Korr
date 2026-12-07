@@ -1,7 +1,7 @@
 use korr_compiler::{diagnostics_json, diagnostics_project, emit_rust, jit_tests};
 
-fn pairs() -> Vec<std::path::PathBuf> {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/token_pairs");
+fn fixtures() -> Vec<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut v: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -12,8 +12,8 @@ fn pairs() -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn token_pairs_parse() {
-    for path in pairs() {
+fn fixtures_parse() {
+    for path in fixtures() {
         let src = std::fs::read_to_string(&path).unwrap();
         let json = diagnostics_json(&src);
         assert!(
@@ -164,7 +164,7 @@ fn move_by(r: &mut Rect, dx: i32, dy: i32) {
 #[test]
 fn emit_enum() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("03_enum.kr"))
             .unwrap(),
@@ -217,7 +217,7 @@ fn parse_byte(n: i32) -> Result<i32, String> {
 #[test]
 fn emit_loop() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("09_loop.kr"))
             .unwrap(),
@@ -242,7 +242,7 @@ fn sum_to(n: i32) -> i32 {
 #[test]
 fn emit_generic() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("06_generic.kr"))
             .unwrap(),
@@ -264,7 +264,7 @@ fn both<T>(a: T, b: T) -> T {
 #[test]
 fn emit_vec() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("18_vec.kr"))
             .unwrap(),
@@ -307,7 +307,7 @@ fn mag(x: i32) -> i32 {
 #[test]
 fn emit_mod() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("11_modules.kr"))
             .unwrap(),
@@ -361,7 +361,7 @@ impl Point {
 #[test]
 fn emit_longs() {
     let src = std::fs::read_to_string(
-        pairs()
+        fixtures()
             .into_iter()
             .find(|p| p.ends_with("08_longs.kr"))
             .unwrap(),

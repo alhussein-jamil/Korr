@@ -31,6 +31,7 @@ pub struct FnItem {
     pub ret: Option<Type>,
     pub body: Option<Block>,
     pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct Param {
     pub mode: Mode,
     pub ty: Option<Type>,
     pub is_self: bool,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +85,7 @@ pub struct Path {
 pub struct Seg {
     pub name: String,
     pub tys: Vec<Type>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -91,12 +94,14 @@ pub struct StructItem {
     pub generics: Vec<String>,
     pub fields: Vec<Field>,
     pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -104,12 +109,15 @@ pub struct EnumItem {
     pub name: String,
     pub generics: Vec<String>,
     pub variants: Vec<Variant>,
+    pub span: Span,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Debug)]
 pub struct Variant {
     pub name: String,
     pub fields: Vec<Type>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +137,9 @@ pub struct ModItem {
     pub name: String,
     pub items: Option<Vec<Item>>,
     pub span: Span,
+    pub name_span: Span,
+    /// Module stem this body was loaded from. Empty when the body is inline.
+    pub origin: String,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +176,7 @@ pub enum StmtKind {
     },
     For {
         name: String,
+        at: Span,
         start: Expr,
         end: Expr,
         inclusive: bool,
@@ -226,6 +238,7 @@ pub enum ExprKind {
     Field {
         expr: Box<Expr>,
         name: String,
+        at: Span,
     },
     Index {
         expr: Box<Expr>,
@@ -247,7 +260,7 @@ pub enum ExprKind {
     If(Box<Stmt>),
     Closure {
         movable: bool,
-        params: Vec<(String, Option<Type>)>,
+        params: Vec<(String, Option<Type>, Span)>,
         body: Box<Expr>,
     },
     Tuple(Vec<Expr>),
@@ -328,7 +341,7 @@ pub struct Arm {
 pub enum Pat {
     Wild,
     Lit(Expr),
-    Bind(String),
+    Bind(String, Span),
     Variant {
         name: String,
         fields: Vec<Pat>,

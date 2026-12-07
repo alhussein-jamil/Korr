@@ -34,7 +34,7 @@ fn block_jit_ok(ck: &Checked, b: &AstBlock) -> bool {
 
 fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     match &s.kind {
-        StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_)) && expr_jit_ok(ck, init),
+        StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_, _)) && expr_jit_ok(ck, init),
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
         StmtKind::Loop { body } => block_jit_ok(ck, body),
@@ -150,7 +150,7 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                     return false;
                 }
             }
-            if let ExprKind::Field { expr, name } = &callee.kind {
+            if let ExprKind::Field { expr, name, .. } = &callee.kind {
                 if !method_jit_ok(ck, expr, name) {
                     return false;
                 }
@@ -201,7 +201,7 @@ fn map_get_or_remove_call(ck: &Checked, e: &Expr) -> bool {
     let ExprKind::Call { callee, .. } = &e.kind else {
         return false;
     };
-    let ExprKind::Field { expr, name } = &callee.kind else {
+    let ExprKind::Field { expr, name, .. } = &callee.kind else {
         return false;
     };
     matches!(name.as_str(), "get" | "remove") && ck.exprs.get(&expr.id).is_some_and(supported_map)
@@ -211,7 +211,7 @@ fn vec_pop_or_get_call(ck: &Checked, e: &Expr) -> bool {
     let ExprKind::Call { callee, .. } = &e.kind else {
         return false;
     };
-    let ExprKind::Field { expr, name } = &callee.kind else {
+    let ExprKind::Field { expr, name, .. } = &callee.kind else {
         return false;
     };
     matches!(ck.exprs.get(&expr.id), Some(Ty::Vec(_))) && matches!(name.as_str(), "pop" | "get")
@@ -248,9 +248,21 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
     }
 }
 
-pub(crate) fn run_tests(ck: &Checked) -> Result<(), String> {
+fn test_selected(func: &FuncInfo, only: Option<&str>) -> bool {
+    func.test && only.is_none_or(|name| func.path.last().map(String::as_str) == Some(name))
+}
+
+pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> {
     if !ck.errors.is_empty() {
         return Err(to_json(&ck.errors));
+    }
+    if only.is_some_and(|name| {
+        !ck.index
+            .funcs
+            .iter()
+            .any(|f| f.test && f.path.last().map(String::as_str) == Some(name))
+    }) {
+        return Err(format!("no test {}", only.unwrap_or("")));
     }
     if !supports_jit(ck) {
         return Err("JIT_FALLBACK".into());
@@ -269,7 +281,7 @@ pub(crate) fn run_tests(ck: &Checked) -> Result<(), String> {
     let mut module = JITModule::new(builder);
 
     let mut jobs: Vec<Job> = Vec::new();
-    for func in ck.index.funcs.iter().filter(|f| f.test) {
+    for func in ck.index.funcs.iter().filter(|f| test_selected(f, only)) {
         discover(ck, func, &HashMap::new(), &mut jobs);
     }
     let mut ctx = module.make_context();
@@ -298,7 +310,7 @@ pub(crate) fn run_tests(ck: &Checked) -> Result<(), String> {
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
-    for func in ck.index.funcs.iter().filter(|f| f.test) {
+    for func in ck.index.funcs.iter().filter(|f| test_selected(f, only)) {
         let key = job_key(func, &HashMap::new());
         let id = ids[&key];
         let ptr = module.get_finalized_function(id);
@@ -627,7 +639,7 @@ fn gen_stmt(
 ) -> Option<Value> {
     match &stmt.kind {
         StmtKind::Let { pat, init, .. } => {
-            if let Pat::Bind(name) = pat {
+            if let Pat::Bind(name, _) = pat {
                 let ty = expr_ty(env, init);
                 let var = bcx.declare_var(cl_ty(&ty));
                 let v = gen_expr(module, bcx, env, init);
@@ -693,6 +705,7 @@ fn gen_stmt(
             end,
             inclusive,
             body,
+            ..
         } => {
             let s = gen_expr(module, bcx, env, start);
             let end_v = gen_expr(module, bcx, env, end);
@@ -814,7 +827,7 @@ fn gen_store(
             let var = env.locals[&p.segs[0].name];
             bcx.def_var(var, val);
         }
-        ExprKind::Field { expr, name } => {
+        ExprKind::Field { expr, name, .. } => {
             let base = gen_expr(module, bcx, env, expr);
             let offset = field_offset(env, expr, name);
             bcx.ins().store(MemFlagsData::trusted(), val, base, offset);
@@ -881,7 +894,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let i = gen_expr(module, bcx, env, index);
             call_import(module, bcx, env, "korr_vec_get_i64", &[base, i])
         }
-        ExprKind::Field { expr, name } => {
+        ExprKind::Field { expr, name, .. } => {
             let base = gen_expr(module, bcx, env, expr);
             let offset = field_offset(env, expr, name);
             bcx.ins()
@@ -1221,7 +1234,7 @@ fn gen_call(
             return call_id(module, bcx, env, &key, &vals, &apply(&func.ret, &sub));
         }
     }
-    if let ExprKind::Field { expr, name } = &callee.kind {
+    if let ExprKind::Field { expr, name, .. } = &callee.kind {
         if let Some(value) = gen_method(module, bcx, env, expr, name, args) {
             return value;
         }
@@ -1421,7 +1434,7 @@ fn gen_match(
 
 fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty: &Ty) -> Value {
     match pat {
-        Pat::Wild | Pat::Bind(_) | Pat::Tuple(_, _) => bcx.ins().iconst(types::I64, 1),
+        Pat::Wild | Pat::Bind(_, _) | Pat::Tuple(_, _) => bcx.ins().iconst(types::I64, 1),
         Pat::Lit(e) => {
             let lit = match &e.kind {
                 ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
@@ -1453,7 +1466,7 @@ fn bind_pat(
 ) {
     match pat {
         Pat::Variant { fields, .. } => {
-            if let Some(Pat::Bind(n)) = fields.first() {
+            if let Some(Pat::Bind(n, _)) = fields.first() {
                 let payload = bcx
                     .ins()
                     .load(types::I64, MemFlagsData::trusted(), value, 8);
@@ -1462,7 +1475,7 @@ fn bind_pat(
                 env.locals.insert(n.clone(), var);
             }
         }
-        Pat::Bind(n) => {
+        Pat::Bind(n, _) => {
             let var = bcx.declare_var(cl_ty(ty));
             bcx.def_var(var, value);
             env.locals.insert(n.clone(), var);

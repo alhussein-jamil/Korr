@@ -64,7 +64,7 @@ fn main()
 }
 
 #[test]
-fn llm_parse_fix_hints_for_arrow_and_braces() {
+fn parse_fix_hints_for_arrow_and_braces() {
     let arrow = "fn add(a r int, b r int) -> int\n  a + b\n";
     let json = diagnostics_json(arrow);
     assert!(json.contains("\"fix\":\"omit ->\""), "got: {json}");

@@ -1028,6 +1028,7 @@ fn emit_stmt(out: &mut Out, ck: &Checked, s: &Stmt, prefix: &[String], tail: boo
             end,
             inclusive,
             body,
+            ..
         } => {
             let a = emit_expr(ck, start, prefix);
             let b = emit_expr(ck, end, prefix);
@@ -1155,7 +1156,7 @@ fn emit_place(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
                 emit_expr(ck, index, prefix)
             )
         }
-        ExprKind::Field { expr, name } => format!("{}.{}", emit_place(ck, expr, prefix), name),
+        ExprKind::Field { expr, name, .. } => format!("{}.{}", emit_place(ck, expr, prefix), name),
         _ => emit_expr(ck, e, prefix),
     }
 }
@@ -1262,7 +1263,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             }
         }
         ExprKind::Call { callee, args } => emit_call(ck, callee, args, e, prefix),
-        ExprKind::Field { expr, name } => format!("{}.{}", emit_place(ck, expr, prefix), name),
+        ExprKind::Field { expr, name, .. } => format!("{}.{}", emit_place(ck, expr, prefix), name),
         ExprKind::Index { .. } => {
             let place = emit_place(ck, e, prefix);
             match ck.exprs.get(&e.id) {
@@ -1339,7 +1340,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
         } => {
             let ps = params
                 .iter()
-                .map(|(n, _)| n.as_str())
+                .map(|(n, _, _)| n.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             let kw = if *movable { "move " } else { "" };
@@ -1439,7 +1440,7 @@ fn match_rebinds(ck: &Checked, pat: &Pat, scrut_ty: Option<&Ty>, borrowed: bool)
     };
     let mut out = String::new();
     for (p, fty) in fields.iter().zip(var.1.iter()) {
-        if let Pat::Bind(b) = p {
+        if let Pat::Bind(b, _) = p {
             let boxed = ty_mentions(fty, en_name);
             if borrowed {
                 if boxed {
@@ -1636,7 +1637,7 @@ fn emit_std_method(
                 params,
                 body,
             }) => {
-                let p = params.first().map(|(n, _)| n.as_str()).unwrap_or("x");
+                let p = params.first().map(|(n, _, _)| n.as_str()).unwrap_or("x");
                 let kw = if *movable { "move " } else { "" };
                 format!(
                     "{r}.filter({kw}|{p}| {{ let {p} = {p}.clone(); {} }})",
@@ -1816,7 +1817,7 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
             return text;
         }
     }
-    if let ExprKind::Field { expr, name } = &callee.kind {
+    if let ExprKind::Field { expr, name, .. } = &callee.kind {
         if let Some(text) = emit_std_method(ck, expr, name, args, prefix) {
             return text;
         }
@@ -1983,7 +1984,7 @@ fn emit_path(p: &Path) -> String {
 fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
     let m = if mutable { "mut " } else { "" };
     match pat {
-        Pat::Bind(n) => format!("{m}{n}"),
+        Pat::Bind(n, _) => format!("{m}{n}"),
         Pat::Tuple(xs, _) => {
             let inner = xs
                 .iter()
@@ -1999,7 +2000,7 @@ fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
 
 fn emit_for_pat(pat: &Pat) -> String {
     match pat {
-        Pat::Bind(n) => n.clone(),
+        Pat::Bind(n, _) => n.clone(),
         Pat::Tuple(xs, _) => {
             let inner = xs.iter().map(emit_for_pat).collect::<Vec<_>>().join(", ");
             format!("({inner})")
@@ -2012,7 +2013,7 @@ fn emit_for_pat(pat: &Pat) -> String {
 fn emit_pat(pat: &Pat, scrut: Option<&Ty>) -> String {
     match pat {
         Pat::Wild => "_".into(),
-        Pat::Bind(n) => n.clone(),
+        Pat::Bind(n, _) => n.clone(),
         Pat::Tuple(xs, _) => {
             let inner = xs
                 .iter()

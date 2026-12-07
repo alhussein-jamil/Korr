@@ -146,6 +146,8 @@ pub(crate) struct ParamInfo {
     pub name: String,
     pub mode: Mode,
     pub ty: Ty,
+    pub span: Span,
+    pub fact: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +159,7 @@ pub(crate) struct FuncInfo {
     pub abi: Option<String>,
     pub test: bool,
     pub body: Option<Block>,
+    pub fact: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +205,35 @@ pub(crate) struct Index {
     root: ModScope,
 }
 
+pub(crate) const F_FUNC: u8 = 1;
+pub(crate) const F_PARAM: u8 = 2;
+pub(crate) const F_LOCAL: u8 = 3;
+pub(crate) const F_STRUCT: u8 = 4;
+pub(crate) const F_FIELD: u8 = 5;
+pub(crate) const F_ENUM: u8 = 6;
+pub(crate) const F_VARIANT: u8 = 7;
+pub(crate) const F_MODULE: u8 = 8;
+pub(crate) const F_BUILTIN: u8 = 9;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Fact {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_col: u32,
+    pub ty_text: String,
+    pub mode: Option<Mode>,
+    pub kind: u8,
+    pub hover: String,
+    pub def: u32,
+    pub is_def: bool,
+    pub scope_end_line: u32,
+    pub scope_end_col: u32,
+    pub owner: String,
+    pub test: bool,
+}
+
 pub(crate) struct Checked {
     pub program: Program,
     pub errors: Vec<Diag>,
@@ -209,6 +241,7 @@ pub(crate) struct Checked {
     pub place_mode: HashMap<u32, Mode>,
     pub dropped: std::collections::HashSet<u32>,
     pub index: Index,
+    pub facts: Vec<Fact>,
 }
 
 pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> Checked {
@@ -226,11 +259,12 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
                 enums: vec![],
                 root: ModScope::new(),
             },
+            facts: Vec::new(),
         };
     }
     let mut program = parsed.program;
     let mut errors = Vec::new();
-    fill_mods(&mut program.items, load, &mut errors);
+    fill_mods(&mut program.items, load, &mut errors, "");
     crate::parse::renumber_items(&mut program.items);
     if !errors.is_empty() {
         return Checked {
@@ -245,6 +279,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
                 enums: vec![],
                 root: ModScope::new(),
             },
+            facts: Vec::new(),
         };
     }
     let mut index = Index {
@@ -264,6 +299,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     });
     index.canonicalize();
     resolve_imports(&index.root, &index, &mut errors);
+    let mut facts = Vec::new();
+    stamp_items(&program.items, "", &[], &mut index, &mut facts);
     let mut ck = Ck {
         index: &index,
         errors,
@@ -278,8 +315,15 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         mod_path: vec![],
         loop_depth: 0,
         capture: None,
+        file: String::new(),
+        facts,
+        scope_facts: vec![Vec::new()],
+        last_line: 1,
+        last_col: 1,
+        builtins: HashMap::new(),
     };
     ck.check_items(&program.items, &[]);
+    let facts = ck.facts;
     Checked {
         program,
         errors: ck.errors,
@@ -287,21 +331,34 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         place_mode: ck.place_mode,
         dropped: ck.dropped,
         index,
+        facts,
     }
 }
 
-fn fill_mods(items: &mut [Item], load: &dyn Fn(&str) -> Option<String>, errors: &mut Vec<Diag>) {
+fn fill_mods(
+    items: &mut [Item],
+    load: &dyn Fn(&str) -> Option<String>,
+    errors: &mut Vec<Diag>,
+    file: &str,
+) {
     for item in items {
         if let Item::Mod(m) = item {
             if m.items.is_none() {
                 match load(&m.name) {
                     Some(src) => {
                         let parsed = parse(&src);
+                        let start = errors.len();
                         if !parsed.errors.is_empty() {
                             errors.extend(parsed.errors);
                         }
+                        for err in &mut errors[start..] {
+                            if err.file.is_empty() {
+                                err.file = m.name.clone();
+                            }
+                        }
                         let mut nested = parsed.program.items;
-                        fill_mods(&mut nested, load, errors);
+                        fill_mods(&mut nested, load, errors, &m.name);
+                        m.origin = m.name.clone();
                         m.items = Some(nested);
                     }
                     None => errors.push(Diag {
@@ -310,10 +367,16 @@ fn fill_mods(items: &mut [Item], load: &dyn Fn(&str) -> Option<String>, errors: 
                         col: m.span.col,
                         message: format!("missing module {}", m.name),
                         fix: None,
+                        file: file.to_string(),
                     }),
                 }
             } else if let Some(nested) = m.items.as_mut() {
-                fill_mods(nested, load, errors);
+                let next = if m.origin.is_empty() {
+                    file.to_string()
+                } else {
+                    m.origin.clone()
+                };
+                fill_mods(nested, load, errors, &next);
             }
         }
     }
@@ -422,6 +485,8 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
                 name: p.name.clone(),
                 mode: p.mode,
                 ty,
+                span: p.span,
+                fact: u32::MAX,
             }
         })
         .collect();
@@ -439,6 +504,7 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
         abi,
         test: f.test,
         body: f.body.clone(),
+        fact: u32::MAX,
     });
     scope_mut(&mut index.root, prefix).funcs.push(id);
 }
@@ -470,6 +536,402 @@ fn join(prefix: &[String], name: &str) -> Vec<String> {
     let mut p = prefix.to_vec();
     p.push(name.to_string());
     p
+}
+
+pub(crate) fn mode_word(mode: Mode) -> &'static str {
+    match mode {
+        Mode::R => "r",
+        Mode::W => "w",
+        Mode::Own => "own",
+    }
+}
+
+pub(crate) fn fn_hover(info: &FuncInfo) -> String {
+    let ps = info
+        .params
+        .iter()
+        .map(|p| {
+            if p.name == "self" {
+                format!("self {}", mode_word(p.mode))
+            } else {
+                format!("{} {} {}", p.name, mode_word(p.mode), p.ty.korr())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let name = info.path.last().map(String::as_str).unwrap_or("");
+    format!("fn {name}({ps}) {}", info.ret.korr())
+}
+
+pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
+    match ty {
+        Ty::String => vec![
+            "len",
+            "is_empty",
+            "is_digit",
+            "is_alpha",
+            "trim",
+            "split",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "replace",
+            "to_upper",
+            "to_lower",
+            "chars",
+            "parse_int",
+            "parse_float",
+            "push_str",
+            "lines",
+            "slice",
+            "index_of",
+            "repeat",
+            "bytes",
+        ],
+        Ty::Vec(_) => vec![
+            "push", "pop", "len", "is_empty", "get", "insert", "remove", "contains", "sort",
+            "sort_by", "reverse", "extend", "iter", "join", "first", "last", "clear", "slice",
+        ],
+        Ty::Json => vec![
+            "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
+        ],
+        Ty::Iter(_) => vec![
+            "map",
+            "filter",
+            "sum",
+            "count",
+            "collect",
+            "any",
+            "all",
+            "enumerate",
+            "zip",
+            "fold",
+            "rev",
+        ],
+        Ty::Result(_, _) => vec!["unwrap_or", "map_err", "is_ok", "is_err"],
+        Ty::Named { path, .. } => match path.last().map(String::as_str) {
+            Some("HashMap") => {
+                vec![
+                    "get",
+                    "insert",
+                    "remove",
+                    "contains_key",
+                    "len",
+                    "values",
+                    "keys",
+                ]
+            }
+            Some("HashSet") => vec!["insert", "remove", "contains", "len", "is_empty", "iter"],
+            Some("Option") => vec!["unwrap_or", "is_some", "is_none", "ok_or"],
+            Some("Handle") => vec!["join"],
+            Some("Sender") => vec!["send"],
+            Some("Receiver") => vec!["recv"],
+            _ => vec![],
+        },
+        Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
+        other if other.numeric() => vec!["abs", "min", "max", "pow"],
+        _ => vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_fact(
+    facts: &mut Vec<Fact>,
+    name: &str,
+    file: &str,
+    span: Span,
+    ty_text: &str,
+    mode: Option<Mode>,
+    kind: u8,
+    hover: String,
+    owner: &str,
+    test: bool,
+) -> u32 {
+    if name.is_empty() {
+        return u32::MAX;
+    }
+    let id = facts.len() as u32;
+    let end_col = span.col.saturating_add(name.chars().count() as u32);
+    facts.push(Fact {
+        name: name.to_string(),
+        file: file.to_string(),
+        line: span.line,
+        col: span.col,
+        end_col,
+        ty_text: ty_text.to_string(),
+        mode,
+        kind,
+        hover,
+        def: id,
+        is_def: true,
+        scope_end_line: u32::MAX,
+        scope_end_col: u32::MAX,
+        owner: owner.to_string(),
+        test,
+    });
+    id
+}
+
+fn type_label(ty: &Type) -> String {
+    match &ty.kind {
+        TypeKind::Path(path, _) => path
+            .segs
+            .last()
+            .map(|seg| seg.name.clone())
+            .unwrap_or_default(),
+        TypeKind::Bang(ok, _) => type_label(ok),
+        _ => String::new(),
+    }
+}
+
+fn stamp_items(
+    items: &[Item],
+    file: &str,
+    prefix: &[String],
+    index: &mut Index,
+    facts: &mut Vec<Fact>,
+) {
+    for item in items {
+        match item {
+            Item::Fn(f) => stamp_fn(f, file, prefix, None, index, facts),
+            Item::Struct(s) => {
+                let path = join(prefix, &s.name);
+                let owner = path.join("::");
+                let hover = format!("struct {}", s.name);
+                push_fact(
+                    facts,
+                    &s.name,
+                    file,
+                    s.name_span,
+                    &s.name,
+                    None,
+                    F_STRUCT,
+                    hover,
+                    &owner,
+                    false,
+                );
+                if let Some(info) = index.structs.iter().find(|st| st.path == path) {
+                    let fields: Vec<(String, String)> = info
+                        .fields
+                        .iter()
+                        .map(|(n, ty)| (n.clone(), ty.korr()))
+                        .collect();
+                    for (field, fty) in fields {
+                        let fspan = s
+                            .fields
+                            .iter()
+                            .find(|f| f.name == field)
+                            .map(|f| f.span)
+                            .unwrap_or(s.name_span);
+                        push_fact(
+                            facts,
+                            &field,
+                            file,
+                            fspan,
+                            &fty,
+                            None,
+                            F_FIELD,
+                            format!("{field}: {fty}"),
+                            &owner,
+                            false,
+                        );
+                    }
+                }
+            }
+            Item::Enum(e) => {
+                let path = join(prefix, &e.name);
+                let owner = path.join("::");
+                push_fact(
+                    facts,
+                    &e.name,
+                    file,
+                    e.name_span,
+                    &e.name,
+                    None,
+                    F_ENUM,
+                    format!("enum {}", e.name),
+                    &owner,
+                    false,
+                );
+                if let Some(info) = index.enums.iter().find(|en| en.path == path) {
+                    let variants: Vec<(String, String)> = info
+                        .variants
+                        .iter()
+                        .map(|(n, tys)| {
+                            let shown = if tys.is_empty() {
+                                n.clone()
+                            } else {
+                                let inner = tys.iter().map(Ty::korr).collect::<Vec<_>>().join(", ");
+                                format!("{n}({inner})")
+                            };
+                            (n.clone(), shown)
+                        })
+                        .collect();
+                    for (name, shown) in variants {
+                        let vspan = e
+                            .variants
+                            .iter()
+                            .find(|v| v.name == name)
+                            .map(|v| v.span)
+                            .unwrap_or(e.name_span);
+                        push_fact(
+                            facts, &name, file, vspan, &e.name, None, F_VARIANT, shown, &owner,
+                            false,
+                        );
+                    }
+                }
+            }
+            Item::Impl(im) => {
+                let tname = type_label(&im.ty);
+                let mut next = prefix.to_vec();
+                next.push(tname);
+                for f in &im.fns {
+                    stamp_fn(f, file, &next, None, index, facts);
+                }
+            }
+            Item::Extern(ex) => {
+                for f in &ex.fns {
+                    stamp_fn(f, file, prefix, Some(ex.abi.as_str()), index, facts);
+                }
+            }
+            Item::Mod(m) => {
+                push_fact(
+                    facts,
+                    &m.name,
+                    file,
+                    m.name_span,
+                    "module",
+                    None,
+                    F_MODULE,
+                    format!("mod {}", m.name),
+                    "",
+                    false,
+                );
+                let next_file = if m.origin.is_empty() {
+                    file.to_string()
+                } else {
+                    m.origin.clone()
+                };
+                let mut next = prefix.to_vec();
+                next.push(m.name.clone());
+                if let Some(nested) = &m.items {
+                    stamp_items(nested, &next_file, &next, index, facts);
+                }
+            }
+            Item::Use(_) => {}
+        }
+    }
+}
+
+fn stamp_fn(
+    f: &FnItem,
+    file: &str,
+    prefix: &[String],
+    abi: Option<&str>,
+    index: &mut Index,
+    facts: &mut Vec<Fact>,
+) {
+    let abi = abi.map(|s| indexed_abi(s.to_string()));
+    let visible = if abi.as_deref() == Some("Rust") {
+        last_path_seg(&f.name)
+    } else {
+        f.name.as_str()
+    };
+    let path = join(prefix, visible);
+    let Some(pos) = index.funcs.iter().position(|func| func.path == path) else {
+        return;
+    };
+    let hover = fn_hover(&index.funcs[pos]);
+    let owner = path.join("::");
+    let test = index.funcs[pos].test;
+    let id = push_fact(
+        facts,
+        visible,
+        file,
+        f.name_span,
+        &hover,
+        None,
+        F_FUNC,
+        hover.clone(),
+        &owner,
+        test,
+    );
+    index.funcs[pos].fact = id;
+    let params: Vec<(String, Span, Ty, Mode)> = index.funcs[pos]
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.span, p.ty.clone(), p.mode))
+        .collect();
+    for (i, (name, span, ty, mode)) in params.into_iter().enumerate() {
+        let show = if name == "self" {
+            format!("self {}", mode_word(mode))
+        } else {
+            format!("{name}: {} {}", mode_word(mode), ty.korr())
+        };
+        let pid = push_fact(
+            facts,
+            &name,
+            file,
+            span,
+            &ty.korr(),
+            Some(mode),
+            F_PARAM,
+            show,
+            &owner,
+            false,
+        );
+        index.funcs[pos].params[i].fact = pid;
+    }
+}
+
+pub(crate) fn builtin_hover(name: &str) -> &'static str {
+    match name {
+        "print" | "println" | "eprintln" => "fn(values...) ",
+        "assert" => "fn assert(cond r bool)",
+        "assert_eq" => "fn assert_eq(left r T, right r T)",
+        "arg" => "fn arg(i r int) String",
+        "args" => "fn args() Vec<String>",
+        "env" => "fn env(key r String) String",
+        "read_string" => "fn read_string(path r String) String!Error",
+        "write_string" => "fn write_string(path r String, text r String) String!Error",
+        "read_bytes" => "fn read_bytes(path r String) Vec<byte>!Error",
+        "write_bytes" => "fn write_bytes(path r String, bytes r Vec<byte>) String!Error",
+        "read_line" => "fn read_line() String",
+        "exists" => "fn exists(path r String) bool",
+        "list_dir" => "fn list_dir(path r String) Vec<String>!Error",
+        "mkdir" => "fn mkdir(path r String) String!Error",
+        "remove_file" => "fn remove_file(path r String) String!Error",
+        "cwd" => "fn cwd() String",
+        "time_ms" => "fn time_ms() int",
+        "sleep_ms" => "fn sleep_ms(ms r int)",
+        "exec" => "fn exec(cmd r String, args r Vec<String>) String!Error",
+        "to_string" => "fn to_string(value) String",
+        "words" => "fn words(text r String) Vec<String>",
+        "keys" => "fn keys(map) Vec<String>",
+        "bit_and" => "fn bit_and(a r int, b r int) int",
+        "bit_or" => "fn bit_or(a r int, b r int) int",
+        "bit_not" => "fn bit_not(a r int) int",
+        "json_parse" => "fn json_parse(text r String) Json!Error",
+        "json_stringify" => "fn json_stringify(value r Json) String",
+        "spawn" => "fn spawn(f fn() ) Handle",
+        "channel" => "fn channel() (Sender<T>, Receiver<T>)",
+        "exit" => "fn exit(code r int)",
+        "len" => "len() int",
+        "push" => "push(value)",
+        "pop" => "pop() Option<T>",
+        "get" => "get(key) Option<T>",
+        "insert" => "insert(key, value)",
+        "remove" => "remove(key)",
+        "contains" => "contains(value) bool",
+        "contains_key" => "contains_key(key) bool",
+        "iter" => "iter() Iter<T>",
+        "unwrap_or" => "unwrap_or(default) T",
+        "is_some" => "is_some() bool",
+        "is_none" => "is_none() bool",
+        "ok_or" => "ok_or(err) T!E",
+        "map_err" => "map_err(f) T!F",
+        _ => "",
+    }
 }
 
 fn scope_mut<'a>(root: &'a mut ModScope, prefix: &[String]) -> &'a mut ModScope {
@@ -558,6 +1020,7 @@ fn resolve_imports(scope: &ModScope, index: &Index, errors: &mut Vec<Diag>) {
                 col: 1,
                 message: format!("undefined import {alias}"),
                 fix: None,
+                file: String::new(),
             });
         }
     }
@@ -916,6 +1379,7 @@ struct Local {
     mode: Mode,
     mutbl: bool,
     moved: bool,
+    fact: u32,
 }
 
 struct Ck<'a> {
@@ -932,6 +1396,12 @@ struct Ck<'a> {
     mod_path: Vec<String>,
     loop_depth: u32,
     capture: Option<Need>,
+    file: String,
+    facts: Vec<Fact>,
+    scope_facts: Vec<Vec<u32>>,
+    last_line: u32,
+    last_col: u32,
+    builtins: HashMap<String, u32>,
 }
 
 fn nearest(scopes: &[HashMap<String, Local>], name: &str) -> Option<String> {
@@ -1008,11 +1478,16 @@ impl Ck<'_> {
                     }
                 }
                 Item::Mod(m) => {
+                    let saved = self.file.clone();
+                    if !m.origin.is_empty() {
+                        self.file = m.origin.clone();
+                    }
                     let mut p = prefix.to_vec();
                     p.push(m.name.clone());
                     if let Some(items) = &m.items {
                         self.check_items(items, &p);
                     }
+                    self.file = saved;
                 }
                 Item::Struct(s) => self.check_struct_finite(s, prefix),
                 Item::Extern(_) | Item::Enum(_) | Item::Use(_) => {}
@@ -1048,21 +1523,15 @@ impl Ck<'_> {
         self.generics = generics;
         self.mod_path = prefix.to_vec();
         self.scopes = vec![HashMap::new()];
+        self.scope_facts = vec![Vec::new()];
         self.loans_r.clear();
         self.loans_w.clear();
         for p in &params {
-            self.scopes[0].insert(
-                p.name.clone(),
-                Local {
-                    ty: p.ty.clone(),
-                    mode: p.mode,
-                    mutbl: p.mode == Mode::W,
-                    moved: false,
-                },
-            );
+            self.bind_existing(&p.name, p.ty.clone(), p.mode, p.mode == Mode::W, p.fact);
         }
         let got = self.check_block(body, &ret);
         self.unify(&ret, &got, f.span, "function body");
+        self.close_scopes();
     }
 
     fn check_block(&mut self, b: &Block, expected: &Ty) -> Ty {
@@ -1116,6 +1585,7 @@ impl Ck<'_> {
     }
 
     fn check_stmt(&mut self, s: &Stmt, expected: &Ty) -> Ty {
+        self.mark(s.span);
         match &s.kind {
             StmtKind::Let {
                 mutable,
@@ -1138,7 +1608,7 @@ impl Ck<'_> {
             StmtKind::While { cond, body } => {
                 let lets = matches!(cond.kind, ExprKind::Let { .. });
                 if lets {
-                    self.scopes.push(HashMap::new());
+                    self.push_scope();
                 }
                 let c = self.check_expr(cond, Some(&Ty::Bool), Need::Read);
                 self.unify(&Ty::Bool, &c, cond.span, "while");
@@ -1148,7 +1618,7 @@ impl Ck<'_> {
                 self.check_block(body, &Ty::Unit);
                 self.loop_depth -= 1;
                 if lets {
-                    self.scopes.pop();
+                    self.pop_scope();
                 }
                 Ty::Unit
             }
@@ -1162,6 +1632,7 @@ impl Ck<'_> {
             }
             StmtKind::For {
                 name,
+                at,
                 start,
                 end,
                 body,
@@ -1171,22 +1642,14 @@ impl Ck<'_> {
                 let b = self.check_expr(end, Some(&Ty::Int), Need::Read);
                 self.unify(&Ty::Int, &a, start.span, "for");
                 self.unify(&Ty::Int, &b, end.span, "for");
-                self.scopes.push(HashMap::new());
-                self.scopes.last_mut().unwrap().insert(
-                    name.clone(),
-                    Local {
-                        ty: Ty::Int,
-                        mode: Mode::Own,
-                        mutbl: false,
-                        moved: false,
-                    },
-                );
+                self.push_scope();
+                self.bind_local(name, Ty::Int, Mode::Own, false, *at);
                 self.loans_r.clear();
                 self.loans_w.clear();
                 self.loop_depth += 1;
                 self.check_block(body, &Ty::Unit);
                 self.loop_depth -= 1;
-                self.scopes.pop();
+                self.pop_scope();
                 Ty::Unit
             }
             StmtKind::ForIn { pat, iter, body } => {
@@ -1202,12 +1665,12 @@ impl Ck<'_> {
                         Ty::Unit
                     }
                 };
-                self.scopes.push(HashMap::new());
+                self.push_scope();
                 self.bind_pat(pat, &elem);
                 self.loop_depth += 1;
                 self.check_block(body, &Ty::Unit);
                 self.loop_depth -= 1;
-                self.scopes.pop();
+                self.pop_scope();
                 Ty::Unit
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -1219,7 +1682,7 @@ impl Ck<'_> {
             StmtKind::If { cond, then, els } => {
                 let lets = matches!(cond.kind, ExprKind::Let { .. });
                 if lets {
-                    self.scopes.push(HashMap::new());
+                    self.push_scope();
                 }
                 let c = self.check_expr(cond, Some(&Ty::Bool), Need::Read);
                 self.unify(&Ty::Bool, &c, cond.span, "if");
@@ -1254,7 +1717,7 @@ impl Ck<'_> {
                     }
                 };
                 if lets {
-                    self.scopes.pop();
+                    self.pop_scope();
                 }
                 ty
             }
@@ -1327,6 +1790,7 @@ impl Ck<'_> {
     }
 
     fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>, need: Need) -> Ty {
+        self.mark(e.span);
         let ty = self.check_expr_inner(e, expected, need);
         self.exprs.insert(e.id, ty.clone());
         ty
@@ -1399,9 +1863,11 @@ impl Ck<'_> {
             }
             ExprKind::Binary { op, left, right } => self.check_bin(*op, left, right),
             ExprKind::Call { callee, args } => self.check_call(callee, args, expected, e.span),
-            ExprKind::Field { expr, name } => {
+            ExprKind::Field { expr, name, at } => {
                 let base = self.check_expr(expr, None, Need::R);
-                self.field_ty(&base, name, e.span)
+                let ty = self.field_ty(&base, name, *at);
+                self.note_field(&base, name, *at, &ty);
+                ty
             }
             ExprKind::Index { expr, index } => self.check_index(expr, index, Need::R, e.span),
             ExprKind::Cast { expr, ty } => {
@@ -1581,7 +2047,7 @@ impl Ck<'_> {
             if self.lookup_local(name).is_some() {
                 return self.touch(name, need, span);
             }
-            if let Some(ty) = self.unit_variant(name, expected) {
+            if let Some(ty) = self.unit_variant(name, expected, span) {
                 return ty;
             }
         }
@@ -1598,17 +2064,35 @@ impl Ck<'_> {
                     .iter()
                     .any(|v| v.0 == names[1] && v.1.is_empty())
                 {
-                    return Ty::Named {
-                        path: en.path.clone(),
+                    let enum_path = en.path.clone();
+                    let owner = enum_path.join("::");
+                    let variant = names[1].clone();
+                    let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                    let ty = Ty::Named {
+                        path: enum_path,
                         args: vec![],
                     };
+                    let fact = self.facts.iter().position(|f| {
+                        f.is_def && f.kind == F_VARIANT && f.name == variant && f.owner == owner
+                    });
+                    if let Some(id) = fact {
+                        self.note_use(at, id as u32, &ty, None);
+                    }
+                    return ty;
                 }
             }
         }
         match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
             Some(Found::Fn(id)) => {
-                let func = &self.index.funcs[id];
-                if func.params.iter().any(|p| p.name == "self") {
+                let fact = self.index.funcs[id].fact;
+                let has_self = self.index.funcs[id].params.iter().any(|p| p.name == "self");
+                let params: Vec<Ty> = self.index.funcs[id]
+                    .params
+                    .iter()
+                    .map(|p| p.ty.clone())
+                    .collect();
+                let ret = self.index.funcs[id].ret.clone();
+                if has_self {
                     self.err(
                         span,
                         "E_TYPE",
@@ -1616,19 +2100,48 @@ impl Ck<'_> {
                     );
                     return Ty::Unit;
                 }
-                Ty::Fn {
-                    params: func.params.iter().map(|p| p.ty.clone()).collect(),
-                    ret: Box::new(func.ret.clone()),
-                }
+                let ty = Ty::Fn {
+                    params,
+                    ret: Box::new(ret),
+                };
+                let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                self.note_use(at, fact, &ty, None);
+                ty
             }
-            Some(Found::Struct(id)) => Ty::Named {
-                path: self.index.structs[id].path.clone(),
-                args: vec![],
-            },
-            Some(Found::Enum(id)) => Ty::Named {
-                path: self.index.enums[id].path.clone(),
-                args: vec![],
-            },
+            Some(Found::Struct(id)) => {
+                let struct_path = self.index.structs[id].path.clone();
+                let owner = struct_path.join("::");
+                let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                let ty = Ty::Named {
+                    path: struct_path,
+                    args: vec![],
+                };
+                let fact = self
+                    .facts
+                    .iter()
+                    .position(|f| f.is_def && f.kind == F_STRUCT && f.owner == owner);
+                if let Some(id) = fact {
+                    self.note_use(at, id as u32, &ty, None);
+                }
+                ty
+            }
+            Some(Found::Enum(id)) => {
+                let enum_path = self.index.enums[id].path.clone();
+                let owner = enum_path.join("::");
+                let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                let ty = Ty::Named {
+                    path: enum_path,
+                    args: vec![],
+                };
+                let fact = self
+                    .facts
+                    .iter()
+                    .position(|f| f.is_def && f.kind == F_ENUM && f.owner == owner);
+                if let Some(id) = fact {
+                    self.note_use(at, id as u32, &ty, None);
+                }
+                ty
+            }
             None => {
                 let guess = if names.len() == 1 {
                     nearest(&self.scopes, &names[0])
@@ -1646,7 +2159,7 @@ impl Ck<'_> {
         }
     }
 
-    fn unit_variant(&mut self, name: &str, expected: Option<&Ty>) -> Option<Ty> {
+    fn unit_variant(&mut self, name: &str, expected: Option<&Ty>, span: Span) -> Option<Ty> {
         if let Some(Ty::Named { path, args }) = expected {
             if let Some(en) = self
                 .index
@@ -1655,10 +2168,18 @@ impl Ck<'_> {
                 .find(|e| &e.path == path || e.path.last() == path.last())
             {
                 if en.variants.iter().any(|v| v.0 == name && v.1.is_empty()) {
-                    return Some(Ty::Named {
+                    let ty = Ty::Named {
                         path: path.clone(),
                         args: args.clone(),
+                    };
+                    let owner = path.join("::");
+                    let fact = self.facts.iter().position(|f| {
+                        f.is_def && f.kind == F_VARIANT && f.name == name && f.owner == owner
                     });
+                    if let Some(id) = fact {
+                        self.note_use(span, id as u32, &ty, None);
+                    }
+                    return Some(ty);
                 }
             }
         }
@@ -1671,10 +2192,19 @@ impl Ck<'_> {
             })
             .collect();
         if matches.len() == 1 {
-            return Some(Ty::Named {
-                path: matches[0].path.clone(),
+            let enum_path = matches[0].path.clone();
+            let ty = Ty::Named {
+                path: enum_path.clone(),
                 args: vec![],
+            };
+            let owner = enum_path.join("::");
+            let fact = self.facts.iter().position(|f| {
+                f.is_def && f.kind == F_VARIANT && f.name == name && f.owner == owner
             });
+            if let Some(id) = fact {
+                self.note_use(span, id as u32, &ty, None);
+            }
+            return Some(ty);
         }
         None
     }
@@ -1688,6 +2218,7 @@ impl Ck<'_> {
     ) -> Ty {
         if let ExprKind::Path(path) = &callee.kind {
             if path.segs.len() == 1 && path.segs[0].name == "assert_eq" {
+                self.note_builtin("assert_eq", path.segs[0].span);
                 if args.len() != 2 {
                     self.err(span, "E_TYPE", "assert_eq takes two arguments".into());
                 } else {
@@ -1699,9 +2230,11 @@ impl Ck<'_> {
                 return Ty::Unit;
             }
             if path.segs.len() == 1 && path.segs[0].name == "spawn" {
+                self.note_builtin("spawn", path.segs[0].span);
                 return self.builtin_spawn(args, callee.id, span);
             }
             if path.segs.len() == 1 && path.segs[0].name == "channel" {
+                self.note_builtin("channel", path.segs[0].span);
                 return self.builtin_channel(&path.segs[0], args, expected, callee.id, span);
             }
             if path.segs.len() == 1
@@ -1737,9 +2270,11 @@ impl Ck<'_> {
                         | "json_stringify"
                 )
             {
+                self.note_builtin(&path.segs[0].name, path.segs[0].span);
                 return self.builtin_call(&path.segs[0].name, args, callee.id, span);
             }
             if path.segs.len() == 1 && path.segs[0].name == "assert" {
+                self.note_builtin("assert", path.segs[0].span);
                 if args.len() != 1 {
                     self.err(span, "E_TYPE", "assert takes one argument".into());
                 }
@@ -1856,9 +2391,12 @@ impl Ck<'_> {
             if let Some(Found::Fn(id)) =
                 lookup_any(self.index, &self.index.root, &self.mod_path, &names)
             {
+                let fact = self.index.funcs[id].fact;
+                let at = path.segs.last().map(|seg| seg.span).unwrap_or(span);
                 let func = &self.index.funcs[id];
                 let subst = self.infer_call(func, args, span);
                 let ret = apply(&func.ret, &subst);
+                self.note_use(at, fact, &ret, None);
                 self.exprs.insert(callee.id, ret.clone());
                 return ret;
             }
@@ -1915,7 +2453,7 @@ impl Ck<'_> {
             );
             return Ty::Unit;
         }
-        if let ExprKind::Field { expr, name } = &callee.kind {
+        if let ExprKind::Field { expr, name, at } = &callee.kind {
             let base = self.check_expr(expr, None, Need::R);
             // Re-borrow with the method's mode. The R above was only to type the receiver;
             // clear it so the real mode is the one that sticks for the arguments.
@@ -1926,6 +2464,7 @@ impl Ck<'_> {
                     self.loans_w.retain(|x| x != n);
                 }
             }
+            self.note_method(&base, name, *at);
             return self.check_method(&base, expr, name, args, span, callee.id);
         }
         self.call_value(callee, args, span)
@@ -2546,7 +3085,7 @@ impl Ck<'_> {
     fn check_closure(
         &mut self,
         movable: bool,
-        params: &[(String, Option<Type>)],
+        params: &[(String, Option<Type>, Span)],
         body: &Expr,
         expected: Option<&Ty>,
     ) -> Ty {
@@ -2559,8 +3098,8 @@ impl Ck<'_> {
             _ => None,
         };
         let mut tys = Vec::new();
-        self.scopes.push(HashMap::new());
-        for (i, (name, ann)) in params.iter().enumerate() {
+        self.push_scope();
+        for (i, (name, ann, span)) in params.iter().enumerate() {
             let ty = if let Some(t) = ann {
                 ty_of(t, &self.generics)
             } else if let Some(t) = hinted.get(i) {
@@ -2574,15 +3113,7 @@ impl Ck<'_> {
                 Ty::Unit
             };
             tys.push(ty.clone());
-            self.scopes.last_mut().unwrap().insert(
-                name.clone(),
-                Local {
-                    ty,
-                    mode: Mode::Own,
-                    mutbl: false,
-                    moved: false,
-                },
-            );
+            self.bind_local(name, ty, Mode::Own, false, *span);
         }
         let prev = self.capture;
         self.capture = Some(if movable { Need::Own } else { Need::R });
@@ -2591,7 +3122,7 @@ impl Ck<'_> {
             self.unify(want, &ret, body.span, "closure");
         }
         self.capture = prev;
-        self.scopes.pop();
+        self.pop_scope();
         if matches!(expected, Some(Ty::Fn { .. })) {
             Ty::Fn {
                 params: tys,
@@ -3574,6 +4105,7 @@ impl Ck<'_> {
                     abi: None,
                     test: false,
                     body: None,
+                    fact: func.fact,
                 };
                 let subst = self.infer_call(&dummy, args, span);
                 let ret = apply(&func.ret, &subst);
@@ -3587,79 +4119,20 @@ impl Ck<'_> {
     }
 
     fn nearest_method(&self, base: &Ty, name: &str) -> Option<String> {
-        let mut cands: Vec<&str> = match base {
-            Ty::String => vec![
-                "len",
-                "is_empty",
-                "is_digit",
-                "is_alpha",
-                "trim",
-                "split",
-                "contains",
-                "starts_with",
-                "ends_with",
-                "replace",
-                "to_upper",
-                "to_lower",
-                "chars",
-                "parse_int",
-                "parse_float",
-                "push_str",
-                "lines",
-                "slice",
-                "index_of",
-                "repeat",
-                "bytes",
-            ],
-            Ty::Vec(_) => vec![
-                "push", "pop", "len", "is_empty", "get", "insert", "remove", "contains", "sort",
-                "sort_by", "reverse", "extend", "iter", "join", "first", "last", "clear", "slice",
-            ],
-            Ty::Json => vec![
-                "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
-            ],
-            Ty::Iter(_) => vec![
-                "map",
-                "filter",
-                "sum",
-                "count",
-                "collect",
-                "any",
-                "all",
-                "enumerate",
-                "zip",
-                "fold",
-                "rev",
-            ],
-            Ty::Result(_, _) => vec!["unwrap_or", "map_err", "is_ok", "is_err"],
-            Ty::Named { path, .. } => match path.last().map(String::as_str) {
-                Some("HashMap") => vec![
-                    "get",
-                    "insert",
-                    "remove",
-                    "contains_key",
-                    "len",
-                    "values",
-                    "keys",
-                ],
-                Some("HashSet") => vec!["insert", "remove", "contains", "len", "is_empty", "iter"],
-                Some("Option") => vec!["unwrap_or", "is_some", "is_none", "ok_or"],
-                Some("Handle") => vec!["join"],
-                Some("Sender") => vec!["send"],
-                Some("Receiver") => vec!["recv"],
-                Some(tname) => self
-                    .index
-                    .funcs
-                    .iter()
-                    .filter(|f| f.path.len() >= 2 && f.path[f.path.len() - 2] == tname)
-                    .filter_map(|f| f.path.last().map(String::as_str))
-                    .collect(),
-                None => vec![],
-            },
-            Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
-            t if t.numeric() => vec!["abs", "min", "max", "pow"],
-            _ => vec![],
-        };
+        let mut cands = std_methods(base);
+        if cands.is_empty() {
+            if let Ty::Named { path, .. } = base {
+                if let Some(tname) = path.last() {
+                    cands = self
+                        .index
+                        .funcs
+                        .iter()
+                        .filter(|f| f.path.len() >= 2 && f.path[f.path.len() - 2] == *tname)
+                        .filter_map(|f| f.path.last().map(String::as_str))
+                        .collect();
+                }
+            }
+        }
         cands.sort_unstable();
         nearest_in(cands, name)
     }
@@ -3715,7 +4188,7 @@ impl Ck<'_> {
         let mut union: Vec<(usize, String)> = Vec::new();
         for arm in arms {
             self.set_moved(&before);
-            self.scopes.push(HashMap::new());
+            self.push_scope();
             self.bind_pat_mode(&arm.pat, &scrut, false, bind_mode);
             if let Some(guard) = &arm.guard {
                 let g = self.check_expr(guard, Some(&Ty::Bool), Need::Read);
@@ -3726,7 +4199,7 @@ impl Ck<'_> {
             } else {
                 self.check_expr(&arm.expr, expected, Need::Own)
             };
-            self.scopes.pop();
+            self.pop_scope();
             union.extend(self.moved_set());
             out = Some(match out {
                 None => t,
@@ -3757,21 +4230,13 @@ impl Ck<'_> {
     fn bind_pat_mode(&mut self, pat: &Pat, ty: &Ty, mutbl: bool, mode: Mode) {
         match pat {
             Pat::Wild | Pat::Lit(_) => {}
-            Pat::Bind(name) => {
+            Pat::Bind(name, span) => {
                 let effective = if mode == Mode::R && !self.index.is_copy(ty) {
                     Mode::R
                 } else {
                     Mode::Own
                 };
-                self.scopes.last_mut().unwrap().insert(
-                    name.clone(),
-                    Local {
-                        ty: ty.clone(),
-                        mode: effective,
-                        mutbl,
-                        moved: false,
-                    },
-                );
+                self.bind_local(name, ty.clone(), effective, mutbl, *span);
             }
             Pat::Variant { name, fields, span } => {
                 let payloads = self.variant_fields(ty, name, *span);
@@ -3888,10 +4353,12 @@ impl Ck<'_> {
                 self.ensure_mut(name, place.span);
                 self.touch(name, Need::W, place.span)
             }
-            ExprKind::Field { expr, name } => {
+            ExprKind::Field { expr, name, at } => {
                 self.ensure_base_mut(expr, place.span);
                 let base = self.check_expr(expr, None, Need::R);
-                self.field_ty(&base, name, place.span)
+                let ty = self.field_ty(&base, name, *at);
+                self.note_field(&base, name, *at, &ty);
+                ty
             }
             ExprKind::Index { expr, index } => {
                 self.ensure_base_mut(expr, place.span);
@@ -3940,9 +4407,9 @@ impl Ck<'_> {
                 }
             }
         }
-        let Some((moved, ty, mode)) = self
+        let Some((moved, ty, mode, fact)) = self
             .lookup_local(name)
-            .map(|loc| (loc.moved, loc.ty.clone(), loc.mode))
+            .map(|loc| (loc.moved, loc.ty.clone(), loc.mode, loc.fact))
         else {
             self.err_fix(
                 span,
@@ -3952,6 +4419,7 @@ impl Ck<'_> {
             );
             return Ty::Unit;
         };
+        self.note_use(span, fact, &ty, Some(mode));
         if moved {
             self.err(span, "E_MOVED", format!("use of moved value {name}"));
             return ty;
@@ -4149,6 +4617,211 @@ impl Ck<'_> {
         );
     }
 
+    fn mark(&mut self, span: Span) {
+        if span.line > 0 {
+            self.last_line = span.line;
+            self.last_col = span.col;
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.scope_facts.push(Vec::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.seal_frame();
+    }
+
+    fn seal_frame(&mut self) {
+        let line = self.last_line;
+        let Some(ids) = self.scope_facts.pop() else {
+            return;
+        };
+        for id in ids {
+            if let Some(fact) = self.facts.get_mut(id as usize) {
+                if fact.is_def {
+                    fact.scope_end_line = line;
+                    fact.scope_end_col = u32::MAX;
+                }
+            }
+        }
+    }
+
+    fn close_scopes(&mut self) {
+        while !self.scope_facts.is_empty() {
+            self.seal_frame();
+        }
+        self.scopes.clear();
+    }
+
+    fn push_def(
+        &mut self,
+        name: &str,
+        span: Span,
+        ty_text: &str,
+        mode: Option<Mode>,
+        kind: u8,
+        hover: String,
+    ) -> u32 {
+        let file = self.file.clone();
+        push_fact(
+            &mut self.facts,
+            name,
+            &file,
+            span,
+            ty_text,
+            mode,
+            kind,
+            hover,
+            "",
+            false,
+        )
+    }
+
+    fn track(&mut self, fact: u32) {
+        if fact == u32::MAX {
+            return;
+        }
+        if let Some(frame) = self.scope_facts.last_mut() {
+            frame.push(fact);
+        }
+    }
+
+    fn bind_local(&mut self, name: &str, ty: Ty, mode: Mode, mutbl: bool, span: Span) {
+        let hover = format!("{name}: {}", ty.korr());
+        let ty_text = ty.korr();
+        let fact = self.push_def(name, span, &ty_text, Some(mode), F_LOCAL, hover);
+        self.track(fact);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name.to_string(),
+                Local {
+                    ty,
+                    mode,
+                    mutbl,
+                    moved: false,
+                    fact,
+                },
+            );
+        }
+    }
+
+    fn bind_existing(&mut self, name: &str, ty: Ty, mode: Mode, mutbl: bool, fact: u32) {
+        self.track(fact);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name.to_string(),
+                Local {
+                    ty,
+                    mode,
+                    mutbl,
+                    moved: false,
+                    fact,
+                },
+            );
+        }
+    }
+
+    fn note_use(&mut self, span: Span, fact: u32, ty: &Ty, mode: Option<Mode>) {
+        if fact == u32::MAX || fact as usize >= self.facts.len() {
+            return;
+        }
+        let (name, kind, hover, def, owner) = {
+            let src = &self.facts[fact as usize];
+            (
+                src.name.clone(),
+                src.kind,
+                src.hover.clone(),
+                src.def,
+                src.owner.clone(),
+            )
+        };
+        let end_col = span.col.saturating_add(name.chars().count() as u32);
+        self.facts.push(Fact {
+            name,
+            file: self.file.clone(),
+            line: span.line,
+            col: span.col,
+            end_col,
+            ty_text: ty.korr(),
+            mode,
+            kind,
+            hover,
+            def,
+            is_def: false,
+            scope_end_line: 0,
+            scope_end_col: 0,
+            owner,
+            test: false,
+        });
+    }
+
+    fn note_method(&mut self, base: &Ty, name: &str, span: Span) {
+        let found = if let Ty::Named { path, .. } = base {
+            let tname = path.last().map(String::as_str).unwrap_or("");
+            self.index
+                .funcs
+                .iter()
+                .find(|func| {
+                    func.path.len() >= 2
+                        && func.path[func.path.len() - 2] == tname
+                        && func.path.last().map(String::as_str) == Some(name)
+                })
+                .map(|func| func.fact)
+        } else {
+            None
+        };
+        if let Some(fact) = found {
+            self.note_use(span, fact, &Ty::Unit, None);
+            return;
+        }
+        self.note_builtin(name, span);
+    }
+
+    fn note_builtin(&mut self, name: &str, span: Span) {
+        let fact = if let Some(id) = self.builtins.get(name).copied() {
+            id
+        } else {
+            let hover = builtin_hover(name);
+            let hover = if hover.is_empty() {
+                name.to_string()
+            } else {
+                hover.to_string()
+            };
+            let id = push_fact(
+                &mut self.facts,
+                name,
+                "",
+                Span { line: 0, col: 0 },
+                "",
+                None,
+                F_BUILTIN,
+                hover,
+                "",
+                false,
+            );
+            self.builtins.insert(name.to_string(), id);
+            id
+        };
+        self.note_use(span, fact, &Ty::Unit, None);
+    }
+
+    fn note_field(&mut self, base: &Ty, name: &str, span: Span, ty: &Ty) {
+        let Ty::Named { path, .. } = base else {
+            return;
+        };
+        let owner = path.join("::");
+        let fact = self
+            .facts
+            .iter()
+            .position(|f| f.is_def && f.kind == F_FIELD && f.name == name && f.owner == owner);
+        if let Some(id) = fact {
+            self.note_use(span, id as u32, ty, None);
+        }
+    }
+
     fn err(&mut self, span: Span, code: &'static str, message: String) {
         self.err_fix(span, code, message, None);
     }
@@ -4167,6 +4840,7 @@ impl Ck<'_> {
             col: span.col,
             message,
             fix,
+            file: self.file.clone(),
         });
     }
 }

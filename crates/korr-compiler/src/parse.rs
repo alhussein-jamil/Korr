@@ -99,6 +99,7 @@ impl P {
                 col: t.col,
                 message: message.into(),
                 fix: None,
+                file: String::new(),
             });
         }
     }
@@ -206,6 +207,7 @@ impl P {
     fn parse_fn(&mut self, test: bool, require_body: bool, extern_item: bool) -> FnItem {
         let span = self.span();
         self.bump();
+        let name_span = self.span();
         let mut name = match self.kind() {
             Kind::Ident(n) => {
                 let n = n.clone();
@@ -291,11 +293,13 @@ impl P {
             ret,
             body,
             span,
+            name_span,
         }
     }
 
     fn parse_param(&mut self) -> Param {
         if matches!(self.kind(), Kind::KwSelf) {
+            let span = self.span();
             self.bump();
             let mode = self.parse_mode();
             return Param {
@@ -303,8 +307,10 @@ impl P {
                 mode,
                 ty: None,
                 is_self: true,
+                span,
             };
         }
+        let span = self.span();
         let name = self.expect_ident("expected parameter name");
         let mode = if matches!(self.kind(), Kind::KwFn) {
             Mode::Own
@@ -322,6 +328,7 @@ impl P {
             mode,
             ty,
             is_self: false,
+            span,
         }
     }
 
@@ -480,6 +487,7 @@ impl P {
     }
 
     fn parse_seg(&mut self, in_type: bool) -> Seg {
+        let span = self.span();
         let name = self.expect_ident("expected name");
         let tys = if !matches!(self.kind(), Kind::Lt) {
             vec![]
@@ -488,7 +496,7 @@ impl P {
         } else {
             self.maybe_expr_args()
         };
-        Seg { name, tys }
+        Seg { name, tys, span }
     }
 
     fn maybe_expr_args(&mut self) -> Vec<Type> {
@@ -530,16 +538,22 @@ impl P {
     fn parse_struct(&mut self) -> StructItem {
         let span = self.span();
         self.bump();
+        let name_span = self.span();
         let name = self.expect_ident("expected name");
         let generics = self.parse_generics();
         self.expect_nl();
         self.expect_indent();
         let mut fields = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
+            let fspan = self.span();
             let fname = self.expect_ident("expected field");
             let ty = self.parse_type();
             self.expect_nl();
-            fields.push(Field { name: fname, ty });
+            fields.push(Field {
+                name: fname,
+                ty,
+                span: fspan,
+            });
         }
         self.expect_dedent();
         StructItem {
@@ -547,17 +561,21 @@ impl P {
             generics,
             fields,
             span,
+            name_span,
         }
     }
 
     fn parse_enum(&mut self) -> EnumItem {
+        let span = self.span();
         self.bump();
+        let name_span = self.span();
         let name = self.expect_ident("expected name");
         let generics = self.parse_generics();
         self.expect_nl();
         self.expect_indent();
         let mut variants = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
+            let vspan = self.span();
             let vname = self.expect_ident("expected variant");
             let mut fields = Vec::new();
             if matches!(self.kind(), Kind::LParen) {
@@ -582,6 +600,7 @@ impl P {
             variants.push(Variant {
                 name: vname,
                 fields,
+                span: vspan,
             });
         }
         self.expect_dedent();
@@ -589,6 +608,8 @@ impl P {
             name,
             generics,
             variants,
+            span,
+            name_span,
         }
     }
 
@@ -651,6 +672,7 @@ impl P {
     fn parse_mod(&mut self) -> ModItem {
         let span = self.span();
         self.bump();
+        let name_span = self.span();
         let name = self.expect_ident("expected module name");
         let items = if matches!(self.kind(), Kind::Newline) {
             self.bump();
@@ -665,7 +687,13 @@ impl P {
         } else {
             None
         };
-        ModItem { name, items, span }
+        ModItem {
+            name,
+            items,
+            span,
+            name_span,
+            origin: String::new(),
+        }
     }
 
     fn parse_use(&mut self) -> UseItem {
@@ -795,6 +823,7 @@ impl P {
         let (pat, mode) = if matches!(self.kind(), Kind::LParen) {
             (self.parse_pat(), None)
         } else {
+            let nspan = self.span();
             let name = self.expect_ident("expected name");
             let mode = if let Kind::Ident(s) = self.kind() {
                 if Mode::parse(&s).is_some() && self.lookahead_eq() {
@@ -807,7 +836,7 @@ impl P {
             } else {
                 None
             };
-            (Pat::Bind(name), mode)
+            (Pat::Bind(name, nspan), mode)
         };
         if !matches!(self.kind(), Kind::Eq) {
             self.err_here("expected =");
@@ -847,7 +876,7 @@ impl P {
         self.expect_nl();
         let body = self.parse_block();
         if let (
-            Pat::Bind(name),
+            Pat::Bind(name, at),
             ExprKind::Range {
                 start,
                 end,
@@ -859,6 +888,7 @@ impl P {
                 span,
                 kind: StmtKind::For {
                     name: name.clone(),
+                    at: *at,
                     start: (**start).clone(),
                     end: (**end).clone(),
                     inclusive: *inclusive,
@@ -1022,6 +1052,7 @@ impl P {
             }
             Kind::Ident(s) => {
                 let name = s.clone();
+                let nspan = self.span();
                 let upper = name.chars().next().is_some_and(|c| c.is_uppercase());
                 self.bump();
                 if matches!(self.kind(), Kind::LParen) {
@@ -1054,7 +1085,7 @@ impl P {
                         span,
                     }
                 } else {
-                    Pat::Bind(name)
+                    Pat::Bind(name, nspan)
                 }
             }
             _ => {
@@ -1374,12 +1405,14 @@ impl P {
                 Kind::Dot => {
                     let span = expr.span;
                     self.bump();
+                    let at = self.span();
                     let name = self.expect_ident("expected field");
                     expr = self.expr(
                         span,
                         ExprKind::Field {
                             expr: Box::new(expr),
                             name,
+                            at,
                         },
                     );
                 }
@@ -1635,13 +1668,14 @@ impl P {
                 self.err_here("expected |");
             }
             while !matches!(self.kind(), Kind::Pipe | Kind::Eof) && self.errors.is_empty() {
+                let pspan = self.span();
                 let name = self.expect_ident("expected parameter");
                 let ty = if matches!(self.kind(), Kind::Ident(_) | Kind::LParen) {
                     Some(self.parse_type())
                 } else {
                     None
                 };
-                params.push((name, ty));
+                params.push((name, ty, pspan));
                 if matches!(self.kind(), Kind::Comma) {
                     self.bump();
                 } else {
@@ -1711,6 +1745,7 @@ impl P {
                 col: s.col,
                 message: msg.to_string(),
                 fix: Some(fix.to_string()),
+                file: String::new(),
             });
         }
     }
@@ -1953,7 +1988,7 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
 
 fn renumber_pat(pat: &mut Pat, ids: &mut u32) {
     match pat {
-        Pat::Wild | Pat::Bind(_) => {}
+        Pat::Wild | Pat::Bind(_, _) => {}
         Pat::Lit(e) => renumber_expr(e, ids),
         Pat::Variant { fields, .. } => {
             for f in fields {
