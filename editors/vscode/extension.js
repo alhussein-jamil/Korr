@@ -1,6 +1,7 @@
 const vscode = require("vscode");
 const { spawn } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const collection = vscode.languages.createDiagnosticCollection("korr");
@@ -23,6 +24,8 @@ const tokenLegend = new vscode.SemanticTokensLegend(
   []
 );
 
+let output = null;
+let statusBar = null;
 let lspProc = null;
 let lspReady = false;
 let lspBroken = false;
@@ -33,19 +36,61 @@ let nextId = 1;
 let initId = 0;
 const opened = new Map();
 const waiters = new Map();
+const timers = new Map();
 let pending = [];
+
+function binName() {
+  return process.platform === "win32" ? "korr.exe" : "korr";
+}
 
 function compilerPath() {
   const configured = vscode.workspace.getConfiguration("korr").get("compiler");
   if (configured && fs.existsSync(configured)) return configured;
+  const name = binName();
   const folders = vscode.workspace.workspaceFolders || [];
   for (const folder of folders) {
-    for (const rel of ["target/release/korr", "target/debug/korr"]) {
+    for (const rel of [`target/release/${name}`, `target/debug/${name}`]) {
       const candidate = path.join(folder.uri.fsPath, rel);
       if (fs.existsSync(candidate)) return candidate;
     }
   }
+  const home = os.homedir();
+  for (const candidate of [
+    path.join(home, ".cargo", "bin", name),
+    path.join(home, ".local", "bin", name),
+  ]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
   return "korr";
+}
+
+function log(line) {
+  if (output) output.appendLine(line);
+}
+
+function updateStatusVisibility() {
+  if (!statusBar) return;
+  const active = vscode.window.activeTextEditor;
+  const hasKorr =
+    (active && active.document.languageId === "korr") ||
+    vscode.workspace.textDocuments.some((doc) => doc.languageId === "korr");
+  if (hasKorr) statusBar.show();
+  else statusBar.hide();
+}
+
+function setStatus(state, detail) {
+  if (!statusBar) return;
+  if (state === "ready") {
+    statusBar.text = "$(check) Korr";
+    statusBar.tooltip = detail || "Korr language server ready (click for output)";
+  } else if (state === "starting") {
+    statusBar.text = "$(sync~spin) Korr";
+    statusBar.tooltip = detail || "Starting Korr language server...";
+  } else {
+    statusBar.text = "$(warning) Korr";
+    statusBar.tooltip = detail || "Korr LSP unavailable — using fallback checker (click for output)";
+  }
+  updateStatusVisibility();
 }
 
 function send(method, params, id) {
@@ -56,7 +101,7 @@ function send(method, params, id) {
   lspProc.stdin.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
 }
 
-function failLsp() {
+function failLsp(reason) {
   if (stopping || lspBroken) return;
   lspBroken = true;
   lspReady = false;
@@ -68,6 +113,8 @@ function failLsp() {
   waiters.clear();
   pending = [];
   if (proc) proc.kill();
+  if (reason) log(`[lsp] ${reason}`);
+  setStatus("fallback", reason ? `Korr LSP fallback: ${reason}` : undefined);
   for (const document of vscode.workspace.textDocuments) {
     if (document.languageId === "korr") lintWithCheck(document);
   }
@@ -84,12 +131,20 @@ function onLspMessage(msg) {
     lspReady = true;
     clearTimeout(readyTimer);
     send("initialized", {});
+    setStatus("ready");
     const jobs = pending.splice(0, pending.length);
     for (const job of jobs) job();
   }
   if (msg.method === "textDocument/publishDiagnostics" && msg.params) {
     applyLspDiagnostics(msg.params);
   }
+}
+
+function toSeverity(sev) {
+  if (sev === 2) return vscode.DiagnosticSeverity.Warning;
+  if (sev === 3) return vscode.DiagnosticSeverity.Information;
+  if (sev === 4) return vscode.DiagnosticSeverity.Hint;
+  return vscode.DiagnosticSeverity.Error;
 }
 
 function applyLspDiagnostics(params) {
@@ -100,7 +155,7 @@ function applyLspDiagnostics(params) {
     return;
   }
   const diagnostics = (params.diagnostics || []).map((d) => {
-    const item = new vscode.Diagnostic(toRange(d.range), d.message || "error", vscode.DiagnosticSeverity.Error);
+    const item = new vscode.Diagnostic(toRange(d.range), d.message || "error", toSeverity(d.severity));
     item.source = "korr";
     if (typeof d.code === "string") item.code = d.code;
     else if (d.code && typeof d.code.value === "string") item.code = d.code.value;
@@ -136,27 +191,37 @@ function startLsp() {
   if (lspBroken) return false;
   if (lspProc) return true;
   const bin = compilerPath();
-  if (bin !== "korr" && !fs.existsSync(bin)) return false;
+  if (bin !== "korr" && !fs.existsSync(bin)) {
+    setStatus("fallback", `Korr binary not found: ${bin}`);
+    return false;
+  }
   let child;
   try {
     child = spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
-  } catch {
+  } catch (err) {
+    log(`[lsp] failed to spawn ${bin}: ${err.message}`);
+    setStatus("fallback", `Failed to spawn ${bin}`);
     return false;
   }
   lspProc = child;
   lspBuf = Buffer.alloc(0);
   lspReady = false;
-  child.stderr.on("data", () => {});
+  setStatus("starting", `Starting ${bin} lsp...`);
+  log(`[lsp] started ${bin} lsp`);
+  child.stderr.on("data", (chunk) => {
+    const text = chunk.toString("utf8").trimEnd();
+    if (text) log(`[lsp stderr] ${text}`);
+  });
   child.stdout.on("data", (chunk) => {
     lspBuf = Buffer.concat([lspBuf, chunk]);
     drainLsp();
   });
-  child.stdin.on("error", () => failLsp());
-  child.on("error", () => failLsp());
-  child.on("close", () => {
+  child.stdin.on("error", (err) => failLsp(`stdin error: ${err.message}`));
+  child.on("error", (err) => failLsp(`process error: ${err.message}`));
+  child.on("close", (code) => {
     lspProc = null;
     lspReady = false;
-    if (!stopping) failLsp();
+    if (!stopping) failLsp(`exited with code ${code}`);
   });
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   initId = nextId++;
@@ -176,9 +241,28 @@ function startLsp() {
   );
   clearTimeout(readyTimer);
   readyTimer = setTimeout(() => {
-    if (!lspReady) failLsp();
+    if (!lspReady) failLsp("initialize timed out");
   }, 4000);
   return true;
+}
+
+function restartLsp() {
+  stopping = true;
+  clearTimeout(readyTimer);
+  const proc = lspProc;
+  lspProc = null;
+  lspReady = false;
+  opened.clear();
+  for (const [, resolve] of waiters) resolve(null);
+  waiters.clear();
+  pending = [];
+  if (proc) proc.kill();
+  stopping = false;
+  lspBroken = false;
+  log("[lsp] restarting...");
+  for (const document of vscode.workspace.textDocuments) {
+    if (document.languageId === "korr") schedule(document);
+  }
 }
 
 function request(method, params) {
@@ -318,18 +402,23 @@ function lintWithCheck(document) {
   child.stdin.end();
 }
 
-let timer;
 function schedule(document) {
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    if (!startLsp()) {
-      lintWithCheck(document);
-      return;
-    }
-    const job = () => syncDocument(document);
-    if (lspReady) job();
-    else pending.push(job);
-  }, 200);
+  const key = document.uri.toString();
+  const prev = timers.get(key);
+  if (prev) clearTimeout(prev);
+  timers.set(
+    key,
+    setTimeout(() => {
+      timers.delete(key);
+      if (!startLsp()) {
+        lintWithCheck(document);
+        return;
+      }
+      const job = () => syncDocument(document);
+      if (lspReady) job();
+      else pending.push(job);
+    }, 150)
+  );
 }
 
 function completionKind(kind) {
@@ -373,6 +462,7 @@ function toDocumentSymbol(symbol) {
 }
 
 function runTool(args, cwd) {
+  const started = Date.now();
   return new Promise((resolve) => {
     const bin = compilerPath();
     const child = spawn(bin, args, { cwd: cwd || undefined });
@@ -384,8 +474,10 @@ function runTool(args, cwd) {
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
     });
-    child.on("error", () => resolve({ code: 1, stdout, stderr: `Korr compiler not found (${bin})` }));
-    child.on("close", (code) => resolve({ code: code || 0, stdout, stderr }));
+    child.on("error", () =>
+      resolve({ code: 1, stdout, stderr: `Korr compiler not found (${bin})`, elapsedMs: Date.now() - started })
+    );
+    child.on("close", (code) => resolve({ code: code || 0, stdout, stderr, elapsedMs: Date.now() - started }));
   });
 }
 
@@ -393,6 +485,21 @@ function activeKorr() {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.document.languageId !== "korr") return null;
   return editor;
+}
+
+async function saveIfDirty(document) {
+  if (document && document.isDirty) {
+    await document.save();
+  }
+}
+
+function reportToolOutput(title, result, revealOnSuccess) {
+  if (output) {
+    output.appendLine(`\n=== ${title} (${result.elapsedMs}ms) ===`);
+    if (result.stdout.trim()) output.appendLine(result.stdout.trimEnd());
+    if (result.stderr.trim()) output.appendLine(result.stderr.trimEnd());
+    if (result.code !== 0 || revealOnSuccess) output.show(true);
+  }
 }
 
 function registerProviders(context) {
@@ -403,9 +510,11 @@ function registerProviders(context) {
         await ensureDoc(document);
         const result = await request("textDocument/hover", posParams(document, position));
         if (!result || !result.contents) return null;
+        const isMarkdown = typeof result.contents === "object" && result.contents.kind === "markdown";
         const text = typeof result.contents === "string" ? result.contents : result.contents.value;
         if (!text) return null;
-        return new vscode.Hover(text);
+        const md = isMarkdown ? new vscode.MarkdownString(text) : new vscode.MarkdownString().appendCodeblock(text, "korr");
+        return new vscode.Hover(md);
       },
     }),
     vscode.languages.registerDefinitionProvider(sel, {
@@ -546,6 +655,7 @@ function registerProviders(context) {
     ),
     vscode.languages.registerInlayHintsProvider(sel, {
       async provideInlayHints(document, range) {
+        if (!vscode.workspace.getConfiguration("korr").get("inlayHints.enabled", true)) return [];
         await ensureDoc(document);
         const result = await request("textDocument/inlayHint", {
           ...docUri(document),
@@ -557,24 +667,29 @@ function registerProviders(context) {
         if (!Array.isArray(result)) return [];
         return result.map((hint) => {
           const pos = hint.position || { line: 0, character: 0 };
-          return new vscode.InlayHint(
-            new vscode.Position(pos.line || 0, pos.character || 0),
-            hint.label || "",
-            vscode.InlayHintKind.Parameter
-          );
+          const kind = hint.kind === 1 ? vscode.InlayHintKind.Type : vscode.InlayHintKind.Parameter;
+          return new vscode.InlayHint(new vscode.Position(pos.line || 0, pos.character || 0), hint.label || "", kind);
         });
       },
     }),
     vscode.languages.registerCodeActionsProvider(sel, {
-      async provideCodeActions(document, range) {
+      async provideCodeActions(document, range, actionContext) {
         await ensureDoc(document);
+        const diagnostics = ((actionContext && actionContext.diagnostics) || []).map((d) => ({
+          range: {
+            start: { line: d.range.start.line, character: d.range.start.character },
+            end: { line: d.range.end.line, character: d.range.end.character },
+          },
+          message: d.message,
+          code: d.code,
+        }));
         const result = await request("textDocument/codeAction", {
           ...docUri(document),
           range: {
             start: { line: range.start.line, character: range.start.character },
             end: { line: range.end.line, character: range.end.character },
           },
-          context: { diagnostics: [] },
+          context: { diagnostics },
         });
         if (!Array.isArray(result)) return [];
         return result.map((action) => {
@@ -611,22 +726,9 @@ function registerProviders(context) {
 
 function registerCommands(context) {
   context.subscriptions.push(
-    vscode.commands.registerCommand("korr.restart", () => {
-      stopping = true;
-      clearTimeout(readyTimer);
-      const proc = lspProc;
-      lspProc = null;
-      lspReady = false;
-      opened.clear();
-      for (const [, resolve] of waiters) resolve(null);
-      waiters.clear();
-      pending = [];
-      if (proc) proc.kill();
-      stopping = false;
-      lspBroken = false;
-      for (const document of vscode.workspace.textDocuments) {
-        if (document.languageId === "korr") schedule(document);
-      }
+    vscode.commands.registerCommand("korr.restart", () => restartLsp()),
+    vscode.commands.registerCommand("korr.showOutput", () => {
+      if (output) output.show(true);
     }),
     vscode.commands.registerCommand("korr.check", async () => {
       const editor = activeKorr();
@@ -636,21 +738,30 @@ function registerCommands(context) {
     }),
     vscode.commands.registerCommand("korr.test", async () => {
       const editor = activeKorr();
+      if (editor) await saveIfDirty(editor.document);
       const folder = editor ? path.dirname(editor.document.uri.fsPath) : undefined;
       const target = editor ? editor.document.uri.fsPath : ".";
       const result = await runTool(["test", target], folder);
+      reportToolOutput(`korr test ${path.basename(target)}`, result, false);
       const text = (result.stderr || result.stdout || "ok").trim();
-      if (result.code === 0) vscode.window.showInformationMessage("Korr tests passed");
-      else vscode.window.showErrorMessage(text || "Korr tests failed");
+      if (result.code === 0) vscode.window.showInformationMessage(`Korr tests passed (${result.elapsedMs}ms)`);
+      else vscode.window.showErrorMessage(text.split("\n")[0] || "Korr tests failed");
     }),
     vscode.commands.registerCommand("korr.run", async () => {
       const editor = activeKorr();
       if (!editor) return;
-      const folder = path.dirname(editor.document.uri.fsPath);
-      const result = await runTool(["run", editor.document.uri.fsPath], folder);
+      await saveIfDirty(editor.document);
+      const target = editor.document.uri.fsPath;
+      const folder = path.dirname(target);
+      const result = await runTool(["run", target], folder);
+      reportToolOutput(`korr run ${path.basename(target)}`, result, true);
       const text = (result.stdout || result.stderr || "").trim();
-      if (result.code === 0) vscode.window.showInformationMessage(text || "Korr run finished");
-      else vscode.window.showErrorMessage(text || "Korr run failed");
+      if (result.code === 0) {
+        const firstLine = text.split("\n")[0];
+        vscode.window.showInformationMessage(firstLine || "Korr run finished");
+      } else {
+        vscode.window.showErrorMessage(text.split("\n")[0] || "Korr run failed");
+      }
     }),
     vscode.commands.registerCommand("korr.format", () => {
       const editor = activeKorr();
@@ -660,18 +771,28 @@ function registerCommands(context) {
     vscode.commands.registerCommand("korr.runTest", async (uri, name) => {
       const target = typeof uri === "string" ? vscode.Uri.parse(uri).fsPath : uri;
       if (!target || !name) return;
+      const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === target);
+      if (doc) await saveIfDirty(doc);
       const result = await runTool(["test", target, name], path.dirname(target));
+      reportToolOutput(`korr test ${name}`, result, false);
       const text = (result.stderr || result.stdout || "").trim();
-      if (result.code === 0) vscode.window.showInformationMessage(`${name} passed`);
-      else vscode.window.showErrorMessage(text || `${name} failed`);
+      if (result.code === 0) vscode.window.showInformationMessage(`${name} passed (${result.elapsedMs}ms)`);
+      else vscode.window.showErrorMessage(text.split("\n")[0] || `${name} failed`);
     })
   );
 }
 
 function activate(context) {
-  context.subscriptions.push(collection);
+  output = vscode.window.createOutputChannel("Korr");
+  statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBar.command = "korr.showOutput";
+  context.subscriptions.push(collection, output, statusBar);
+
   const kick = (document) => {
-    if (document.languageId === "korr") schedule(document);
+    if (document.languageId === "korr") {
+      updateStatusVisibility();
+      schedule(document);
+    }
   };
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(kick));
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => kick(event.document)));
@@ -685,18 +806,34 @@ function activate(context) {
     vscode.workspace.onDidCloseTextDocument((document) => {
       collection.delete(document.uri);
       const uri = document.uri.toString();
+      const pendingTimer = timers.get(uri);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        timers.delete(uri);
+      }
       opened.delete(uri);
       if (lspReady && lspProc) send("textDocument/didClose", { textDocument: { uri } });
+      updateStatusVisibility();
+    })
+  );
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(() => updateStatusVisibility())
+  );
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("korr.compiler")) restartLsp();
     })
   );
   registerProviders(context);
   registerCommands(context);
+  updateStatusVisibility();
   for (const document of vscode.workspace.textDocuments) kick(document);
 }
 
 function deactivate() {
   stopping = true;
-  clearTimeout(timer);
+  for (const [, handle] of timers) clearTimeout(handle);
+  timers.clear();
   clearTimeout(readyTimer);
   const proc = lspProc;
   lspProc = null;

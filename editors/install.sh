@@ -39,7 +39,7 @@ folder=korr.korr-$ver
 install_one() {
   dest=$1
   mkdir -p "$dest"
-  rm -rf "$dest/$folder"
+  rm -rf "$dest"/korr.korr-*
   mkdir -p "$dest/$folder"
   cp -a "$src/." "$dest/$folder/"
 }

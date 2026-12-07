@@ -1,13 +1,41 @@
 {
   "name": "korr",
   "displayName": "Korr",
-  "description": "Syntax coloring, diagnostics, and the file icon for Korr (.kr).",
-  "version": "0.1.2",
+  "description": "Language support for Korr (.kr): syntax highlighting, diagnostics, completion, formatting, and test runner.",
+  "version": "0.1.3",
   "publisher": "korr",
+  "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#1C2430",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alhussein-jamil/Korr.git"
+  },
+  "homepage": "https://github.com/alhussein-jamil/Korr#readme",
+  "bugs": {
+    "url": "https://github.com/alhussein-jamil/Korr/issues"
+  },
+  "keywords": [
+    "korr",
+    "kr",
+    "language",
+    "lsp",
+    "cranelift",
+    "rust",
+    "syntax"
+  ],
   "engines": {
     "vscode": "^1.80.0"
   },
-  "categories": ["Programming Languages", "Linters"],
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Snippets"
+  ],
   "main": "./extension.js",
   "activationEvents": [
     "onLanguage:korr",
@@ -16,7 +44,8 @@
     "onCommand:korr.test",
     "onCommand:korr.run",
     "onCommand:korr.format",
-    "onCommand:korr.runTest"
+    "onCommand:korr.runTest",
+    "onCommand:korr.showOutput"
   ],
   "contributes": {
     "configuration": {
@@ -25,7 +54,12 @@
         "korr.compiler": {
           "type": "string",
           "default": "",
-          "description": "Path to the korr binary. Empty uses target/release/korr, then target/debug/korr, then PATH."
+          "description": "Path to the korr binary. When empty, checks workspace target/release/korr, target/debug/korr, ~/.cargo/bin/korr, ~/.local/bin/korr, then PATH."
+        },
+        "korr.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline type and parameter inlay hints for Korr files."
         }
       }
     },
@@ -73,7 +107,8 @@
       { "command": "korr.test", "title": "Korr: Test", "icon": "$(beaker)" },
       { "command": "korr.run", "title": "Korr: Run", "icon": "$(play)" },
       { "command": "korr.format", "title": "Korr: Format" },
-      { "command": "korr.runTest", "title": "Korr: Run Test" }
+      { "command": "korr.runTest", "title": "Korr: Run Test" },
+      { "command": "korr.showOutput", "title": "Korr: Show Output" }
     ],
     "menus": {
       "editor/title": [
