@@ -39,6 +39,22 @@ jobs:
             echo "tier2 stdout mismatch: got '$out' expected '$exp'" >&2
             exit 1
           fi
+      - name: dogfood
+        run: |
+          set -euo pipefail
+          korr=./target/release/korr
+          for ex in examples/todo_cli examples/log_analyzer; do
+            json=$("$korr" check "$ex")
+            test "$json" = '{"errors":[]}'
+            "$korr" test "$ex"
+            bin=$("$korr" build --release "$ex" | tail -n 1)
+            out=$("$bin")
+            exp=$(cat "$ex/expected.txt")
+            if [ "$out" != "$exp" ]; then
+              echo "stdout mismatch for $ex: got '$out' expected '$exp'" >&2
+              exit 1
+            fi
+          done
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

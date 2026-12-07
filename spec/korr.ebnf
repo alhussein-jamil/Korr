@@ -4,8 +4,12 @@
    Primitive type names: bool, byte, int, long, uint, ulong, float, String.
    byte/int/long/uint/ulong/float lower to u8/i32/i64/u32/u64/f64.
    Built-in generic and error types: Vec<T>, HashMap<K, V>, HashSet<T>, Option<T>,
-   Result<T, E>, Json, T!E (lowers to Result<T, E>), Error (String), pair types (A, B),
+   Result<T, E>, Json, T!E (lowers to Result<T, E>), Error (String),
+   tuple types (A, B, ...) with at least two elements ((A) is grouping, not a tuple),
    and function types fn(T, ...) R.
+   Tuple expressions and patterns need at least two elements. (a) is grouping.
+   ?? is lazy and binds looser than ||. Option<T> ?? b and T!E ?? b both yield T.
+   A bare {"k": v} literal is HashMap<String, V>. Keys are strings. Name{field: expr} is a struct literal.
    Recursive enum variant fields are auto-boxed during lowering.
    r on a Copy type is pass-by-value. r on other types is a shared loan.
    w is an exclusive loan. own is a move. Absence of a mode on let means own.
@@ -13,13 +17,15 @@
    & is not an operator. bit_and, bit_or, and bit_not are calls. <<, >>, and ^ are operators.
    Prelude and stdlib: print/println/eprintln, to_string, arg, args, env, read_string,
    write_string, read_line, read_bytes, write_bytes, exists, list_dir, mkdir, time_ms,
-   words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not,
+   words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not, exec,
    json_parse (Json!Error), json_stringify (String);
    methods on String, Vec (sort_by takes fn(T, T) int), HashMap, HashSet
    (insert, remove, contains, len, is_empty, iter), Option, T!E/Result, Json
    (get, at, as_str, as_int, as_float, as_bool, is_null, len), iterators
    (.iter, .map, .filter, .sum, .count, .collect, .any, .all, .enumerate, .zip,
    .fold, .rev), and numerics (abs, min, max, pow).
+   exec(cmd, args) returns String!Error. args is Vec<String>. A non-zero exit is Err of stderr.
+   The lowered prelude name is korr_exec.
 *)
 
 program       = { item } ;
@@ -53,7 +59,7 @@ use_item      = "use" , path ;
 type_params   = "<" , ident , { "," , ident } , ">" ;
 type          = primary_type , [ "!" , primary_type ] ;
 primary_type  = fn_type
-              | "(" , type , "," , type , ")"
+              | "(" , type , "," , type , { "," , type } , [ "," ] , ")"
               | path ;
 fn_type       = "fn" , "(" , [ type , { "," , type } , [ "," ] ] , ")" , type ;
 type_args     = "<" , type , { "," , type } , ">" ;
@@ -70,7 +76,7 @@ stmt          = let_stmt
               | if_stmt
               | assign
               | expr ;
-let_stmt      = "let" , [ "mut" ] , ( pair_pat | ident , [ mode ] ) , "=" , expr ;
+let_stmt      = "let" , [ "mut" ] , ( tuple_pat | ident , [ mode ] ) , "=" , expr ;
 return_stmt   = "return" , expr ;
 while_stmt    = "while" , cond , block ;
 for_stmt      = "for" , pattern , "in" , expr , block ;
@@ -84,7 +90,8 @@ assign_op     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
 place         = path , { field_access | index } ;
 
 expr          = range_expr ;
-range_expr    = or_expr , [ ( ".." | "..=" ) , or_expr ] ;
+range_expr    = coalesce_expr , [ ( ".." | "..=" ) , coalesce_expr ] ;
+coalesce_expr = or_expr , { "??" , or_expr } ;
 or_expr       = and_expr , { "||" , and_expr } ;
 and_expr      = cmp_expr , { "&&" , cmp_expr } ;
 cmp_expr      = xor_expr , { ( "==" | "!=" | "<" | ">" | "<=" | ">=" ) , xor_expr } ;
@@ -101,11 +108,14 @@ index         = "[" , expr , "]" ;
 primary_expr  = path , [ struct_lit ]
               | literal
               | list_lit
-              | "(" , expr , [ "," , expr ] , ")"
+              | map_lit
+              | "(" , expr , [ "," , expr , { "," , expr } , [ "," ] ] , ")"
               | closure
               | if_stmt
               | match_expr ;
 list_lit      = "[" , [ expr , ( ";" , expr | { "," , expr } , [ "," ] ) ] , "]" ;
+map_lit       = "{" , [ map_entry , { "," , map_entry } , [ "," ] ] , "}" ;
+map_entry     = expr , ":" , expr ;
 closure       = [ "move" ] , ( "||" | "|" , [ closure_param , { "," , closure_param } , [ "," ] ] , "|" ) , expr ;
 closure_param = ident , [ type ] ;
 struct_lit    = "{" , [ field_init , { "," , field_init } , [ "," ] ] , "}" ;
@@ -114,9 +124,9 @@ match_expr    = "match" , expr , INDENT , arm , { arm } , DEDENT ;
 arm           = pattern , [ "if" , expr ] , "=>" , ( block | expr ) ;
 pattern       = "_"
               | literal
-              | pair_pat
+              | tuple_pat
               | ident , [ "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" ] ;
-pair_pat      = "(" , pattern , "," , pattern , ")" ;
+tuple_pat     = "(" , pattern , "," , pattern , { "," , pattern } , [ "," ] , ")" ;
 
 (* string: "..." on one line. Escapes: \n \" \\. {{ and }} are braces.
    { expr } interpolates when the hole parses as one expr; otherwise the braces and text stay literal. *)

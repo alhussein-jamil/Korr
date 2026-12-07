@@ -30,6 +30,19 @@ if [ "$out" != "$exp" ]; then
   exit 1
 fi
 
+for ex in examples/todo_cli examples/log_analyzer; do
+  json=$("$korr" check "$ex")
+  test "$json" = '{"errors":[]}'
+  "$korr" test "$ex"
+  bin=$("$korr" build --release "$ex" | tail -n 1)
+  out=$("$bin")
+  exp=$(cat "$ex/expected.txt")
+  if [ "$out" != "$exp" ]; then
+    echo "stdout mismatch for $ex: got '$out' expected '$exp'" >&2
+    exit 1
+  fi
+done
+
 if [ ! -x .venv/bin/python ]; then
   uv venv .venv --python 3.12 >/dev/null
   uv pip install --python .venv/bin/python tiktoken >/dev/null

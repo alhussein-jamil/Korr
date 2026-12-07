@@ -49,6 +49,8 @@ fn bump(p w Point)
 
 `fn(int) int` is a function type. `xs.sort_by(cmp)` takes `fn(T, T) int`. A match arm may be `Pat if cond => expr`, or an indented block after `=>`.
 
+`??` is a lazy fallback, looser than `||`: `Option<T> ?? b` and `T!E ?? b` both yield `T`. `{"a": 1}` is a `HashMap<String, V>` with string keys; `Name{field: expr}` stays a struct literal. Tuples are n-ary (`(a, b, c)`); `(a)` only groups. `exec(cmd, args)` runs a process (`args` is `Vec<String>`) and returns `String!Error`.
+
 ## Errors
 
 ```korr
@@ -88,8 +90,11 @@ Grammar: [`spec/korr.ebnf`](spec/korr.ebnf). Benchmarks: `scripts/bench.sh`, `sc
 
 ## Use it
 
+`sh install.sh` installs the CLI.
+
 ```sh
 cargo install --path crates/korr-cli
+sh install.sh
 ./editors/install.sh
 korr --version
 korr --spec

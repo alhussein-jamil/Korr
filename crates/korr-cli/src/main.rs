@@ -13,19 +13,19 @@ const SPEC: &str = "\
 # Korr (.kr) — Compact LLM Language Card
 Blocks: 2-space indent (no braces, no semicolons). Comments: //
 Modes in fn params ONLY: r (shared loan), w (exclusive), own (move). Never write & or &mut at call sites.
-Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> (A,B) fn(A) B T!E Error Handle<T> Sender<T> Receiver<T>
+Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> (A,B,...) n-ary tuples (2+; (A) groups) fn(A) B T!E Error Handle<T> Sender<T> Receiver<T>
 Errors: return Ok(v) / Err(e), propagate with ?. Unused T!E is an error.
 Decls: fn f<T>(x r T) int | struct S | enum E (recursive fields auto-boxed) | impl S | extern \"C\" / \"Rust\" | mod m | use p
 Control: if / if let / else if / else (also exprs), while / while let, for i in a..b / a..=b, for x in xs, match e (Pat [if guard] => expr | indented block), break, continue, return e
-Literals & bindings: let [mut] x = e, let [mut] (a,b) = pair, [1,2,3], [0;n], [] / HashMap::new() / HashSet::new() (inferred), \"hi {x}\" (escape {{}})
-Ops: + - * / % << >> ^ == != < > <= >= && || ! as, assign = += -= *= /= %=; bit_and bit_or bit_not
+Literals & bindings: let [mut] x = e, let [mut] (a,b,c) = tuple, [1,2,3], [0;n], {\"k\":v} HashMap<String,V> string keys (Name{f:e} is struct), [] / HashMap::new() / HashSet::new() (inferred), \"hi {x}\" (escape {{}})
+Ops: + - * / % << >> ^ == != < > <= >= && || ?? ! as, assign = += -= *= /= %=; ?? lazy, looser than ||, Option<T> or T!E yields T; bit_and bit_or bit_not
 Closures & iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
 String: len is_empty is_digit is_alpha trim split lines chars contains starts_with ends_with replace to_upper to_lower parse_int parse_float push_str
 Vec: push pop len is_empty get insert remove contains sort sort_by reverse extend join iter
 HashMap/HashSet: get insert remove contains_key contains len is_empty keys values iter
 Json: json_parse(s) json_stringify(j) .get(k) .at(i) .as_str() .as_int() .as_float() .as_bool() .is_null() .len()
 Option/T!E: unwrap_or is_some is_none ok_or map_err | Numeric: abs min max pow
-Prelude & OS: print/println/eprintln(a, b, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir time_ms words keys spawn(f) channel() exit assert assert_eq
+Prelude & OS: print/println/eprintln(a, b, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir time_ms words keys spawn(f) channel() exec(cmd, args) String!Error (args Vec<String>; non-zero exit is Err of stderr) exit assert assert_eq
 Tests: @test fn name() (Cranelift JIT in ms; auto-fallback to incremental dev build for full stdlib)
 CLI: korr check <path|-> | korr test <path> | korr run <path> [args] | korr build [--release] <path> | korr fmt [--check] <path> | korr lsp | korr --spec | korr --version
 ";
