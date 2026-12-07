@@ -1934,9 +1934,24 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
             params,
             body,
         } => {
+            let inferred_tys: Option<&[Ty]> = match ck.exprs.get(&e.id) {
+                Some(Ty::Fn { params, .. } | Ty::Closure { params, .. }) => Some(params.as_slice()),
+                _ => None,
+            };
             let ps = params
                 .iter()
-                .map(|(n, _, _)| n.as_str())
+                .enumerate()
+                .map(|(idx, (n, _, _))| {
+                    if let Some(ty) = inferred_tys.and_then(|ts| ts.get(idx)) {
+                        if !matches!(
+                            ty,
+                            Ty::Infer | Ty::Param(_) | Ty::Fn { .. } | Ty::Closure { .. }
+                        ) {
+                            return format!("{n}: {}", ty.rust());
+                        }
+                    }
+                    n.clone()
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let kw = if *movable { "move " } else { "" };
