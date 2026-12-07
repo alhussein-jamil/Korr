@@ -6,3 +6,10 @@ __pycache__/
 .DS_Store
 *.swp
 *~
+
+# Local studies: token counts, agent eval, Rust/Python twins. Not part of the language.
+/local/
+
+# Generated from the editor's Seti theme by editors/install.sh.
+editors/vscode/icons/korr-seti.json
+editors/vscode/icons/seti.woff

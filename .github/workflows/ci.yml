@@ -55,14 +55,3 @@ jobs:
               exit 1
             fi
           done
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: token bench
-        run: |
-          set -euo pipefail
-          python3 -m pip install tiktoken
-          python3 scripts/token_bench.py --encoding cl100k_base
-          python3 scripts/token_bench.py --encoding o200k_base
-      - name: bench check
-        run: scripts/bench.sh --check

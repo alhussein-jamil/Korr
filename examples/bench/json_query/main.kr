@@ -1,4 +1,0 @@
-fn main() int!Error
-  let v = json_parse("{{\"n\":[4,6]}}")?
-  println(v.get("n").at(0).as_int()+v.get("n").at(1).as_int())
-  Ok(0)

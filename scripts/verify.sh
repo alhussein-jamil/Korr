@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verify Korr: compiler/runtime tests, Tier 1 JIT speed, Tier 2 native release, and LLM token benchmark.
+# Verify Korr: compiler tests, Tier 1 JIT speed, and Tier 2 native release.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -42,13 +42,5 @@ for ex in examples/todo_cli examples/log_analyzer; do
     exit 1
   fi
 done
-
-if [ ! -x .venv/bin/python ]; then
-  uv venv .venv --python 3.12 >/dev/null
-  uv pip install --python .venv/bin/python tiktoken >/dev/null
-fi
-.venv/bin/python scripts/token_bench.py --encoding cl100k_base
-.venv/bin/python scripts/token_bench.py --encoding o200k_base
-scripts/bench.sh --check
 
 echo "verify PASS"

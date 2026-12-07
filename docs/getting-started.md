@@ -1,17 +1,10 @@
 # Getting Started with Korr
 
-This guide walks through installing Korr, creating a project, understanding ownership modes and error handling, and using Korr in AI agent workflows.
+This guide walks through a first project and the ownership and error rules.
 
-## 1. Install
+Install and the command list are in the [README](../README.md). `korr doctor` checks the compiler, Rust, and the build cache.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/alhussein-jamil/Korr/master/install.sh | sh
-korr doctor
-```
-
-`korr doctor` checks that `korr`, `rustc`, `cargo`, and the local build cache are healthy.
-
-## 2. Create and Run a Project
+## 1. Create and Run a Project
 
 ```sh
 korr new hello
@@ -22,7 +15,7 @@ korr run
 
 A Korr project is simply a directory containing `main.kr` (and optional sibling module `.kr` files declared via `mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, or `korr clean` without a path defaults to the current directory (`.`).
 
-## 3. Core Rules
+## 2. Core Rules
 
 1. **2-space offside blocks.** No `{}` braces for blocks, no `;` semicolons, and no tabs.
 2. **Ownership modes in function signatures only:**
@@ -52,12 +45,9 @@ fn counter_works()
   assert_eq(v, 15)
 ```
 
-## 4. Two-Tier Execution
+`korr test` runs `@test` functions with the Cranelift JIT. `korr run` and `korr build --release` lower the program to Rust and build a native binary. See the README for the two tiers.
 
-- **Tier 1 (`korr test`)** compiles `@test` functions in-process with Cranelift JIT (`korr-rt`) for millisecond feedback. Tests that use full Rust stdlib features (such as `exec`, `spawn`, or `extern "Rust"`) automatically fall back to an incremental dev build.
-- **Tier 2 (`korr run`, `korr build --release`)** lowers Korr deterministically to Rust and compiles a native binary via `rustc`/`cargo` with LTO in release mode.
-
-## 5. Rust & C Interop
+## 4. Rust & C Interop
 
 Use `extern "Rust"` or `extern "C"` blocks to call directly into existing crates or C symbols:
 
@@ -70,8 +60,6 @@ fn main()
   print("HOME={home}")
 ```
 
-## 6. Editor & Agent Integration
+## 5. Editor
 
-- **VS Code / Cursor:** run `./editors/install.sh` from the repo root and reload the window. `korr lsp` provides diagnostics, hover, go-to-definition, and quick-fix code actions.
-- **AI Coding Agents:** inject `korr --spec` into the system prompt and validate generated code with `korr check -`. Diagnostics are single-line JSON objects with `code`, `line`, `col`, `message`, and optional `fix` hints.
-- **Interactive experimentation:** run `korr repl` to evaluate expressions and statements interactively.
+`./editors/install.sh` installs `editors/vscode` into Cursor and VS Code. Reload the window after it. `korr repl` evaluates statements. `korr --spec` prints the language card.

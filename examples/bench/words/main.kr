@@ -1,7 +1,0 @@
-fn main()
-  let mut counts = HashMap::new()
-  for word in words("a b a")
-    let n = counts.get(word).unwrap_or(0)+1
-    counts.insert(word, n)
-  for word in keys(counts)
-    println(word, counts.get(word).unwrap_or(0))

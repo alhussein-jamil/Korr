@@ -64,7 +64,7 @@ cargo install --git https://github.com/alhussein-jamil/Korr korr-cli
 ./editors/install.sh
 ```
 
-Reload your editor to enable `.kr` file icons, TextMate syntax highlighting, and live diagnostics via `korr lsp`.
+Reload your editor. `.kr` files then get the Korr icon, TextMate highlighting, and a language server: diagnostics, hover, go to definition, references, completion, signature help, outline, rename, format, folding, semantic tokens, inlay hints, quick fixes, and `@test` code lenses. `korr test <path> [name]` runs one test or all of them.
 
 ## Quickstart
 
@@ -151,19 +151,15 @@ Recursive enum variants are auto-boxed during lowering. Full language surface in
    • millisecond feedback       • zero-overhead native binary
 ```
 
-## For AI Coding Agents
+## Checking programs
 
-Korr is designed to drop cleanly into agentic loops and fine-tuning pipelines:
-
-- **Single-prompt spec:** `korr --spec` outputs a ~500-word language card with a canonical example.
-- **Structured JSON diagnostics:** `korr check <path|->` exits immediately with compact JSON including line, column, code, message, and optional `fix` hints (e.g., `"omit ->"`, `"use 2-space indent, no braces"`, `"add mut"`, typo suggestions).
-- **LSP server:** `korr lsp` provides stdio diagnostics, hover, go-to-definition, and quick-fix code actions.
-- **Eval harness:** `scripts/agent_eval.py` runs zero-shot + 1-turn repair evaluation against any OpenAI-compatible endpoint (`--dry-run` validates all embedded reference tasks offline).
+- **Language card:** `korr --spec` prints the language summary.
+- **Diagnostics:** `korr check <path|->` prints JSON with line, column, code, message, and an optional `fix`.
+- **Editor:** `korr lsp` serves diagnostics, hover, go to definition, completion, and the rest of the language server.
 
 ```sh
 korr --spec
 korr check - < main.kr
-python3 scripts/agent_eval.py --dry-run
 ```
 
 ## CLI Reference
@@ -173,7 +169,7 @@ python3 scripts/agent_eval.py --dry-run
 | `korr new <name>` | Create a new Korr project with `main.kr` and `.gitignore` |
 | `korr init` | Initialize a Korr project in the current directory |
 | `korr check [path\|-]` | Typecheck & mode-check; emit compact JSON diagnostics (default: `.`) |
-| `korr test [path]` | Run `@test` functions via Tier 1 Cranelift JIT (default: `.`) |
+| `korr test [path] [name]` | Run `@test` functions via Tier 1 Cranelift JIT (default: `.`). A name runs that test only. |
 | `korr run [--release] [path] [-- args]` | Build and run a Korr program (default: `.`) |
 | `korr build [--release] [path]` | Compile a binary (incremental dev cache or `--release` LLVM/LTO) |
 | `korr fmt [--check] [path]` | Format `.kr` files in place or verify formatting (default: `.`) |
@@ -181,11 +177,12 @@ python3 scripts/agent_eval.py --dry-run
 | `korr clean [path]` | Remove cached build artifacts |
 | `korr doctor` | Verify `korr`, `rustc`/`cargo`, cache directory, and editor setup |
 | `korr lsp` | Start the stdio Language Server Protocol server |
-| `korr --spec` | Print the compact LLM language card |
+| `korr --spec` | Print the language card |
 
 ## Documentation & Examples
 
 - **Getting Started:** [`docs/getting-started.md`](docs/getting-started.md)
 - **Formal Grammar:** [`spec/korr.ebnf`](spec/korr.ebnf)
-- **Examples:** [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer), [`examples/bench`](examples/bench)
-- **Verification & Benchmarks:** `./scripts/verify.sh`, `./scripts/bench.sh`, `scripts/token_bench.py`
+- **Examples:** [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer)
+- **Editor:** [`editors/vscode`](editors/vscode), installed with `./editors/install.sh`
+- **Verify:** `./scripts/verify.sh`
