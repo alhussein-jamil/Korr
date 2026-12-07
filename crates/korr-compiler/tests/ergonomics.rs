@@ -121,8 +121,16 @@ const K = 10
 fn t()
   assert_eq(K, 10)
 ";
-    assert_eq!(jit_tests(jit_src), Err("JIT_FALLBACK".into()));
-    compile_and_run_tests("const_jit_fallback", jit_src);
+    assert_eq!(jit_tests(jit_src), Ok(()));
+
+    let fallback_src = "\
+const S = \"hi\"
+@test
+fn t()
+  assert_eq(S, \"hi\")
+";
+    assert_eq!(jit_tests(fallback_src), Err("JIT_FALLBACK".into()));
+    compile_and_run_tests("const_jit_fallback", fallback_src);
 }
 
 #[test]
