@@ -1,0 +1,92 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: korr-x86_64-unknown-linux-gnu.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: korr-aarch64-apple-darwin.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: korr-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build -p korr-cli --release
+      - name: package
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          stage=target/stage
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp target/release/korr "$stage/korr"
+          tar -czf "target/${{ matrix.asset }}" -C "$stage" korr
+      - name: package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $stage = Join-Path $root 'target/stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item (Join-Path $root 'target/release/korr.exe') (Join-Path $stage 'korr.exe')
+          $out = Join-Path $root (Join-Path 'target' '${{ matrix.asset }}')
+          if (Test-Path $out) { Remove-Item -Force $out }
+          Push-Location $stage
+          try {
+            Compress-Archive -Path 'korr.exe' -DestinationPath $out
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find dist -type f \( -name 'korr-*.tar.gz' -o -name 'korr-*.zip' \) -exec cp {} release/ \;
+          cd release
+          n=$(find . -maxdepth 1 -type f \( -name 'korr-*.tar.gz' -o -name 'korr-*.zip' \) | wc -l)
+          n=$(printf '%s' "$n" | tr -d '[:space:]')
+          if [ "$n" -ne 3 ]; then
+            echo "expected 3 archives, found $n" >&2
+            exit 1
+          fi
+          sha256sum korr-*.tar.gz korr-*.zip | LC_ALL=C sort -k2 > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
