@@ -1609,6 +1609,7 @@ fn emit_items(
             Item::Enum(e) => emit_enum(out, ck, e, prefix),
             Item::Trait(tr) => emit_trait(out, ck, tr, prefix),
             Item::Const(c) => emit_const_item(out, ck, c, prefix),
+            Item::Static(s) => emit_static_item(out, ck, s, prefix),
             Item::Fn(f) => emit_fn(
                 out,
                 ck,
@@ -1621,7 +1622,8 @@ fn emit_items(
             Item::Impl(im) => emit_impl(out, ck, im, prefix),
             Item::Extern(ex) => emit_extern(out, ck, ex, prefix),
             Item::Mod(m) => {
-                let pub_prefix = if m.is_pub { "pub " } else { "" };
+                let is_pub = m.is_pub || (!prefix.is_empty() && !ck.index.scope_has_pub(prefix));
+                let pub_prefix = if is_pub { "pub " } else { "" };
                 if split {
                     out.line(&format!("{pub_prefix}mod {};", m.name));
                     if let Some(items) = &m.items {
@@ -1696,6 +1698,25 @@ fn emit_const_item(out: &mut Out, ck: &Checked, c: &ConstItem, prefix: &[String]
     }
 }
 
+fn emit_static_item(out: &mut Out, ck: &Checked, s: &StaticItem, prefix: &[String]) {
+    let vis = if s.is_pub || !prefix.is_empty() {
+        "pub "
+    } else {
+        ""
+    };
+    let path = join_path(prefix, &s.name);
+    let ty = ck
+        .const_types
+        .get(&path)
+        .cloned()
+        .or_else(|| s.ty.as_ref().map(|t| ty_of(t, &[])))
+        .or_else(|| ck.exprs.get(&s.expr.id).cloned())
+        .unwrap_or(Ty::Unit);
+    let empty_views = ViewMap::new();
+    let val = emit_expr(ck, &s.expr, prefix, &empty_views);
+    out.line(&format!("{vis}static {}: {} = {val};", s.name, ty.rust()));
+}
+
 fn child_rs(parent: &str, name: &str) -> String {
     if parent == "main.rs" {
         format!("{name}.rs")
@@ -1709,10 +1730,12 @@ fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
         path: vec![s.name.clone()],
         args: s.generics.iter().map(|g| Ty::Param(g.clone())).collect(),
     };
-    let is_copy = ck.index.is_copy(&ty)
-        || s.fields
-            .iter()
-            .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics)));
+    let has_drop = ck.index.has_drop(&join_path(prefix, &s.name));
+    let is_copy = !has_drop
+        && (ck.index.is_copy(&ty)
+            || s.fields
+                .iter()
+                .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics))));
     if s.repr_c {
         out.line("#[repr(C)]");
     }
@@ -1745,12 +1768,15 @@ fn ty_mentions(ty: &Ty, name: &str) -> bool {
 }
 
 fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
-    let all_copy = e.variants.iter().all(|v| {
-        v.fields.iter().all(|t| {
-            let fty = ty_of(t, &e.generics);
-            !ty_mentions(&fty, &e.name) && (matches!(fty, Ty::Param(_)) || ck.index.is_copy(&fty))
-        })
-    });
+    let has_drop = ck.index.has_drop(&join_path(prefix, &e.name));
+    let all_copy = !has_drop
+        && e.variants.iter().all(|v| {
+            v.fields.iter().all(|t| {
+                let fty = ty_of(t, &e.generics);
+                !ty_mentions(&fty, &e.name)
+                    && (matches!(fty, Ty::Param(_)) || ck.index.is_copy(&fty))
+            })
+        });
     let need_debug = ck.debug_types.contains(&join_path(prefix, &e.name));
     let need_union = ck.union_types.contains(&join_path(prefix, &e.name));
     match (all_copy, need_debug, need_union) {
@@ -2072,13 +2098,23 @@ fn channel_type_arg(ck: &Checked, call: &Expr) -> String {
 // Rebinding a name shadows any outer `&str` / `&[T]` view with a fresh local.
 fn drop_pat_views(pat: &Pat, views: &mut ViewMap) {
     match pat {
-        Pat::Wild | Pat::Lit(_) => {}
+        Pat::Wild | Pat::Lit(_) | Pat::Range { .. } => {}
         Pat::Bind(n, _) => {
             views.remove(n);
         }
-        Pat::Variant { fields, .. } | Pat::Tuple(fields, _) => {
+        Pat::Variant { fields, .. } | Pat::Tuple(fields, _) | Pat::Or(fields) => {
             for f in fields {
                 drop_pat_views(f, views);
+            }
+        }
+        Pat::Struct { fields, .. } => {
+            for (fname, sub) in fields {
+                match sub {
+                    None => {
+                        views.remove(fname);
+                    }
+                    Some(p) => drop_pat_views(p, views),
+                }
             }
         }
     }
@@ -2111,11 +2147,20 @@ fn emit_stmt(
     out.pending = Some((s.span.line, s.span.col));
     match &s.kind {
         StmtKind::Let {
-            mutable, pat, init, ..
+            mutable,
+            pat,
+            ty,
+            init,
+            ..
         } => {
             let lhs = emit_let_pat(pat, *mutable);
             let init = emit_expr(ck, init, prefix, views);
-            out.line(&format!("let {lhs} = {init};"));
+            if let Some(t) = ty {
+                let resolved = ty_of(t, &[]);
+                out.line(&format!("let {lhs}: {} = {init};", resolved.rust()));
+            } else {
+                out.line(&format!("let {lhs} = {init};"));
+            }
             drop_pat_views(pat, views);
         }
         StmtKind::Const { name, ty, expr, .. } => {
@@ -2449,6 +2494,19 @@ fn emit_union_lift_val(lift: &UnionLift, val: &str, prefix: &[String]) -> String
 // ============================================================================
 
 fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> String {
+    let raw = emit_expr_inner(ck, e, prefix, views);
+    if ck.dyn_box.contains(&e.id) {
+        if let Some(tr) = ck.dyn_box_traits.get(&e.id) {
+            format!("(Box::new({raw}) as Box<dyn {tr}>)")
+        } else {
+            format!("Box::new({raw})")
+        }
+    } else {
+        raw
+    }
+}
+
+fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> String {
     match &e.kind {
         ExprKind::Int(n) => match ck.exprs.get(&e.id) {
             Some(Ty::Byte) => format!("{n}_u8"),
@@ -2726,7 +2784,8 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
         }
         ExprKind::Match { expr, arms } => {
             let scrut_ty = ck.exprs.get(&expr.id);
-            let borrowed = ck.place_mode.get(&expr.id) == Some(&Mode::R);
+            let borrowed = ck.place_mode.get(&expr.id) == Some(&Mode::R)
+                && scrut_ty.is_some_and(|t| !ck.index.is_copy(t));
             let scrut_s = if scrut_ty == Some(&Ty::String) {
                 emit_as_str(ck, expr, prefix, views)
             } else {
@@ -2779,57 +2838,114 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
 // When matching on a borrowed enum or boxed recursive variant, Rust binds pattern
 // variables as `&T` or `Box<T>`. Rebind Copy/boxed fields so Korr arm bodies see `T` / `&T`.
 fn match_rebinds(ck: &Checked, pat: &Pat, scrut_ty: Option<&Ty>, borrowed: bool) -> String {
-    let Pat::Variant { name, fields, .. } = pat else {
-        return String::new();
-    };
-    if let Some(Ty::Union(members)) = scrut_ty {
-        if borrowed {
-            if let Some(m) = members
-                .iter()
-                .find(|m| union_variant_name(m) == *name || m.korr() == *name)
-            {
-                if ck.index.is_copy(m) {
-                    if let Some(Pat::Bind(b, _)) = fields.first() {
-                        return format!("let {b} = *{b}; ");
+    match pat {
+        Pat::Or(ps) => ps
+            .first()
+            .map(|p| match_rebinds(ck, p, scrut_ty, borrowed))
+            .unwrap_or_default(),
+        Pat::Struct { path, fields, .. } => {
+            if !borrowed {
+                return String::new();
+            }
+            let Some(st) = ck.index.structs.iter().find(|s| match scrut_ty {
+                Some(Ty::Named { path: tp, .. }) => &s.path == tp || s.path.last() == tp.last(),
+                _ => s.path.ends_with(path) || s.path.last() == path.last(),
+            }) else {
+                return String::new();
+            };
+            let mut out = String::new();
+            for (fname, sub) in fields {
+                if let Some((_, fty)) = st.fields.iter().find(|(n, _)| n == fname) {
+                    match sub {
+                        None => {
+                            if ck.index.is_copy(fty) {
+                                out.push_str(&format!("let {fname} = *{fname}; "));
+                            }
+                        }
+                        Some(Pat::Bind(b, _)) => {
+                            if ck.index.is_copy(fty) {
+                                out.push_str(&format!("let {b} = *{b}; "));
+                            }
+                        }
+                        Some(other) => {
+                            out.push_str(&match_rebinds(ck, other, Some(fty), borrowed));
+                        }
                     }
                 }
             }
+            out
         }
-        return String::new();
-    }
-    let Some(Ty::Named { path, .. }) = scrut_ty else {
-        return String::new();
-    };
-    let Some(en) = ck
-        .index
-        .enums
-        .iter()
-        .find(|e| &e.path == path || e.path.last() == path.last())
-    else {
-        return String::new();
-    };
-    let Some(en_name) = en.path.last() else {
-        return String::new();
-    };
-    let Some(var) = en.variants.iter().find(|v| v.0 == *name) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for (p, fty) in fields.iter().zip(var.1.iter()) {
-        if let Pat::Bind(b, _) = p {
-            let boxed = ty_mentions(fty, en_name);
-            if borrowed {
-                if boxed {
-                    out.push_str(&format!("let {b} = &**{b}; "));
-                } else if ck.index.is_copy(fty) {
-                    out.push_str(&format!("let {b} = *{b}; "));
-                }
-            } else if boxed {
-                out.push_str(&format!("let {b} = *{b}; "));
+        Pat::Tuple(xs, _) => {
+            if !borrowed {
+                return String::new();
             }
+            let Some(Ty::Tuple(ts)) = scrut_ty else {
+                return String::new();
+            };
+            let mut out = String::new();
+            for (p, t) in xs.iter().zip(ts.iter()) {
+                if let Pat::Bind(b, _) = p {
+                    if ck.index.is_copy(t) {
+                        out.push_str(&format!("let {b} = *{b}; "));
+                    }
+                } else {
+                    out.push_str(&match_rebinds(ck, p, Some(t), borrowed));
+                }
+            }
+            out
         }
+        Pat::Variant { name, fields, .. } => {
+            if let Some(Ty::Union(members)) = scrut_ty {
+                if borrowed {
+                    if let Some(m) = members
+                        .iter()
+                        .find(|m| union_variant_name(m) == *name || m.korr() == *name)
+                    {
+                        if ck.index.is_copy(m) {
+                            if let Some(Pat::Bind(b, _)) = fields.first() {
+                                return format!("let {b} = *{b}; ");
+                            }
+                        }
+                    }
+                }
+                return String::new();
+            }
+            let Some(Ty::Named { path, .. }) = scrut_ty else {
+                return String::new();
+            };
+            let Some(en) = ck
+                .index
+                .enums
+                .iter()
+                .find(|e| &e.path == path || e.path.last() == path.last())
+            else {
+                return String::new();
+            };
+            let Some(en_name) = en.path.last() else {
+                return String::new();
+            };
+            let Some(var) = en.variants.iter().find(|v| v.0 == *name) else {
+                return String::new();
+            };
+            let mut out = String::new();
+            for (p, fty) in fields.iter().zip(var.1.iter()) {
+                if let Pat::Bind(b, _) = p {
+                    let boxed = ty_mentions(fty, en_name);
+                    if borrowed {
+                        if boxed {
+                            out.push_str(&format!("let {b} = &**{b}; "));
+                        } else if ck.index.is_copy(fty) {
+                            out.push_str(&format!("let {b} = *{b}; "));
+                        }
+                    } else if boxed {
+                        out.push_str(&format!("let {b} = *{b}; "));
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
     }
-    out
 }
 
 fn qualify_variant(ck: &Checked, e: &Expr, name: &str) -> Option<String> {
@@ -2959,6 +3075,10 @@ fn emit_std_method(
         }
         (Ty::Vec(_), "reverse") => format!("{r}.reverse()"),
         (Ty::Vec(_), "extend") => format!("{r}.extend({a0})"),
+        (Ty::Vec(_), "as_ptr") | (Ty::Array(_, _), "as_ptr") => format!("{r}.as_ptr()"),
+        (Ty::Vec(_), "as_mut_ptr") | (Ty::Array(_, _), "as_mut_ptr") => {
+            format!("{r}.as_mut_ptr()")
+        }
         (Ty::Array(_, _), "len") => format!("({r}.len() as i32)"),
         (Ty::Named { path, .. }, "get") if path.last().map(String::as_str) == Some("HashMap") => {
             format!("{r}.get({}).cloned()", map_key_arg(0))
@@ -3305,6 +3425,24 @@ fn emit_call(
                     rendered.first().cloned().unwrap_or_default()
                 )),
                 "channel" => Some(format!("korr_channel::<{}>()", channel_type_arg(ck, call))),
+                "ptr_read" => Some(format!(
+                    "std::ptr::read({})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "ptr_write" => Some(format!(
+                    "std::ptr::write({}, {})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
+                "size_of" => {
+                    let ty_s = p
+                        .segs
+                        .first()
+                        .and_then(|s| s.tys.first())
+                        .map(|t| ty_of(t, &[]).rust())
+                        .unwrap_or_else(|| "()".into());
+                    Some(format!("(std::mem::size_of::<{ty_s}>() as i32)"))
+                }
                 "tcp_listen" => Some(format!(
                     "korr_tcp_listen(&{})",
                     rendered.first().cloned().unwrap_or_default()
@@ -3542,6 +3680,14 @@ fn emit_arg(
 ) -> String {
     let info = arg_param_info(ck, callee, call_id, index);
     let mode = info.as_ref().map(|(m, _, _, _)| *m);
+    if ck.dyn_box.contains(&arg.id) {
+        let boxed = emit_expr(ck, arg, prefix, views);
+        return if mode == Some(Mode::R) {
+            format!("&{boxed}")
+        } else {
+            boxed
+        };
+    }
     let is_param = info.as_ref().is_some_and(|(_, p, _, _)| *p);
     let param_ty = info.as_ref().map(|(_, _, t, _)| t);
     let lowered_target = info.as_ref().is_some_and(|(_, _, _, l)| *l);
@@ -3698,6 +3844,19 @@ fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
                 .join(", ");
             format!("({inner})")
         }
+        Pat::Struct { path, fields, rest } => {
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|(fname, sub)| match sub {
+                    None => format!("{m}{fname}"),
+                    Some(p) => format!("{fname}: {}", emit_let_pat(p, mutable)),
+                })
+                .collect();
+            if *rest {
+                parts.push("..".into());
+            }
+            format!("{} {{ {} }}", path.join("::"), parts.join(", "))
+        }
         Pat::Wild => "_".into(),
         _ => "_".into(),
     }
@@ -3726,6 +3885,49 @@ fn emit_pat(pat: &Pat, scrut: Option<&Ty>, prefix: &[String]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({inner})")
+        }
+        Pat::Or(xs) => xs
+            .iter()
+            .map(|p| emit_pat(p, scrut, prefix))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Pat::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            if *inclusive {
+                format!("{start}..={end}")
+            } else {
+                format!("{start}..{end}")
+            }
+        }
+        Pat::Struct { path, fields, rest } => {
+            let struct_path = if let Some(Ty::Named { path: tp, .. }) = scrut {
+                let rel = if !prefix.is_empty() && tp.starts_with(prefix) {
+                    &tp[prefix.len()..]
+                } else {
+                    tp.as_slice()
+                };
+                if rel.is_empty() {
+                    path.join("::")
+                } else {
+                    rel.join("::")
+                }
+            } else {
+                path.join("::")
+            };
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|(fname, sub)| match sub {
+                    None => fname.clone(),
+                    Some(p) => format!("{fname}: {}", emit_pat(p, None, prefix)),
+                })
+                .collect();
+            if *rest {
+                parts.push("..".into());
+            }
+            format!("{struct_path} {{ {} }}", parts.join(", "))
         }
         Pat::Lit(e) => match &e.kind {
             ExprKind::Int(n) => n.to_string(),

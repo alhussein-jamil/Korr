@@ -831,6 +831,7 @@ fn walk_exprs<'a>(items: &'a [Item], visit: &mut dyn FnMut(&'a Expr)) {
                 }
             }
             Item::Const(c) => walk_expr(&c.expr, visit),
+            Item::Static(s) => walk_expr(&s.expr, visit),
             Item::Impl(im) => {
                 for f in &im.fns {
                     for p in &f.params {
@@ -1160,6 +1161,16 @@ fn outline_items(items: &[Item], file: &str) -> Vec<IdeSymbol> {
                 end_col: c.name_span.col + c.name.chars().count() as u32,
                 children: Vec::new(),
             }),
+            Item::Static(s) => out.push(IdeSymbol {
+                name: s.name.clone(),
+                kind: "constant".into(),
+                file: file.to_string(),
+                line: s.name_span.line,
+                col: s.name_span.col,
+                end_line: s.span.line,
+                end_col: s.name_span.col + s.name.chars().count() as u32,
+                children: Vec::new(),
+            }),
             Item::Use(_) => {}
         }
     }
@@ -1376,6 +1387,8 @@ fn token_ty(kind: &Kind) -> Option<u32> {
         | Kind::KwDefer
         | Kind::KwTrait
         | Kind::KwUnsafe
+        | Kind::KwDyn
+        | Kind::KwStatic
         | Kind::AtTest
         | Kind::AtRepr => Some(KW),
         Kind::Indent | Kind::Dedent | Kind::Newline | Kind::Eof => None,

@@ -95,6 +95,8 @@ pub(crate) enum Kind {
     KwTrait,
     KwUnsafe,
     KwSelect,
+    KwDyn,
+    KwStatic,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -987,6 +989,8 @@ fn keyword(name: &str) -> Option<Kind> {
         "trait" => Kind::KwTrait,
         "unsafe" => Kind::KwUnsafe,
         "select" => Kind::KwSelect,
+        "dyn" => Kind::KwDyn,
+        "static" => Kind::KwStatic,
         _ => return None,
     })
 }

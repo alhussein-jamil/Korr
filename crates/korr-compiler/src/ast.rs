@@ -24,6 +24,7 @@ pub enum Item {
     Enum(EnumItem),
     Trait(TraitItem),
     Const(ConstItem),
+    Static(StaticItem),
     Impl(ImplItem),
     Extern(ExternItem),
     Mod(ModItem),
@@ -36,6 +37,16 @@ pub enum Item {
 
 #[derive(Clone, Debug)]
 pub struct ConstItem {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Option<Type>,
+    pub expr: Expr,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StaticItem {
     pub is_pub: bool,
     pub name: String,
     pub ty: Option<Type>,
@@ -110,6 +121,8 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     Array(Box<Type>, usize),
     Fn { params: Vec<Type>, ret: Box<Type> },
+    Dyn(String),
+    Ptr { mutable: bool, inner: Box<Type> },
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +233,7 @@ pub enum StmtKind {
         mutable: bool,
         pat: Pat,
         mode: Option<Mode>,
+        ty: Option<Type>,
         init: Expr,
     },
     Const {
@@ -451,4 +465,15 @@ pub enum Pat {
         span: Span,
     },
     Tuple(Vec<Pat>, Span),
+    Or(Vec<Pat>),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    Struct {
+        path: Vec<String>,
+        fields: Vec<(String, Option<Pat>)>,
+        rest: bool,
+    },
 }

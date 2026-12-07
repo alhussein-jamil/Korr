@@ -42,6 +42,7 @@ fn ty_has_union(ty: &Ty) -> bool {
 fn supports_jit(ck: &Checked) -> bool {
     if !ck.index.traits.is_empty()
         || !ck.index.impl_traits.is_empty()
+        || !ck.dyn_box.is_empty()
         || !ck.try_union_lift.is_empty()
         || !ck.err_union_wrap.is_empty()
     {
@@ -95,6 +96,14 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     }
 }
 
+fn pat_jit_ok(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild | Pat::Bind(_, _) | Pat::Lit(_) => true,
+        Pat::Variant { fields, .. } | Pat::Tuple(fields, _) => fields.iter().all(pat_jit_ok),
+        Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => false,
+    }
+}
+
 fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
     if let Some(ty) = ck.exprs.get(&e.id) {
         if ty_has_union(ty)
@@ -107,6 +116,8 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                     | Ty::Byte
                     | Ty::Json
                     | Ty::Array(_, _)
+                    | Ty::Dyn(_)
+                    | Ty::Ptr { .. }
                     | Ty::Infer
             )
         {
@@ -144,7 +155,8 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
             }
             expr_jit_ok(ck, expr)
                 && arms.iter().all(|a| {
-                    a.guard.is_none()
+                    pat_jit_ok(&a.pat)
+                        && a.guard.is_none()
                         && a.block.is_none()
                         && expr_jit_ok(ck, &a.expr)
                         && a.guard.as_ref().is_none_or(|g| expr_jit_ok(ck, g))
@@ -216,6 +228,9 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "now_iso"
                             | "glob_match"
                             | "regex_find"
+                            | "ptr_read"
+                            | "ptr_write"
+                            | "size_of"
                     )
                 {
                     return false;
@@ -1619,6 +1634,7 @@ fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty:
             let want = bcx.ins().iconst(types::I64, tag_of(env, ty, name));
             cmp_i(bcx, IntCC::Equal, tag, want)
         }
+        Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => bcx.ins().iconst(types::I64, 0),
     }
 }
 
