@@ -13,7 +13,7 @@ korr test
 korr run
 ```
 
-A Korr project is simply a directory containing `main.kr` (and optional sibling module `.kr` files declared via `mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, or `korr clean` without a path defaults to the current directory (`.`).
+A Korr project is a directory containing `main.kr` (and optional `korr.toml` plus sibling module `.kr` files declared via `mod name` or `pub mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, or `korr clean` without a path defaults to the current directory (`.`).
 
 ## 2. Core Rules
 
@@ -25,8 +25,12 @@ A Korr project is simply a directory containing `main.kr` (and optional sibling 
    - Never write `&` or `&mut` at call sites; the callee's signature determines the borrow.
 3. **Explicit error handling with `T!E`:**
    - Return `Ok(val)` or `Err(msg)`.
-   - Propagate with `?` or provide a lazy fallback with `??`.
+   - Propagate with `?` (auto-coerces any `U!E` error into `T!Error`) or provide a lazy fallback with `??`.
    - Ignoring a `T!E` return value is a compile error.
+4. **Visibility, constants, and `defer`:**
+   - `pub` marks items public across modules (`fn`, `struct`, `enum`, `const`, `trait`, `mod`).
+   - `const NAME [Type] = expr` defines constants at module or block scope.
+   - `defer expr` schedules cleanup at block exit in LIFO order.
 
 ```korr
 struct Counter
@@ -47,7 +51,74 @@ fn counter_works()
 
 `korr test` runs `@test` functions with the Cranelift JIT. `korr run` and `korr build --release` lower the program to Rust and build a native binary. See the README for the two tiers.
 
-## 4. Rust & C Interop
+## 3. Traits, Default/Named Args, and `defer`
+
+Functions support default parameter values and named arguments at call sites, while lightweight `trait`s and generic bounds (`<T: Bound + Bound>`) express shared behavior:
+
+```korr
+pub trait Describable
+  fn describe(self r) String
+
+pub struct Service
+  host String
+  port int
+
+impl Describable for Service
+  pub fn describe(self r) String
+    "{self.host}:{self.port}"
+
+fn serve<T: Describable>(target r T, label r String = "http") String
+  defer println("finished {label}")
+  "{label} -> {target.describe()}"
+
+fn main()
+  let svc = Service{host: "127.0.0.1", port: 8080}
+  println(serve(target: svc, label: "api"))
+```
+
+## 4. Networking, Concurrency, and Systems
+
+The prelude includes TCP sockets (`TcpListener`, `TcpStream`, `tcp_listen`, `tcp_connect`), `http_get`, non-blocking/timed channel receives (`try_recv`, `recv_timeout`), plus `@repr(C)` structs, fixed-size stack arrays `[T; N]`, and `unsafe` blocks:
+
+```korr
+@repr(C)
+struct Header
+  magic [byte; 4]
+  size uint
+
+fn fetch_and_check(url r String) String!Error
+  let body = http_get(url)?
+  let (tx, rx) = channel()
+  let listener = tcp_listen("127.0.0.1:0")?
+  let addr = listener.local_addr()?
+  let h = spawn(||
+    let client = tcp_connect(addr)?
+    client.write("ping\n")?
+    tx.send(client.read_all()?)
+    Ok(())
+  )
+  let conn = listener.accept()?
+  let line = conn.read_line()?
+  conn.write("ok:{line}")?
+  h.join()
+  let reply = rx.recv_timeout(250) ?? rx.try_recv() ?? ""
+  unsafe
+    let _hdr = Header{magic: [75, 79, 82, 82], size: 4}
+  Ok("{body.len()}:{reply}")
+```
+
+## 5. `korr.toml`, Rust & C Interop
+
+`korr.toml` declares `[package]` metadata and `[deps]` forwarded to Tier 2 `Cargo.toml` for `extern "Rust"` crates (crates.io versions/features or `{ path = "..." }`):
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+
+[deps]
+my_crate = { path = "../my_crate" }
+```
 
 Use `extern "Rust"` or `extern "C"` blocks to call directly into existing crates or C symbols:
 
@@ -60,6 +131,6 @@ fn main()
   print("HOME={home}")
 ```
 
-## 5. Editor
+## 6. Editor
 
 `./editors/install.sh` installs `editors/vscode` into Cursor and VS Code. Reload the window after it. `korr repl` evaluates statements. `korr --spec` prints the language card.

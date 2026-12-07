@@ -27,7 +27,7 @@
       ]
     },
     "test": {
-      "match": "@test\\b",
+      "match": "@test\\b|@repr\\(\\s*C\\s*\\)",
       "name": "keyword.control.test.korr"
     },
     "decl": {
@@ -40,7 +40,7 @@
           }
         },
         {
-          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(struct|enum|trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.control.korr" },
             "2": { "name": "entity.name.type.korr" }
@@ -49,11 +49,11 @@
       ]
     },
     "keyword": {
-      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|loop|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
+      "match": "\\b(pub|const|fn|struct|enum|trait|impl|extern|mod|use|let|mut|defer|unsafe|if|else|loop|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream)\\b",
       "name": "support.type.korr"
     },
     "number": {

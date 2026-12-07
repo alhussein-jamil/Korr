@@ -20,7 +20,7 @@
     ["\"", "\""]
   ],
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(fn|struct|enum|impl|mod|extern|if|else|loop|while|for|match)\\b.*$",
+    "increaseIndentPattern": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|else|loop|while|for|match|unsafe)\\b.*$",
     "decreaseIndentPattern": "^\\s*else\\b"
   },
   "folding": {
@@ -29,7 +29,7 @@
   "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
   "onEnterRules": [
     {
-      "beforeText": "^\\s*(fn|struct|enum|impl|mod|extern|if|else|loop|while|for|match)\\b.*$",
+      "beforeText": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|else|loop|while|for|match|unsafe)\\b.*$",
       "action": { "indent": "indent" }
     }
   ]

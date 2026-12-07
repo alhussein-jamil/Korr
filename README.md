@@ -29,7 +29,8 @@ Modern coding agents burn tokens on syntactic noise and wait seconds per edit fo
 
 - **2-space indentation, zero braces or semicolons** — fewer tokens per program, fewer syntax errors.
 - **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites.
-- **Compact `T!E` errors and `?` / `??`** — checked error handling without boilerplate; unused `T!E` values are compile errors.
+- **Compact `T!E` errors and `?` / `??`** — `?` auto-coerces any `T!E` error into `T!Error`, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
+- **Batteries-included systems & net surface** — `trait` / `<T: Bound>`, `const`, `pub`, `defer`, default/named args, `korr.toml` Cargo deps, `@repr(C)` + `[T; N]` + `unsafe`, plus `TcpListener`, `TcpStream`, `http_get`, and channel timeouts.
 - **Two-tier compiler** — Tier 1 Cranelift JIT runs `@test` suites in milliseconds; Tier 2 lowers deterministically to Rust + LLVM/LTO for zero-overhead native binaries.
 - **Agent-native tooling** — `korr --spec` prints the entire language card in ~500 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints.
 
@@ -135,7 +136,81 @@ fn eval_works()
   assert_eq(sum, 10)
 ```
 
-Recursive enum variants are auto-boxed during lowering. Full language surface includes generics, tuples, `HashSet<T>`, `Json`, iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), `extern "C"` / `extern "Rust"` FFI, `spawn` + `channel` concurrency, and OS prelude (`read_string`, `write_string`, `list_dir`, `mkdir`, `remove_file`, `cwd`, `exec`, `time_ms`, `sleep_ms`).
+Recursive enum variants are auto-boxed during lowering.
+
+### Traits, bounds, default/named args, and `defer`
+
+```korr
+const DEFAULT_PORT int = 8080
+
+pub trait Summary
+  fn summarize(self r) String
+
+pub struct Config
+  host String
+  port int
+
+impl Summary for Config
+  pub fn summarize(self r) String
+    "{self.host}:{self.port}"
+
+fn render<T: Summary>(item r T, prefix r String = "cfg") String
+  defer println("rendered {prefix}")
+  "{prefix}: {item.summarize()}"
+
+fn main()
+  let cfg = Config{host: "127.0.0.1", port: DEFAULT_PORT}
+  println(render(item: cfg, prefix: "server"))
+```
+
+`defer expr` runs at block exit in LIFO order. `pub` controls module visibility on `fn`, `struct`, `enum`, `const`, `trait`, and `mod`.
+
+### Networking, concurrency, and low-level systems
+
+```korr
+@repr(C)
+struct Packet
+  header [byte; 4]
+  len uint
+
+fn fetch_status(url r String) String!Error
+  let body = http_get(url)?
+  Ok(body)
+
+fn ping_tcp(addr r String = "127.0.0.1:8080") String!Error
+  let listener = tcp_listen(addr)?
+  let bound = listener.local_addr()?
+  let (tx, rx) = channel()
+  let h = spawn(||
+    let stream = tcp_connect(bound)?
+    stream.write("ping\n")?
+    tx.send(stream.read_line()?)
+    Ok(())
+  )
+  let conn = listener.accept()?
+  let msg = conn.read_line()?
+  conn.write("pong:{msg}\n")?
+  h.join()
+  Ok(rx.recv_timeout(500) ?? rx.try_recv() ?? "timeout")
+```
+
+Use `@repr(C)`, fixed-size stack arrays `[T; N]`, and `unsafe` blocks when interfacing with C ABI layouts or raw pointers via `extern "C"`.
+
+### `korr.toml` & Rust crate dependencies
+
+`korr new` and `korr init` create a `korr.toml` manifest whose `[package]` and `[deps]` forward directly to Tier 2 `Cargo.toml` for `extern "Rust"` crates (supporting crates.io versions, `features`, and `{ path = "..." }`):
+
+```toml
+[package]
+name = "my_app"
+version = "0.1.0"
+
+[deps]
+serde_json = "1.0"
+my_local = { path = "../my_local", features = ["fast"] }
+```
+
+Full language surface also includes tuples, `HashSet<T>`, `Json`, iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), and OS prelude (`read_string`, `write_string`, `list_dir`, `mkdir`, `remove_file`, `cwd`, `exec`, `time_ms`, `sleep_ms`).
 
 ## Two-Tier Compiler Architecture
 
@@ -166,7 +241,7 @@ korr check - < main.kr
 
 | Command | Description |
 |---|---|
-| `korr new <name>` | Create a new Korr project with `main.kr` and `.gitignore` |
+| `korr new <name>` | Create a new Korr project with `korr.toml`, `main.kr`, and `.gitignore` |
 | `korr init` | Initialize a Korr project in the current directory |
 | `korr check [path\|-]` | Typecheck & mode-check; emit compact JSON diagnostics (default: `.`) |
 | `korr test [path] [name]` | Run `@test` functions via Tier 1 Cranelift JIT (default: `.`). A name runs that test only. |
