@@ -12,6 +12,9 @@ permissions:
 jobs:
   package-and-publish:
     runs-on: ubuntu-latest
+    env:
+      HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
+      HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,21 +76,21 @@ jobs:
           if-no-files-found: error
 
       - name: Publish to VS Code Marketplace
-        if: ${{ secrets.VSCE_PAT != '' }}
+        if: ${{ env.HAS_VSCE_PAT == 'true' }}
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: npx @vscode/vsce publish --packagePath korr.vsix -p "$VSCE_PAT"
 
       - name: Skip VS Code Marketplace publish (no secret)
-        if: ${{ secrets.VSCE_PAT == '' }}
+        if: ${{ env.HAS_VSCE_PAT != 'true' }}
         run: echo "::notice::VSCE_PAT secret is not set; skipping VS Code Marketplace publish."
 
       - name: Publish to Open VSX
-        if: ${{ secrets.OVSX_PAT != '' }}
+        if: ${{ env.HAS_OVSX_PAT == 'true' }}
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: npx ovsx publish korr.vsix -p "$OVSX_PAT"
 
       - name: Skip Open VSX publish (no secret)
-        if: ${{ secrets.OVSX_PAT == '' }}
+        if: ${{ env.HAS_OVSX_PAT != 'true' }}
         run: echo "::notice::OVSX_PAT secret is not set; skipping Open VSX publish."

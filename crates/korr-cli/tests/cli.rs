@@ -3,12 +3,19 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+// Nested Cargo builds share runner resources, so keep these integration tests serial.
+static CARGO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn korr() -> Command {
     Command::new(env!("CARGO_BIN_EXE_korr"))
+}
+
+fn cargo_test_guard() -> MutexGuard<'static, ()> {
+    CARGO_TEST_LOCK.lock().expect("lock nested Cargo test")
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -185,6 +192,7 @@ fn fmt_refuses_parse_error() {
 
 #[test]
 fn standalone_run_uses_xdg_cache() {
+    let _guard = cargo_test_guard();
     let dir = scratch("run-src");
     let cache = scratch("run-cache");
     fs::write(dir.join("app.kr"), "fn main()\n  print(7)\n").expect("write app.kr");
@@ -244,6 +252,7 @@ fn fmt_expands_tabs() {
 
 #[test]
 fn standalone_files_get_distinct_caches() {
+    let _guard = cargo_test_guard();
     let dir = scratch("two-src");
     let cache = scratch("two-cache");
     fs::write(dir.join("a.kr"), "fn main()\n  print(1)\n").expect("write a");
@@ -279,6 +288,7 @@ fn standalone_files_get_distinct_caches() {
 
 #[test]
 fn native_div_zero_exits() {
+    let _guard = cargo_test_guard();
     let dir = scratch("div0");
     let cache = scratch("div0-cache");
     fs::write(dir.join("app.kr"), "fn main()\n  print(1/0)\n").expect("write");
@@ -300,6 +310,7 @@ fn native_div_zero_exits() {
 
 #[test]
 fn standalone_run_default_cache_is_tmpdir() {
+    let _guard = cargo_test_guard();
     let dir = scratch("run-tmp-src");
     let tmp = scratch("run-tmp-root");
     fs::write(dir.join("app.kr"), "fn main()\n  print(7)\n").expect("write app.kr");
@@ -340,6 +351,7 @@ fn standalone_run_default_cache_is_tmpdir() {
 
 #[test]
 fn standalone_run_bare_relative_filename() {
+    let _guard = cargo_test_guard();
     let dir = scratch("run-bare-rel");
     let tmp = scratch("run-bare-tmp");
     fs::write(dir.join("app.kr"), "fn main()\n  print(42)\n").expect("write app.kr");
@@ -369,6 +381,7 @@ fn standalone_run_bare_relative_filename() {
 
 #[test]
 fn project_build_from_other_cwd_does_not_pollute_cwd() {
+    let _guard = cargo_test_guard();
     let proj = scratch("proj-ext");
     let other = scratch("proj-cwd");
     fs::write(
@@ -517,6 +530,7 @@ fn completions_support_bash_zsh_fish_and_reject_invalid() {
 
 #[test]
 fn spec_check_run_and_test() {
+    let _guard = cargo_test_guard();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -612,6 +626,7 @@ fn spec_check_run_and_test() {
 
 #[test]
 fn new_project_defaults_and_clean() {
+    let _guard = cargo_test_guard();
     let parent = scratch("new-parent");
     let out = korr()
         .current_dir(&parent)
@@ -714,6 +729,7 @@ fn doctor_and_repl_smoke() {
 
 #[test]
 fn file_path_loads_referenced_sibling_modules_only() {
+    let _guard = cargo_test_guard();
     let dir = scratch("file-sibling-mods");
     let cache = scratch("file-sibling-cache");
     fs::write(
