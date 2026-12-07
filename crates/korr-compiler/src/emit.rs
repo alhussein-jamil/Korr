@@ -16,21 +16,49 @@ type ViewMap = HashMap<String, Ty>;
 
 // Line-oriented code buffer. Stashes Korr source spans in `pending` and flushes
 // a `// korr:line:col` breadcrumb right before the next emitted line when enabled.
+const PANIC_HOOK_PLACEHOLDER: &str = "__KORR_SOURCE_MAP__";
+
 struct Out {
     buf: String,
     level: usize,
     pending: Option<(u32, u32)>,
     spans: bool,
+    kr_file: String,
+    map: Vec<(u32, String, u32)>,
+    hook_span: Option<(usize, usize)>,
 }
 
 impl Out {
+    fn new(spans: bool, kr_file: impl Into<String>) -> Self {
+        Self {
+            buf: String::new(),
+            level: 0,
+            pending: None,
+            spans,
+            kr_file: kr_file.into(),
+            map: Vec::new(),
+            hook_span: None,
+        }
+    }
+
+    fn next_line(&self) -> u32 {
+        self.buf.bytes().filter(|&b| b == b'\n').count() as u32 + 1
+    }
+
     fn line(&mut self, text: &str) {
-        if let Some((line, col)) = self.pending.take() {
+        let pending = self.pending.take();
+        if let Some((line, col)) = pending {
             if self.spans {
                 for _ in 0..self.level {
                     self.buf.push_str("    ");
                 }
                 self.buf.push_str(&format!("// korr:{line}:{col}\n"));
+            }
+        }
+        if let Some((kr_line, _)) = pending {
+            if kr_line > 0 {
+                let rs_line = self.next_line();
+                self.map.push((rs_line, self.kr_file.clone(), kr_line));
             }
         }
         for _ in 0..self.level {
@@ -39,18 +67,40 @@ impl Out {
         self.buf.push_str(text);
         self.buf.push('\n');
     }
+
+    fn emit_panic_hook_placeholder(&mut self) {
+        self.line(&format!(
+            "korr_install_panic_hook({PANIC_HOOK_PLACEHOLDER});"
+        ));
+        if let Some(pos) = self.buf.rfind(PANIC_HOOK_PLACEHOLDER) {
+            self.hook_span = Some((pos, pos + PANIC_HOOK_PLACEHOLDER.len()));
+        }
+    }
+
+    fn finalize_panic_hook(&mut self, line_offset: u32) {
+        let Some((start, end)) = self.hook_span.take() else {
+            return;
+        };
+        let mut entries = String::from("&[");
+        for (i, (rs_line, kr_file, kr_line)) in self.map.iter().enumerate() {
+            if i > 0 {
+                entries.push_str(", ");
+            }
+            entries.push_str(&format!(
+                "({}, {kr_file:?}, {kr_line})",
+                rs_line + line_offset
+            ));
+        }
+        entries.push(']');
+        self.buf.replace_range(start..end, &entries);
+    }
 }
 
 pub(crate) fn emit_checked(checked: &Checked) -> Result<String, String> {
     if !checked.errors.is_empty() {
         return Err(to_json(&checked.errors));
     }
-    let mut out = Out {
-        buf: String::new(),
-        level: 0,
-        pending: None,
-        spans: false,
-    };
+    let mut out = Out::new(false, "main.kr");
     let mut files = Vec::new();
     emit_unions(&mut out, checked);
     emit_items(
@@ -65,6 +115,8 @@ pub(crate) fn emit_checked(checked: &Checked) -> Result<String, String> {
     // Cheap heuristic: only glue the prelude onto single-file output if the
     // generated code actually touches a `korr_*` helper or `Korr*` runtime type.
     if out.buf.contains("korr_") || out.buf.contains("Korr") {
+        let prelude_lines = PRELUDE.bytes().filter(|&b| b == b'\n').count() as u32;
+        out.finalize_panic_hook(prelude_lines);
         Ok(format!("{PRELUDE}{}", out.buf))
     } else {
         Ok(out.buf)
@@ -76,12 +128,7 @@ pub(crate) fn emit_units(checked: &Checked) -> Result<Vec<(String, String)>, Str
         return Err(to_json(&checked.errors));
     }
     let mut files = Vec::new();
-    let mut out = Out {
-        buf: String::new(),
-        level: 0,
-        pending: None,
-        spans: true,
-    };
+    let mut out = Out::new(true, "main.kr");
     out.line("mod korr_prelude;");
     out.line("#[allow(unused_imports)]");
     out.line("use korr_prelude::*;");
@@ -95,6 +142,7 @@ pub(crate) fn emit_units(checked: &Checked) -> Result<Vec<(String, String)>, Str
         &mut files,
         "main.rs",
     );
+    out.finalize_panic_hook(0);
     files.push(("main.rs".into(), out.buf));
     files.insert(0, ("korr_prelude.rs".into(), PRELUDE.to_string()));
     Ok(files)
@@ -1576,6 +1624,31 @@ pub fn korr_stdin_read_all() -> Result<String, String> {
 pub fn korr_env_vars() -> std::collections::HashMap<String, String> {
     std::env::vars().collect()
 }
+#[allow(dead_code)]
+pub fn korr_install_panic_hook(source_map: &'static [(u32, &'static str, u32)]) {
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic".to_string()
+        };
+        let mapped = info.location().and_then(|loc| {
+            let line = loc.line();
+            source_map
+                .iter()
+                .filter(|(rs_line, _, _)| *rs_line <= line)
+                .max_by_key(|(rs_line, _, _)| *rs_line)
+                .map(|(_, kr_file, kr_line)| (*kr_file, *kr_line))
+        });
+        if let Some((kr_file, kr_line)) = mapped {
+            eprintln!("korr panic at {kr_file}:{kr_line}: {payload}");
+        } else {
+            eprintln!("{payload}");
+        }
+    }));
+}
 
 "#;
 
@@ -1721,6 +1794,7 @@ fn emit_items(
                 f.is_pub || !prefix.is_empty(),
                 None,
                 true,
+                prefix.is_empty() && !f.test,
             ),
             Item::Impl(im) => emit_impl(out, ck, im, prefix),
             Item::Extern(ex) => emit_extern(out, ck, ex, prefix),
@@ -1731,12 +1805,12 @@ fn emit_items(
                     out.line(&format!("{pub_prefix}mod {};", m.name));
                     if let Some(items) = &m.items {
                         let child = child_rs(parent, &m.name);
-                        let mut nested = Out {
-                            buf: String::new(),
-                            level: 0,
-                            pending: None,
-                            spans: out.spans,
+                        let kr_file = if m.origin.is_empty() {
+                            out.kr_file.clone()
+                        } else {
+                            format!("{}.kr", m.origin)
                         };
+                        let mut nested = Out::new(out.spans, kr_file);
                         nested.line("#[allow(unused_imports)]");
                         nested.line("use crate::korr_prelude::*;");
                         let mut p = prefix.to_vec();
@@ -1750,7 +1824,18 @@ fn emit_items(
                     if let Some(items) = &m.items {
                         let mut p = prefix.to_vec();
                         p.push(m.name.clone());
+                        let prev_file = if m.origin.is_empty() {
+                            None
+                        } else {
+                            Some(std::mem::replace(
+                                &mut out.kr_file,
+                                format!("{}.kr", m.origin),
+                            ))
+                        };
                         emit_items(out, ck, items, &p, false, files, parent);
+                        if let Some(prev) = prev_file {
+                            out.kr_file = prev;
+                        }
                     }
                     out.level -= 1;
                     out.line("}");
@@ -1954,12 +2039,13 @@ fn emit_trait(out: &mut Out, ck: &Checked, tr: &TraitItem, prefix: &[String]) {
     out.line(&format!("{vis}trait {} {{", tr.name));
     out.level += 1;
     for f in &tr.fns {
-        emit_fn(out, ck, f, prefix, false, None, false);
+        emit_fn(out, ck, f, prefix, false, None, false, false);
     }
     out.level -= 1;
     out.line("}");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_fn(
     out: &mut Out,
     ck: &Checked,
@@ -1968,15 +2054,22 @@ fn emit_fn(
     public: bool,
     abi_wrap: Option<&str>,
     lower_views: bool,
+    install_hook: bool,
 ) {
     // `fn main() i32!E` gets wrapped in a Rust `fn main()` that prints any `Err`
     // and exits with the returned code, because Rust's `Termination` isn't our vibe.
+    let is_main = install_hook && f.name == "main" && f.body.is_some();
     let entry = f.name == "main"
         && f.ret
             .as_ref()
             .is_some_and(|t| matches!(ty_of(t, &f.generics), Ty::Result(ok, _) if *ok == Ty::Int));
     if entry {
         out.line("fn main() {");
+        if is_main {
+            out.level += 1;
+            out.emit_panic_hook_placeholder();
+            out.level -= 1;
+        }
         out.line("    let code = match korr_entry() {");
         out.line("        Ok(code) => code,");
         out.line("        Err(err) => {");
@@ -2026,6 +2119,9 @@ fn emit_fn(
     sig.push_str(" {");
     out.line(&sig);
     out.level += 1;
+    if is_main && !entry {
+        out.emit_panic_hook_placeholder();
+    }
     if let Some(body) = &f.body {
         let value = f.ret.is_some();
         if let Some(abi) = abi_wrap {
@@ -2087,7 +2183,16 @@ fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
         } else {
             f.is_pub || !prefix.is_empty()
         };
-        emit_fn(out, ck, f, prefix, public, None, im.trait_name.is_none());
+        emit_fn(
+            out,
+            ck,
+            f,
+            prefix,
+            public,
+            None,
+            im.trait_name.is_none(),
+            false,
+        );
     }
     out.level -= 1;
     out.line("}");
@@ -2105,14 +2210,14 @@ fn emit_extern(out: &mut Out, ck: &Checked, ex: &ExternItem, prefix: &[String]) 
         out.line("extern \"C\" {");
         out.level += 1;
         for f in &ex.fns {
-            emit_fn(out, ck, f, prefix, false, None, false);
+            emit_fn(out, ck, f, prefix, false, None, false, false);
         }
         out.level -= 1;
         out.line("}");
         return;
     }
     for f in &ex.fns {
-        emit_fn(out, ck, f, prefix, false, Some(&ex.abi), false);
+        emit_fn(out, ck, f, prefix, false, Some(&ex.abi), false, false);
     }
 }
 
@@ -2446,13 +2551,28 @@ fn emit_if(
         }
         Some(Else::If(inner)) => {
             if let StmtKind::If { cond, then, els } = &inner.kind {
-                let rest = emit_if_inline(ck, cond, then, els, prefix, tail, views);
+                let (rest, inner_map) = emit_if_inline(
+                    ck,
+                    cond,
+                    then,
+                    els,
+                    prefix,
+                    tail,
+                    views,
+                    &out.kr_file,
+                    inner.span,
+                );
+                let base_rs_line = out.next_line();
                 out.line(&format!("}} else {rest}"));
+                for (r, f, l) in inner_map {
+                    out.map.push((base_rs_line + r - 1, f, l));
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_if_inline(
     ck: &Checked,
     cond: &Expr,
@@ -2461,15 +2581,13 @@ fn emit_if_inline(
     prefix: &[String],
     tail: bool,
     views: &ViewMap,
-) -> String {
-    let mut nested = Out {
-        buf: String::new(),
-        level: 0,
-        pending: None,
-        spans: false,
-    };
+    kr_file: &str,
+    span: Span,
+) -> (String, Vec<(u32, String, u32)>) {
+    let mut nested = Out::new(false, kr_file);
+    nested.pending = Some((span.line, span.col));
     emit_if(&mut nested, ck, cond, then, els, prefix, tail, views);
-    nested.buf.trim_end().to_string()
+    (nested.buf.trim_end().to_string(), nested.map)
 }
 
 // ============================================================================
@@ -2905,7 +3023,7 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
         }
         ExprKind::If(s) => {
             if let StmtKind::If { cond, then, els } = &s.kind {
-                emit_if_inline(ck, cond, then, els, prefix, true, views)
+                emit_if_inline(ck, cond, then, els, prefix, true, views, "", s.span).0
             } else {
                 String::new()
             }
@@ -2932,12 +3050,7 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
                 s.push_str(" => ");
                 let rebinds = match_rebinds(ck, &arm.pat, scrut_ty, borrowed);
                 if let Some(block) = &arm.block {
-                    let mut nested = Out {
-                        buf: String::new(),
-                        level: 0,
-                        pending: None,
-                        spans: false,
-                    };
+                    let mut nested = Out::new(false, "");
                     emit_block(&mut nested, ck, block, prefix, true, &arm_views);
                     s.push_str("{\n");
                     if !rebinds.is_empty() {
