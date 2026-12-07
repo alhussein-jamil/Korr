@@ -1179,3 +1179,248 @@ mod tests {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn rustc_host_triple() -> String {
+    let out = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .expect("run rustc -vV");
+    assert!(out.status.success(), "rustc -vV failed");
+    let text = String::from_utf8(out.stdout).expect("utf8 rustc -vV");
+    text.lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("host triple in rustc -vV")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn help_mentions_production_build_and_watch_flags() {
+    let out = korr().arg("--help").output().expect("korr --help");
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).expect("utf8 help");
+    for flag in ["--native", "--strip", "--target", "--watch"] {
+        assert!(help.contains(flag), "help missing {flag}:\n{help}");
+    }
+}
+
+#[test]
+fn build_release_native_strip_builds_and_executes() {
+    let dir = scratch("build-rel-native-strip");
+    let cache = scratch("build-rel-native-strip-cache");
+    let file = dir.join("app.kr");
+    fs::write(&file, "fn main()\n  print(\"built-native-strip\")\n").expect("write app.kr");
+
+    let out = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["build", "--release", "--native", "--strip"])
+        .arg(&file)
+        .output()
+        .expect("korr build --release --native --strip");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin_path = PathBuf::from(String::from_utf8(out.stdout).expect("utf8").trim());
+    assert!(
+        bin_path.is_file(),
+        "expected built binary at {}",
+        bin_path.display()
+    );
+    assert!(
+        bin_path.to_string_lossy().contains("release"),
+        "expected release binary path, got {}",
+        bin_path.display()
+    );
+
+    let exec_out = Command::new(&bin_path).output().expect("run built binary");
+    assert!(exec_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "built-native-strip"
+    );
+
+    let missing_target = korr()
+        .args(["build", "--target"])
+        .output()
+        .expect("korr build --target");
+    assert_eq!(missing_target.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn build_with_target_triple_resolves_target_binary() {
+    let dir = scratch("build-target");
+    let cache = scratch("build-target-cache");
+    let file = dir.join("app.kr");
+    fs::write(&file, "fn main()\n  print(\"target-ok\")\n").expect("write app.kr");
+
+    let triple = rustc_host_triple();
+    let out = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["build", "--target", &triple])
+        .arg(&file)
+        .output()
+        .expect("korr build --target");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin_path = PathBuf::from(String::from_utf8(out.stdout).expect("utf8").trim());
+    let expected_suffix = Path::new(&triple).join("debug");
+    assert!(
+        bin_path
+            .parent()
+            .is_some_and(|p| p.ends_with(&expected_suffix)),
+        "expected binary under {}, got {}",
+        expected_suffix.display(),
+        bin_path.display()
+    );
+    assert!(
+        bin_path.is_file(),
+        "expected target binary at {}",
+        bin_path.display()
+    );
+
+    let exec_out = Command::new(&bin_path).output().expect("run target binary");
+    assert!(exec_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "target-ok"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn run_release_native_executes_and_prints_output() {
+    let dir = scratch("run-rel-native");
+    let cache = scratch("run-rel-native-cache");
+    let file = dir.join("app.kr");
+    fs::write(
+        &file,
+        "fn main()\n  let a = args()\n  print(\"native-run:{a.len()}\")\n",
+    )
+    .expect("write app.kr");
+
+    let out = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .env("RUSTFLAGS", "-C opt-level=2")
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["run", "--release", "--native"])
+        .arg(&file)
+        .args(["--", "one", "two"])
+        .output()
+        .expect("korr run --release --native");
+    assert!(
+        out.status.success(),
+        "status {:?} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "native-run:2");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn test_watch_max_runs_exits_and_reruns_on_change() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    let dir = scratch("test-watch");
+    let file = dir.join("app.kr");
+    fs::write(
+        &file,
+        "@test\nfn math_ok()\n  assert(1 + 1 == 2)\n  print(\"math_ok_ran\")\n",
+    )
+    .expect("write app.kr");
+
+    let single = korr()
+        .env("KORR_WATCH_MAX_RUNS", "1")
+        .args(["test", "--watch"])
+        .arg(&file)
+        .output()
+        .expect("korr test --watch");
+    assert!(
+        single.status.success(),
+        "status {:?} stdout {} stderr {}",
+        single.status,
+        String::from_utf8_lossy(&single.stdout),
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let stdout = String::from_utf8(single.stdout).expect("utf8");
+    let expected_banner = format!(
+        "watching {} for changes (Ctrl-C to stop)...",
+        file.display()
+    );
+    assert!(stdout.contains(&expected_banner), "stdout:\n{stdout}");
+    assert!(stdout.contains("math_ok_ran"), "stdout:\n{stdout}");
+
+    let bad_env = korr()
+        .env("KORR_WATCH_MAX_RUNS", "0")
+        .args(["test", "--watch"])
+        .arg(&file)
+        .output()
+        .expect("korr test --watch bad env");
+    assert_eq!(bad_env.status.code(), Some(2));
+
+    let mut child = korr()
+        .args(["test", "-w", "--max-runs", "2"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn korr test -w --max-runs 2");
+
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(child_stdout);
+    let mut collected = String::new();
+    let mut saw_banner = false;
+    let mut line = String::new();
+    while reader.read_line(&mut line).expect("read line") > 0 {
+        collected.push_str(&line);
+        if line.contains("watching ") {
+            saw_banner = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_banner, "never saw watch banner: {collected}");
+
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(
+        &file,
+        "@test\nfn math_ok_two()\n  assert(2 + 2 == 4)\n  print(\"math_ok_two_ran\")\n",
+    )
+    .expect("modify app.kr");
+
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut rest).expect("read rest");
+    collected.push_str(&rest);
+
+    let status = child.wait().expect("wait watch child");
+    assert!(status.success(), "watch rerun failed: {collected}");
+    assert!(collected.contains("---"), "expected separator: {collected}");
+    assert!(
+        collected.contains("math_ok_two_ran"),
+        "expected rerun test output: {collected}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

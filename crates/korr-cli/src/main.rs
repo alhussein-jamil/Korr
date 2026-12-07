@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use korr_compiler::{
     diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only, IdeSession,
@@ -66,9 +68,9 @@ Commands:
   completions <bash|zsh|fish>  Print shell completions
   check [--pretty|--json] [path|-]  Typecheck and print diagnostics (default: .)
   bindgen <path>             Generate Korr extern \"Rust\" bindings from a Rust crate or file
-  test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
-  run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
-  build [--release] [path]   Compile a binary (dev incremental or --release LLVM/LTO)
+  test [--watch|-w] [path] [name]  Run @test functions via Tier 1 Cranelift JIT (default: .)
+  run [--release] [--native] [path] [-- args...]  Build and execute a Korr program (default: .)
+  build [--release] [--native] [--strip] [--target <triple>] [path]  Compile a binary (dev or --release)
   fmt [--check] [path]       Format .kr files in place or verify formatting (default: .)
   doc [path]                 Generate Markdown API documentation (default: .)
   repl                       Start an interactive Korr REPL
@@ -108,11 +110,7 @@ fn main() {
         "completions" => completions(args),
         "check" => check_cmd(args),
         "bindgen" => bindgen_cmd(args),
-        "test" => {
-            let path = opt_path(args.next());
-            let only = args.next();
-            test(&path, only.as_deref())
-        }
+        "test" => test_cmd(args),
         "run" => run_cmd(args),
         "fmt" => fmt_cmd(args),
         "doc" => doc_cmd(args),
@@ -124,21 +122,7 @@ fn main() {
             print!("{SPEC}");
             0
         }
-        "build" => {
-            let rest: Vec<String> = args.collect();
-            let release = rest.iter().any(|a| a == "--release");
-            let paths: Vec<&String> = rest.iter().filter(|a| *a != "--release").collect();
-            if paths.len() > 1 {
-                usage();
-                2
-            } else {
-                let p = paths
-                    .first()
-                    .map(|s| Path::new(s.as_str()))
-                    .unwrap_or(Path::new("."));
-                build(p, release)
-            }
-        }
+        "build" => build_cmd(args),
         _ => {
             eprintln!("unknown command: {cmd}\n");
             usage();
@@ -182,10 +166,18 @@ fn opt_path(arg: Option<String>) -> PathBuf {
     arg.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-// Hand-rolled `korr run [--release] [path] [-- args...]`. Anything after `--`
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BuildOptions {
+    release: bool,
+    native: bool,
+    strip: bool,
+    target: Option<String>,
+}
+
+// Hand-rolled `korr run [--release] [--native] [path] [-- args...]`. Anything after `--`
 // goes straight to the compiled binary so flags don't collide with ours.
 fn run_cmd(args: impl Iterator<Item = String>) -> i32 {
-    let mut release = false;
+    let mut opts = BuildOptions::default();
     let mut path: Option<PathBuf> = None;
     let mut run_args = Vec::new();
     let mut after_sep = false;
@@ -198,9 +190,18 @@ fn run_cmd(args: impl Iterator<Item = String>) -> i32 {
             after_sep = true;
             continue;
         }
-        if arg == "--release" && path.is_none() {
-            release = true;
-            continue;
+        if path.is_none() {
+            match arg.as_str() {
+                "--release" => {
+                    opts.release = true;
+                    continue;
+                }
+                "--native" => {
+                    opts.native = true;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if path.is_none() {
             path = Some(PathBuf::from(arg));
@@ -209,7 +210,138 @@ fn run_cmd(args: impl Iterator<Item = String>) -> i32 {
         }
     }
     let path = path.unwrap_or_else(|| PathBuf::from("."));
-    run(&path, release, &run_args)
+    run(&path, &opts, &run_args)
+}
+
+fn build_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut opts = BuildOptions::default();
+    let mut path: Option<PathBuf> = None;
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "usage: korr build [--release] [--native] [--strip] [--target <triple>] [path]"
+                );
+                return 0;
+            }
+            "--release" => opts.release = true,
+            "--native" => opts.native = true,
+            "--strip" => opts.strip = true,
+            "--target" => {
+                let Some(val) = iter.next() else {
+                    eprintln!("missing value for --target");
+                    return 2;
+                };
+                if val.is_empty() {
+                    eprintln!("empty value for --target");
+                    return 2;
+                }
+                opts.target = Some(val);
+            }
+            _ if arg.starts_with("--target=") => {
+                let val = &arg["--target=".len()..];
+                if val.is_empty() {
+                    eprintln!("empty value for --target");
+                    return 2;
+                }
+                opts.target = Some(val.to_string());
+            }
+            _ if arg.starts_with('-') => {
+                eprintln!("unknown option: {arg}");
+                return 2;
+            }
+            _ => {
+                if path.is_some() {
+                    usage();
+                    return 2;
+                }
+                path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    build(&path, &opts)
+}
+
+fn parse_max_runs(raw: &str, source: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("invalid {source}: {raw}")),
+    }
+}
+
+fn test_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut watch = false;
+    let mut max_runs: Option<usize> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut only: Option<String> = None;
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("usage: korr test [--watch|-w] [path] [name]");
+                return 0;
+            }
+            "--watch" | "-w" => watch = true,
+            "--max-runs" => {
+                let Some(val) = iter.next() else {
+                    eprintln!("missing value for --max-runs");
+                    return 2;
+                };
+                match parse_max_runs(&val, "--max-runs") {
+                    Ok(n) => max_runs = Some(n),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                }
+            }
+            _ if arg.starts_with("--max-runs=") => {
+                let val = &arg["--max-runs=".len()..];
+                match parse_max_runs(val, "--max-runs") {
+                    Ok(n) => max_runs = Some(n),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                }
+            }
+            _ if arg.starts_with('-') => {
+                eprintln!("unknown option: {arg}");
+                return 2;
+            }
+            _ => {
+                if path.is_none() {
+                    path = Some(PathBuf::from(arg));
+                } else if only.is_none() {
+                    only = Some(arg);
+                } else {
+                    eprintln!("usage: korr test [--watch|-w] [path] [name]");
+                    return 2;
+                }
+            }
+        }
+    }
+    if max_runs.is_none() {
+        if let Ok(val) = env::var("KORR_WATCH_MAX_RUNS") {
+            if !val.trim().is_empty() {
+                match parse_max_runs(&val, "KORR_WATCH_MAX_RUNS") {
+                    Ok(n) => max_runs = Some(n),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    if watch {
+        test_watch(&path, only.as_deref(), max_runs)
+    } else {
+        test(&path, only.as_deref())
+    }
 }
 
 fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
@@ -871,7 +1003,8 @@ fn repl() -> i32 {
                 stmt_src.push_str(trimmed);
                 stmt_src.push('\n');
                 if diagnostics_json(&stmt_src) == r#"{"errors":[]}"# {
-                    if fs::write(&repl_file, &stmt_src).is_ok() && run(&repl_file, false, &[]) == 0
+                    if fs::write(&repl_file, &stmt_src).is_ok()
+                        && run(&repl_file, &BuildOptions::default(), &[]) == 0
                     {
                         stmts.push(trimmed.to_string());
                     }
@@ -886,7 +1019,7 @@ fn repl() -> i32 {
             if is_let {
                 stmts.push(trimmed.to_string());
             } else {
-                let _ = run(&repl_file, false, &[]);
+                let _ = run(&repl_file, &BuildOptions::default(), &[]);
             }
         }
         let _ = stdout.flush();
@@ -1140,6 +1273,58 @@ fn test(path: &Path, only: Option<&str>) -> i32 {
         cmd.arg(name);
     }
     cargo_finish(cmd, &crate_dir, None)
+}
+
+fn collect_kr_mtimes(root: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() {
+                if name != "target" && name != ".git" {
+                    stack.push(path);
+                }
+            } else if path.extension().and_then(|s| s.to_str()) == Some("kr") {
+                let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                out.insert(path, mtime);
+            }
+        }
+    }
+    out
+}
+
+fn test_watch(path: &Path, only: Option<&str>, max_runs: Option<usize>) -> i32 {
+    let watch_dir = parent_dir(path);
+    let mut snapshot = collect_kr_mtimes(&watch_dir);
+    let mut runs = 1usize;
+    let mut last_status = test(path, only);
+    println!(
+        "watching {} for changes (Ctrl-C to stop)...",
+        path.display()
+    );
+    let _ = io::stdout().flush();
+    if max_runs.is_some_and(|limit| runs >= limit) {
+        return last_status;
+    }
+    loop {
+        thread::sleep(Duration::from_millis(250));
+        let current = collect_kr_mtimes(&watch_dir);
+        if current != snapshot {
+            snapshot = current;
+            runs += 1;
+            println!("\n---");
+            let _ = io::stdout().flush();
+            last_status = test(path, only);
+            if max_runs.is_some_and(|limit| runs >= limit) {
+                return last_status;
+            }
+        }
+    }
 }
 
 fn fmt_path(path: &Path, check: bool) -> i32 {
@@ -1519,33 +1704,81 @@ fn paren_balance(line: &str) -> i32 {
     balance
 }
 
-fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
+fn merged_rustflags(existing: Option<&str>, opts: &BuildOptions) -> Option<String> {
+    if !opts.native && !opts.strip {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(base) = existing.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(base);
+    }
+    if opts.native {
+        parts.push("-C target-cpu=native");
+    }
+    if opts.strip {
+        parts.push("-C strip=symbols");
+    }
+    Some(parts.join(" "))
+}
+
+fn target_exe_suffix(target: Option<&str>) -> &'static str {
+    match target {
+        Some(t) if t.contains("-windows-") || t.ends_with("-windows") => ".exe",
+        Some(t) if t.starts_with("wasm32") || t.starts_with("wasm64") => ".wasm",
+        Some(_) => "",
+        None => env::consts::EXE_SUFFIX,
+    }
+}
+
+fn target_binary_path(target_dir: &Path, name: &str, opts: &BuildOptions) -> PathBuf {
+    let profile = if opts.release { "release" } else { "debug" };
+    let mut dir = target_dir.to_path_buf();
+    if let Some(triple) = &opts.target {
+        dir = dir.join(triple);
+    }
+    let suffix = target_exe_suffix(opts.target.as_deref());
+    dir.join(profile).join(format!("{name}{suffix}"))
+}
+
+fn prepare_cargo_build(
+    path: &Path,
+    opts: &BuildOptions,
+) -> Result<(Command, PathBuf, PathBuf), i32> {
     let dir = parent_dir(path);
     if prepare_crate(path, &dir) != 0 {
-        return 1;
+        return Err(1);
     }
     let (crate_dir, name) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
     let target_dir = crate_target_dir(&dir, path);
     let mut cmd = cargo_cmd("build", &manifest, &target_dir);
-    if release {
+    if opts.release {
         cmd.arg("--release");
     }
+    if let Some(triple) = &opts.target {
+        cmd.arg("--target").arg(triple);
+    }
+    if let Some(flags) = merged_rustflags(env::var("RUSTFLAGS").ok().as_deref(), opts) {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    let bin = target_binary_path(&target_dir, &name, opts);
+    Ok((cmd, crate_dir, bin))
+}
+
+fn run(path: &Path, opts: &BuildOptions, run_args: &[String]) -> i32 {
+    let (mut cmd, crate_dir, bin) = match prepare_cargo_build(path, opts) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
     cmd.arg("--message-format=json");
-    let profile = if release { "release" } else { "debug" };
     match cmd.output() {
-        Ok(out) if out.status.success() => {
-            let bin = target_dir
-                .join(profile)
-                .join(format!("{name}{}", env::consts::EXE_SUFFIX));
-            match Command::new(&bin).args(run_args).status() {
-                Ok(st) => st.code().unwrap_or(1),
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
-                }
+        Ok(out) if out.status.success() => match Command::new(&bin).args(run_args).status() {
+            Ok(st) => st.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("{e}");
+                1
             }
-        }
+        },
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
             let json = rustc_json(&text, &crate_dir);
@@ -1565,22 +1798,11 @@ fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
     }
 }
 
-fn build(path: &Path, release: bool) -> i32 {
-    let dir = parent_dir(path);
-    if prepare_crate(path, &dir) != 0 {
-        return 1;
-    }
-    let (crate_dir, name) = crate_layout(&dir, path);
-    let manifest = crate_dir.join("Cargo.toml");
-    let target_dir = crate_target_dir(&dir, path);
-    let mut cmd = cargo_cmd("build", &manifest, &target_dir);
-    if release {
-        cmd.arg("--release");
-    }
-    let profile = if release { "release" } else { "debug" };
-    let bin = target_dir
-        .join(profile)
-        .join(format!("{name}{}", env::consts::EXE_SUFFIX));
+fn build(path: &Path, opts: &BuildOptions) -> i32 {
+    let (cmd, crate_dir, bin) = match prepare_cargo_build(path, opts) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
     cargo_finish(cmd, &crate_dir, Some(bin))
 }
 
@@ -3774,5 +3996,100 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         );
         assert!(!manifest_target.starts_with(&manifest_crate));
         let _ = fs::remove_dir_all(&manifest_dir);
+    }
+
+    #[test]
+    fn merged_rustflags_preserves_existing_and_appends_native_and_strip() {
+        let none = BuildOptions::default();
+        assert_eq!(merged_rustflags(Some("-C opt-level=2"), &none), None);
+
+        let native = BuildOptions {
+            native: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            merged_rustflags(None, &native),
+            Some("-C target-cpu=native".to_string())
+        );
+        assert_eq!(
+            merged_rustflags(Some("  "), &native),
+            Some("-C target-cpu=native".to_string())
+        );
+        assert_eq!(
+            merged_rustflags(Some("-C opt-level=2"), &native),
+            Some("-C opt-level=2 -C target-cpu=native".to_string())
+        );
+
+        let both = BuildOptions {
+            release: true,
+            native: true,
+            strip: true,
+            target: None,
+        };
+        assert_eq!(
+            merged_rustflags(Some("-D warnings"), &both),
+            Some("-D warnings -C target-cpu=native -C strip=symbols".to_string())
+        );
+    }
+
+    #[test]
+    fn target_binary_path_resolves_target_triple_and_profile() {
+        let target_dir = env::temp_dir().join("my_target");
+        let dev = BuildOptions::default();
+        assert_eq!(
+            target_binary_path(&target_dir, "app", &dev),
+            target_dir
+                .join("debug")
+                .join(format!("app{}", env::consts::EXE_SUFFIX))
+        );
+
+        let rel_linux = BuildOptions {
+            release: true,
+            target: Some("aarch64-unknown-linux-gnu".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_binary_path(&target_dir, "app", &rel_linux),
+            target_dir
+                .join("aarch64-unknown-linux-gnu")
+                .join("release")
+                .join("app")
+        );
+
+        let rel_win = BuildOptions {
+            release: true,
+            target: Some("x86_64-pc-windows-gnu".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_binary_path(&target_dir, "app", &rel_win),
+            target_dir
+                .join("x86_64-pc-windows-gnu")
+                .join("release")
+                .join("app.exe")
+        );
+    }
+
+    #[test]
+    fn collect_kr_mtimes_skips_target_and_git_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("korr-watch-scan-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(dir.join("target/debug")).expect("mkdir target");
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::write(dir.join("main.kr"), "fn main()\n  print(1)\n").expect("write main.kr");
+        fs::write(dir.join("sub/mod.kr"), "pub fn f() int\n  1\n").expect("write sub/mod.kr");
+        fs::write(dir.join("notes.txt"), "ignore").expect("write notes.txt");
+        fs::write(dir.join("target/debug/gen.kr"), "ignore").expect("write target/gen.kr");
+        fs::write(dir.join(".git/hook.kr"), "ignore").expect("write .git/hook.kr");
+
+        let found = collect_kr_mtimes(&dir);
+        let keys: Vec<PathBuf> = found.into_keys().collect();
+        assert_eq!(keys, vec![dir.join("main.kr"), dir.join("sub/mod.kr")]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
