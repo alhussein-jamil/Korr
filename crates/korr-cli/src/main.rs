@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use korr_compiler::{
-    diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only,
+    diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only, IdeSession,
 };
 
 mod lsp;
@@ -64,7 +64,8 @@ Commands:
   add <crate> [options]      Add or update a dependency in korr.toml
   remove <crate>             Remove a dependency from korr.toml
   completions <bash|zsh|fish>  Print shell completions
-  check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
+  check [--pretty|--json] [path|-]  Typecheck and print diagnostics (default: .)
+  bindgen <path>             Generate Korr extern \"Rust\" bindings from a Rust crate or file
   test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
   build [--release] [path]   Compile a binary (dev incremental or --release LLVM/LTO)
@@ -105,14 +106,8 @@ fn main() {
         "add" => add_cmd(args),
         "remove" => remove_cmd(args),
         "completions" => completions(args),
-        "check" => {
-            let path = opt_path(args.next());
-            if path == Path::new("-") {
-                check_stdin()
-            } else {
-                check(&path)
-            }
-        }
+        "check" => check_cmd(args),
+        "bindgen" => bindgen_cmd(args),
         "test" => {
             let path = opt_path(args.next());
             let only = args.next();
@@ -250,6 +245,70 @@ fn doc_cmd(args: impl Iterator<Item = String>) -> i32 {
     }
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     doc(&path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckFormat {
+    Auto,
+    Json,
+    Pretty,
+}
+
+fn check_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut format = CheckFormat::Auto;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("usage: korr check [--pretty|--json] [path|-]");
+                return 0;
+            }
+            "--pretty" => format = CheckFormat::Pretty,
+            "--json" => format = CheckFormat::Json,
+            _ if arg != "-" && arg.starts_with('-') => {
+                eprintln!("unknown option: {arg}");
+                return 2;
+            }
+            _ => {
+                if path.is_some() {
+                    usage();
+                    return 2;
+                }
+                path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    let pretty = match format {
+        CheckFormat::Pretty => true,
+        CheckFormat::Json => false,
+        CheckFormat::Auto => io::stdout().is_terminal(),
+    };
+    if path == Path::new("-") {
+        check_stdin(pretty)
+    } else {
+        check(&path, pretty)
+    }
+}
+
+fn bindgen_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            println!("usage: korr bindgen <path>");
+            return 0;
+        }
+        if arg.starts_with('-') || path.is_some() {
+            eprintln!("usage: korr bindgen <path>");
+            return 2;
+        }
+        path = Some(PathBuf::from(arg));
+    }
+    let Some(path) = path else {
+        eprintln!("usage: korr bindgen <path>");
+        return 2;
+    };
+    bindgen(&path)
 }
 
 fn add_cmd(args: impl Iterator<Item = String>) -> i32 {
@@ -833,38 +892,206 @@ fn repl() -> i32 {
 //  CHECK, TEST, FORMAT & BUILD COMMANDS — the daily driver verbs
 // ============================================================================
 
-fn check_stdin() -> i32 {
-    let mut src = String::new();
-    if io::stdin().read_to_string(&mut src).is_err() {
-        eprintln!("failed to read stdin");
-        return 1;
+fn use_ansi_color(is_tty: bool) -> bool {
+    if env::var("CLICOLOR_FORCE").is_ok_and(|v| !v.is_empty() && v != "0")
+        || env::var("FORCE_COLOR").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        return true;
     }
-    let json = diagnostics_json(&src);
-    println!("{json}");
-    i32::from(json != r#"{"errors":[]}"#)
+    is_tty && env::var_os("NO_COLOR").is_none()
 }
 
-fn check(path: &Path) -> i32 {
+fn eprint_err(msg: &str) {
+    if use_ansi_color(io::stderr().is_terminal()) {
+        eprintln!("\x1b[1;31merror:\x1b[0m {msg}");
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+fn check_stdin(pretty: bool) -> i32 {
+    let mut src = String::new();
+    if io::stdin().read_to_string(&mut src).is_err() {
+        eprint_err("failed to read stdin");
+        return 1;
+    }
+    emit_check_output(&src, &[], "<stdin>", None, pretty)
+}
+
+fn check(path: &Path, pretty: bool) -> i32 {
     match load(path) {
         Ok(Project::File(src)) => {
-            let json = diagnostics_json(&src);
-            println!("{json}");
-            i32::from(json != r#"{"errors":[]}"#)
+            let entry_display = path.display().to_string();
+            let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            emit_check_output(&src, &[], &entry_display, base_dir, pretty)
         }
         Ok(Project::Dir { entry, files }) => {
             let refs: Vec<(&str, &str)> = files
                 .iter()
                 .map(|(n, s)| (n.as_str(), s.as_str()))
                 .collect();
-            let json = korr_compiler::diagnostics_project(&entry, &refs);
-            println!("{json}");
-            i32::from(json != r#"{"errors":[]}"#)
+            let (entry_display, base_dir) = if path.is_dir() {
+                let disp = if path == Path::new(".") {
+                    "main.kr".to_string()
+                } else {
+                    path.join("main.kr").display().to_string()
+                };
+                (disp, Some(path))
+            } else {
+                (
+                    path.display().to_string(),
+                    path.parent().filter(|p| !p.as_os_str().is_empty()),
+                )
+            };
+            emit_check_output(&entry, &refs, &entry_display, base_dir, pretty)
         }
         Err(e) => {
-            eprintln!("{e}");
+            eprint_err(&e);
             1
         }
     }
+}
+
+fn emit_check_output(
+    entry: &str,
+    files: &[(&str, &str)],
+    entry_display: &str,
+    base_dir: Option<&Path>,
+    pretty: bool,
+) -> i32 {
+    if !pretty {
+        let json = if files.is_empty() {
+            diagnostics_json(entry)
+        } else {
+            korr_compiler::diagnostics_project(entry, files)
+        };
+        println!("{json}");
+        return i32::from(json != r#"{"errors":[]}"#);
+    }
+
+    let session = IdeSession::from_project(entry, files);
+    let errors = session.errors();
+    let color = use_ansi_color(io::stdout().is_terminal());
+    let rendered = render_pretty_diagnostics(&errors, entry, files, entry_display, base_dir, color);
+    print!("{rendered}");
+    i32::from(!errors.is_empty())
+}
+
+fn render_pretty_diagnostics(
+    errors: &[korr_compiler::IdeError],
+    entry: &str,
+    files: &[(&str, &str)],
+    entry_display: &str,
+    base_dir: Option<&Path>,
+    color: bool,
+) -> String {
+    if errors.is_empty() {
+        return if color {
+            "\x1b[1;32mok\x1b[0m (0 errors)\n".to_string()
+        } else {
+            "ok (0 errors)\n".to_string()
+        };
+    }
+
+    let mut out = String::new();
+    for (idx, err) in errors.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let file_label = resolve_diag_file_label(&err.file, entry_display, base_dir);
+        let src = if err.file.is_empty() {
+            Some(entry)
+        } else {
+            files.iter().find(|(k, _)| *k == err.file).map(|(_, s)| *s)
+        };
+        let width = if err.line > 0 {
+            err.line.to_string().len()
+        } else {
+            1
+        };
+        let pad = " ".repeat(width + 1);
+
+        if color {
+            out.push_str(&format!(
+                "\x1b[1;31merror[{}]\x1b[0m\x1b[1m: {}\x1b[0m\n",
+                err.code, err.message
+            ));
+            out.push_str(&format!(
+                "{pad}\x1b[1;34m-->\x1b[0m {file_label}:{}:{}\n",
+                err.line, err.col
+            ));
+        } else {
+            out.push_str(&format!("error[{}]: {}\n", err.code, err.message));
+            out.push_str(&format!("{pad}--> {file_label}:{}:{}\n", err.line, err.col));
+        }
+
+        if err.line > 0 {
+            if let Some(src_line) = src.and_then(|s| s.lines().nth((err.line - 1) as usize)) {
+                let start_col = err.col.saturating_sub(1) as usize;
+                let mut caret_pad = String::new();
+                let mut char_count = 0usize;
+                for ch in src_line.chars().take(start_col) {
+                    caret_pad.push(if ch == '\t' { '\t' } else { ' ' });
+                    char_count += 1;
+                }
+                while char_count < start_col {
+                    caret_pad.push(' ');
+                    char_count += 1;
+                }
+                let caret_len = err.end_col.saturating_sub(err.col).max(1) as usize;
+                let carets = "^".repeat(caret_len);
+                let line_num = format!("{:>width$}", err.line);
+
+                if color {
+                    out.push_str(&format!("{pad} \x1b[1;34m|\x1b[0m\n"));
+                    out.push_str(&format!(" \x1b[1;34m{line_num} |\x1b[0m {src_line}\n"));
+                    out.push_str(&format!(
+                        "{pad} \x1b[1;34m|\x1b[0m {caret_pad}\x1b[1;31m{carets}\x1b[0m\n"
+                    ));
+                } else {
+                    out.push_str(&format!("{pad} |\n"));
+                    out.push_str(&format!(" {line_num} | {src_line}\n"));
+                    out.push_str(&format!("{pad} | {caret_pad}{carets}\n"));
+                }
+            }
+        }
+
+        if let Some(fix) = &err.fix {
+            if color {
+                out.push_str(&format!(
+                    "{pad} \x1b[1;34m=\x1b[0m \x1b[1;36mhelp:\x1b[0m {fix}\n"
+                ));
+            } else {
+                out.push_str(&format!("{pad} = help: {fix}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn resolve_diag_file_label(err_file: &str, entry_display: &str, base_dir: Option<&Path>) -> String {
+    if err_file.is_empty() {
+        return entry_display.to_string();
+    }
+    if let Some(dir) = base_dir {
+        let direct = dir.join(format!("{err_file}.kr"));
+        if direct.is_file() {
+            return if dir == Path::new(".") {
+                format!("{err_file}.kr")
+            } else {
+                direct.display().to_string()
+            };
+        }
+        let mod_kr = dir.join(err_file).join("mod.kr");
+        if mod_kr.is_file() {
+            return if dir == Path::new(".") {
+                format!("{err_file}/mod.kr")
+            } else {
+                mod_kr.display().to_string()
+            };
+        }
+    }
+    format!("{err_file}.kr")
 }
 
 fn test(path: &Path, only: Option<&str>) -> i32 {
@@ -2215,6 +2442,1026 @@ fn cargo_toml(
     }
     out.push_str("\n[profile.dev]\nincremental = true\n\n[profile.release]\nlto = true\ncodegen-units = 1\nincremental = false\n\n[workspace]\n");
     out
+}
+
+// ============================================================================
+//  RUST BINDGEN — scaffold `extern "Rust"` signatures from a crate or .rs file
+// ============================================================================
+
+fn bindgen(path: &Path) -> i32 {
+    match generate_rust_bindings(path) {
+        Ok(rendered) => {
+            print!("{rendered}");
+            0
+        }
+        Err(e) => {
+            eprint_err(&e);
+            1
+        }
+    }
+}
+
+fn generate_rust_bindings(path: &Path) -> Result<String, String> {
+    let (_crate_name, sources) = collect_rust_sources(path)?;
+    let mut fns = Vec::new();
+    let mut skipped = Vec::new();
+    for (mod_prefix, file_path) in sources {
+        let src = fs::read_to_string(&file_path)
+            .map_err(|e| format!("cannot read {}: {e}", file_path.display()))?;
+        extract_rust_pub_fns(&src, &mod_prefix, &mut fns, &mut skipped);
+    }
+
+    let mut out = String::new();
+    if !fns.is_empty() {
+        out.push_str("extern \"Rust\"\n");
+        for sig in &fns {
+            out.push_str("  ");
+            out.push_str(sig);
+            out.push('\n');
+        }
+        for note in &skipped {
+            out.push_str("// skipped: ");
+            out.push_str(note);
+            out.push('\n');
+        }
+    } else if !skipped.is_empty() {
+        for note in &skipped {
+            out.push_str("// skipped: ");
+            out.push_str(note);
+            out.push('\n');
+        }
+    } else {
+        out.push_str("// no pub fn declarations found\n");
+    }
+    Ok(out)
+}
+
+fn collect_rust_sources(path: &Path) -> Result<(String, Vec<(String, PathBuf)>), String> {
+    if !path.exists() {
+        return Err(format!("path not found: {}", path.display()));
+    }
+    if path.is_file() {
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            return Err(format!(
+                "expected a .rs file or Rust crate directory: {}",
+                path.display()
+            ));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rust_mod")
+            .replace('-', "_");
+        return Ok((stem.clone(), vec![(stem, path.to_path_buf())]));
+    }
+    if !path.is_dir() {
+        return Err(format!("unsupported path: {}", path.display()));
+    }
+
+    let crate_name = infer_rust_crate_name(path);
+    let src_root = if path.join("src").is_dir() {
+        path.join("src")
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut raw_files = Vec::new();
+    walk_rust_files(&src_root, &src_root, &mut raw_files)?;
+    raw_files.sort_by(|a, b| {
+        let a_root = matches!(a.0.as_str(), "lib.rs" | "main.rs");
+        let b_root = matches!(b.0.as_str(), "lib.rs" | "main.rs");
+        b_root.cmp(&a_root).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let sources = raw_files
+        .into_iter()
+        .map(|(rel, full)| {
+            let prefix = rust_module_prefix(&crate_name, &rel);
+            (prefix, full)
+        })
+        .collect();
+    Ok((crate_name, sources))
+}
+
+fn infer_rust_crate_name(dir: &Path) -> String {
+    let direct = dir.join("Cargo.toml");
+    let toml_path = if direct.is_file() {
+        Some(direct)
+    } else if dir.file_name().and_then(|s| s.to_str()) == Some("src") {
+        dir.parent()
+            .map(|p| p.join("Cargo.toml"))
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    if let Some(toml) = toml_path {
+        if let Ok(text) = fs::read_to_string(&toml) {
+            if let Some(name) = parse_cargo_package_name(&text) {
+                return name.replace('-', "_");
+            }
+        }
+    }
+    dir_pkg_name(dir).replace('-', "_")
+}
+
+fn parse_cargo_package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in join_logical_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            in_package = header == "package";
+            continue;
+        }
+        if in_package {
+            if let Some(("name", v)) = split_kv(trimmed) {
+                if let Some(name) = unquote_toml(v) {
+                    if !name.is_empty() {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn walk_rust_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if matches!(
+                name.as_str(),
+                "tests" | "target" | "benches" | "examples" | ".git"
+            ) {
+                continue;
+            }
+            walk_rust_files(root, &p, out)?;
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, p));
+        }
+    }
+    Ok(())
+}
+
+fn rust_module_prefix(crate_name: &str, rel_path: &str) -> String {
+    if rel_path == "lib.rs" || rel_path == "main.rs" {
+        return crate_name.to_string();
+    }
+    let no_ext = rel_path.strip_suffix(".rs").unwrap_or(rel_path);
+    let mod_rel = no_ext.strip_suffix("/mod").unwrap_or(no_ext);
+    if mod_rel.is_empty() || mod_rel == "mod" {
+        crate_name.to_string()
+    } else {
+        format!("{crate_name}::{}", mod_rel.replace('/', "::"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RsTok {
+    Ident(String),
+    Lifetime,
+    Str,
+    Char,
+    Num(String),
+    Pound,
+    Bang,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Lt,
+    Gt,
+    Colon,
+    ColonColon,
+    Comma,
+    Semi,
+    Arrow,
+    Amp,
+    Star,
+    Other(char),
+}
+
+fn tokenize_rust(src: &str) -> Vec<RsTok> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut toks = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if let Some(after_raw) = skip_raw_string(bytes, i) {
+            toks.push(RsTok::Str);
+            i = after_raw;
+            continue;
+        }
+        // Raw identifier: r#ident
+        if b == b'r'
+            && i + 2 < len
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            i += 2;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RsTok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        // Normal / byte / c-string literals
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            toks.push(RsTok::Str);
+            continue;
+        }
+        // Byte char literal b'...'
+        if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+            i += 2;
+            if i < len && bytes[i] == b'\\' {
+                i += 2;
+            }
+            while i < len && bytes[i] != b'\'' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            toks.push(RsTok::Char);
+            continue;
+        }
+        // Char literal '...' vs lifetime 'a
+        if b == b'\'' {
+            let after_quote = i + 1;
+            if after_quote < len && bytes[after_quote] == b'\\' {
+                i = after_quote + 2;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                toks.push(RsTok::Char);
+                continue;
+            }
+            if let Some(ch) = src[after_quote..].chars().next() {
+                let next_idx = after_quote + ch.len_utf8();
+                if next_idx < len && bytes[next_idx] == b'\'' {
+                    i = next_idx + 1;
+                    toks.push(RsTok::Char);
+                    continue;
+                }
+                if ch.is_ascii_alphabetic() || ch == '_' {
+                    i = next_idx;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    toks.push(RsTok::Lifetime);
+                    continue;
+                }
+            }
+            i += 1;
+            toks.push(RsTok::Other('\''));
+            continue;
+        }
+        // Multi-char punctuation
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            toks.push(RsTok::ColonColon);
+            i += 2;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+            toks.push(RsTok::Arrow);
+            i += 2;
+            continue;
+        }
+        // Identifiers
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RsTok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        // Numbers
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RsTok::Num(src[start..i].to_string()));
+            continue;
+        }
+        let tok = match b {
+            b'#' => RsTok::Pound,
+            b'!' => RsTok::Bang,
+            b'[' => RsTok::LBracket,
+            b']' => RsTok::RBracket,
+            b'{' => RsTok::LBrace,
+            b'}' => RsTok::RBrace,
+            b'(' => RsTok::LParen,
+            b')' => RsTok::RParen,
+            b'<' => RsTok::Lt,
+            b'>' => RsTok::Gt,
+            b':' => RsTok::Colon,
+            b',' => RsTok::Comma,
+            b';' => RsTok::Semi,
+            b'&' => RsTok::Amp,
+            b'*' => RsTok::Star,
+            other => RsTok::Other(other as char),
+        };
+        toks.push(tok);
+        i += 1;
+    }
+    toks
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    if matches!(bytes.get(pos), Some(b'b' | b'c')) {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'r') {
+        return None;
+    }
+    pos += 1;
+    let mut hashes = 0usize;
+    while bytes.get(pos) == Some(&b'#') {
+        hashes += 1;
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(pos + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(pos + 1 + hashes);
+            }
+        }
+        pos += 1;
+    }
+    Some(bytes.len())
+}
+
+fn extract_rust_pub_fns(
+    src: &str,
+    mod_prefix: &str,
+    fns: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) {
+    let toks = tokenize_rust(src);
+    let mut i = 0usize;
+    let mut skip_next_item = false;
+
+    while i < toks.len() {
+        if toks[i] == RsTok::Pound {
+            if toks.get(i + 1) == Some(&RsTok::Bang) && toks.get(i + 2) == Some(&RsTok::LBracket) {
+                i = skip_balanced(&toks, i + 2, &RsTok::LBracket, &RsTok::RBracket);
+                continue;
+            }
+            if toks.get(i + 1) == Some(&RsTok::LBracket) {
+                let end = skip_balanced(&toks, i + 1, &RsTok::LBracket, &RsTok::RBracket);
+                if is_cfg_test_attr(&toks[i + 2..end.saturating_sub(1)]) {
+                    skip_next_item = true;
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        if skip_next_item {
+            i = skip_rust_item(&toks, i);
+            skip_next_item = false;
+            continue;
+        }
+
+        if matches!(&toks[i], RsTok::Ident(s) if s == "pub") {
+            if toks.get(i + 1) == Some(&RsTok::LParen) {
+                i = skip_rust_item(&toks, i);
+                continue;
+            }
+            let mut j = i + 1;
+            let mut is_async = false;
+            let mut is_unsafe = false;
+            let mut is_extern = false;
+            while let Some(RsTok::Ident(kw)) = toks.get(j) {
+                match kw.as_str() {
+                    "const" => j += 1,
+                    "async" => {
+                        is_async = true;
+                        j += 1;
+                    }
+                    "unsafe" => {
+                        is_unsafe = true;
+                        j += 1;
+                    }
+                    "extern" => {
+                        is_extern = true;
+                        j += 1;
+                        if toks.get(j) == Some(&RsTok::Str) {
+                            j += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if matches!(toks.get(j), Some(RsTok::Ident(kw)) if kw == "fn") {
+                if let Some(RsTok::Ident(fn_name)) = toks.get(j + 1) {
+                    let sig_pos = j + 2;
+                    if is_async {
+                        skipped.push(format!("async fn {mod_prefix}::{fn_name}"));
+                        i = skip_rust_item(&toks, sig_pos);
+                        continue;
+                    }
+                    if is_unsafe {
+                        skipped.push(format!("unsafe fn {mod_prefix}::{fn_name}"));
+                        i = skip_rust_item(&toks, sig_pos);
+                        continue;
+                    }
+                    if is_extern {
+                        skipped.push(format!("extern fn {mod_prefix}::{fn_name}"));
+                        i = skip_rust_item(&toks, sig_pos);
+                        continue;
+                    }
+                    if toks.get(sig_pos) == Some(&RsTok::Lt) {
+                        skipped.push(format!("generic fn {mod_prefix}::{fn_name}"));
+                        i = skip_rust_item(&toks, sig_pos);
+                        continue;
+                    }
+                    if toks.get(sig_pos) == Some(&RsTok::LParen) {
+                        let params_end =
+                            skip_balanced(&toks, sig_pos, &RsTok::LParen, &RsTok::RParen);
+                        let params_toks = &toks[sig_pos + 1..params_end.saturating_sub(1)];
+                        let (ret_toks, body_start, has_where) =
+                            scan_return_clause(&toks, params_end);
+                        if has_where {
+                            skipped.push(format!("where clause on fn {mod_prefix}::{fn_name}"));
+                            i = skip_rust_item(&toks, body_start);
+                            continue;
+                        }
+                        match convert_rust_fn(mod_prefix, fn_name, params_toks, ret_toks) {
+                            Ok(sig) => fns.push(sig),
+                            Err(reason) => {
+                                skipped.push(format!("{mod_prefix}::{fn_name} ({reason})"))
+                            }
+                        }
+                        i = skip_rust_item(&toks, body_start);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i = skip_rust_item(&toks, i);
+    }
+}
+
+fn is_cfg_test_attr(attr_toks: &[RsTok]) -> bool {
+    matches!(
+        attr_toks,
+        [
+            RsTok::Ident(cfg),
+            RsTok::LParen,
+            RsTok::Ident(test),
+            RsTok::RParen
+        ] if cfg == "cfg" && test == "test"
+    )
+}
+
+fn skip_balanced(toks: &[RsTok], open_idx: usize, open: &RsTok, close: &RsTok) -> usize {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < toks.len() {
+        if &toks[i] == open {
+            depth += 1;
+        } else if &toks[i] == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    toks.len()
+}
+
+fn skip_rust_item(toks: &[RsTok], start: usize) -> usize {
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < toks.len() {
+        match &toks[i] {
+            RsTok::LParen => paren += 1,
+            RsTok::RParen => paren = paren.saturating_sub(1),
+            RsTok::LBracket => bracket += 1,
+            RsTok::RBracket => bracket = bracket.saturating_sub(1),
+            RsTok::Semi if paren == 0 && bracket == 0 => return i + 1,
+            RsTok::LBrace if paren == 0 && bracket == 0 => {
+                return skip_balanced(toks, i, &RsTok::LBrace, &RsTok::RBrace);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    toks.len()
+}
+
+fn scan_return_clause(toks: &[RsTok], after_params: usize) -> (&[RsTok], usize, bool) {
+    let mut i = after_params;
+    let mut ret_start = None;
+    if toks.get(i) == Some(&RsTok::Arrow) {
+        i += 1;
+        ret_start = Some(i);
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    while i < toks.len() {
+        match &toks[i] {
+            RsTok::LParen => paren += 1,
+            RsTok::RParen => paren = paren.saturating_sub(1),
+            RsTok::LBracket => bracket += 1,
+            RsTok::RBracket => bracket = bracket.saturating_sub(1),
+            RsTok::Lt => angle += 1,
+            RsTok::Gt => angle = angle.saturating_sub(1),
+            RsTok::Ident(kw) if kw == "where" && paren == 0 && bracket == 0 && angle == 0 => {
+                return (&[], i, true);
+            }
+            RsTok::LBrace | RsTok::Semi if paren == 0 && bracket == 0 && angle == 0 => {
+                let slice = ret_start.map(|s| &toks[s..i]).unwrap_or(&[]);
+                return (slice, i, false);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (&[], toks.len(), false)
+}
+
+fn convert_rust_fn(
+    mod_prefix: &str,
+    fn_name: &str,
+    params_toks: &[RsTok],
+    ret_toks: &[RsTok],
+) -> Result<String, String> {
+    let mut korr_params = Vec::new();
+    for (idx, chunk) in split_rust_top_level_commas(params_toks)
+        .into_iter()
+        .enumerate()
+    {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Some(colon_pos) = find_top_level_colon(chunk) else {
+            return Err("unsupported parameter".to_string());
+        };
+        let pat_toks = &chunk[..colon_pos];
+        let ty_toks = &chunk[colon_pos + 1..];
+        let param_name = extract_param_name(pat_toks, idx)?;
+        let (rust_ty, consumed) = parse_rust_type(ty_toks)?;
+        if consumed != ty_toks.len() {
+            return Err("complex parameter type".to_string());
+        }
+        let (mode, korr_ty) = map_param_type(&rust_ty)?;
+        korr_params.push(format!("{param_name} {mode} {korr_ty}"));
+    }
+
+    let mut sig = format!("fn {mod_prefix}::{fn_name}({})", korr_params.join(", "));
+    if !ret_toks.is_empty() {
+        let (ret_ty, consumed) = parse_rust_type(ret_toks)?;
+        if consumed != ret_toks.len() {
+            return Err("complex return type".to_string());
+        }
+        if !matches!(ret_ty, RustType::Unit) {
+            let (korr_ret, _) = map_korr_type(&ret_ty)?;
+            sig.push(' ');
+            sig.push_str(&korr_ret);
+        }
+    }
+    Ok(sig)
+}
+
+fn split_rust_top_level_commas(toks: &[RsTok]) -> Vec<&[RsTok]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            RsTok::LParen => paren += 1,
+            RsTok::RParen => paren = paren.saturating_sub(1),
+            RsTok::LBracket => bracket += 1,
+            RsTok::RBracket => bracket = bracket.saturating_sub(1),
+            RsTok::Lt => angle += 1,
+            RsTok::Gt => angle = angle.saturating_sub(1),
+            RsTok::Comma if paren == 0 && bracket == 0 && angle == 0 => {
+                out.push(&toks[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < toks.len() {
+        out.push(&toks[start..]);
+    }
+    out
+}
+
+fn find_top_level_colon(toks: &[RsTok]) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            RsTok::LParen => paren += 1,
+            RsTok::RParen => paren = paren.saturating_sub(1),
+            RsTok::LBracket => bracket += 1,
+            RsTok::RBracket => bracket = bracket.saturating_sub(1),
+            RsTok::Colon if paren == 0 && bracket == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_param_name(pat_toks: &[RsTok], idx: usize) -> Result<String, String> {
+    let rest = match pat_toks {
+        [RsTok::Ident(kw), tail @ ..] if kw == "mut" => tail,
+        _ => pat_toks,
+    };
+    let [RsTok::Ident(raw)] = rest else {
+        return Err("pattern parameter".to_string());
+    };
+    if raw == "self" {
+        return Err("self parameter".to_string());
+    }
+    if raw == "_" {
+        return Ok(format!("arg{idx}"));
+    }
+    if is_korr_keyword(raw) {
+        return Ok(format!("{raw}_"));
+    }
+    Ok(raw.clone())
+}
+
+fn is_korr_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "break"
+            | "const"
+            | "continue"
+            | "defer"
+            | "dyn"
+            | "elif"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "own"
+            | "pub"
+            | "r"
+            | "return"
+            | "select"
+            | "self"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "unsafe"
+            | "use"
+            | "w"
+            | "while"
+    )
+}
+
+#[derive(Debug, Clone)]
+enum RustType {
+    Unit,
+    Ref { mutable: bool, inner: Box<RustType> },
+    Ptr { mutable: bool, inner: Box<RustType> },
+    Slice(Box<RustType>),
+    Array(Box<RustType>, String),
+    Tuple(Vec<RustType>),
+    Dyn(String),
+    Path { name: String, args: Vec<RustType> },
+}
+
+fn parse_rust_type(toks: &[RsTok]) -> Result<(RustType, usize), String> {
+    let Some(first) = toks.first() else {
+        return Err("empty type".to_string());
+    };
+    match first {
+        RsTok::Amp => {
+            let mut pos = 1usize;
+            if toks.get(pos) == Some(&RsTok::Lifetime) {
+                pos += 1;
+            }
+            let mutable = matches!(toks.get(pos), Some(RsTok::Ident(s)) if s == "mut");
+            if mutable {
+                pos += 1;
+            }
+            let (inner, used) = parse_rust_type(&toks[pos..])?;
+            Ok((
+                RustType::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                },
+                pos + used,
+            ))
+        }
+        RsTok::Star => {
+            let mutable = match toks.get(1) {
+                Some(RsTok::Ident(s)) if s == "mut" => true,
+                Some(RsTok::Ident(s)) if s == "const" => false,
+                _ => return Err("invalid pointer type".to_string()),
+            };
+            let (inner, used) = parse_rust_type(&toks[2..])?;
+            Ok((
+                RustType::Ptr {
+                    mutable,
+                    inner: Box::new(inner),
+                },
+                2 + used,
+            ))
+        }
+        RsTok::LBracket => {
+            let close = skip_balanced(toks, 0, &RsTok::LBracket, &RsTok::RBracket);
+            let inner_toks = &toks[1..close.saturating_sub(1)];
+            if let Some(semi) = inner_toks.iter().position(|t| *t == RsTok::Semi) {
+                let elem_toks = &inner_toks[..semi];
+                let len_toks = &inner_toks[semi + 1..];
+                let (elem, used) = parse_rust_type(elem_toks)?;
+                if used != elem_toks.len() {
+                    return Err("complex array element type".to_string());
+                }
+                let len_str = match len_toks {
+                    [RsTok::Num(n)] => n.clone(),
+                    _ => return Err("complex array length".to_string()),
+                };
+                Ok((RustType::Array(Box::new(elem), len_str), close))
+            } else {
+                let (elem, used) = parse_rust_type(inner_toks)?;
+                if used != inner_toks.len() {
+                    return Err("complex slice element type".to_string());
+                }
+                Ok((RustType::Slice(Box::new(elem)), close))
+            }
+        }
+        RsTok::LParen => {
+            let close = skip_balanced(toks, 0, &RsTok::LParen, &RsTok::RParen);
+            let inner = &toks[1..close.saturating_sub(1)];
+            if inner.is_empty() {
+                return Ok((RustType::Unit, close));
+            }
+            let parts = split_rust_top_level_commas(inner);
+            let mut elems = Vec::new();
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                let (ty, used) = parse_rust_type(part)?;
+                if used != part.len() {
+                    return Err("complex tuple element".to_string());
+                }
+                elems.push(ty);
+            }
+            if elems.len() == 1 {
+                Ok((elems.remove(0), close))
+            } else {
+                Ok((RustType::Tuple(elems), close))
+            }
+        }
+        RsTok::Ident(kw) if kw == "impl" => Err("impl Trait".to_string()),
+        RsTok::Ident(kw) if kw == "fn" => Err("fn pointer type".to_string()),
+        RsTok::Ident(kw) if kw == "dyn" => {
+            let (ty, used) = parse_rust_type(&toks[1..])?;
+            match ty {
+                RustType::Path { name, args } if args.is_empty() => {
+                    Ok((RustType::Dyn(name), 1 + used))
+                }
+                _ => Err("complex dyn Trait".to_string()),
+            }
+        }
+        RsTok::Ident(_) | RsTok::ColonColon => {
+            let mut pos = 0usize;
+            if toks.get(pos) == Some(&RsTok::ColonColon) {
+                pos += 1;
+            }
+            let mut last_name;
+            loop {
+                match toks.get(pos) {
+                    Some(RsTok::Ident(seg)) => {
+                        last_name = seg.clone();
+                        pos += 1;
+                    }
+                    _ => return Err("expected type path segment".to_string()),
+                }
+                if toks.get(pos) == Some(&RsTok::ColonColon) {
+                    if toks.get(pos + 1) == Some(&RsTok::Lt) {
+                        pos += 1;
+                        break;
+                    }
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut args = Vec::new();
+            if toks.get(pos) == Some(&RsTok::Lt) {
+                let close = skip_balanced(toks, pos, &RsTok::Lt, &RsTok::Gt);
+                let inner = &toks[pos + 1..close.saturating_sub(1)];
+                for part in split_rust_top_level_commas(inner) {
+                    if part.is_empty() || part == [RsTok::Lifetime] {
+                        continue;
+                    }
+                    let (arg_ty, used) = parse_rust_type(part)?;
+                    if used != part.len() {
+                        return Err("complex generic arg".to_string());
+                    }
+                    args.push(arg_ty);
+                }
+                pos = close;
+            }
+            Ok((
+                RustType::Path {
+                    name: last_name,
+                    args,
+                },
+                pos,
+            ))
+        }
+        _ => Err("unsupported type".to_string()),
+    }
+}
+
+fn map_param_type(ty: &RustType) -> Result<(&'static str, String), String> {
+    match ty {
+        RustType::Ref { mutable, .. } => {
+            let mode = if *mutable { "w" } else { "r" };
+            let (korr_ty, _) = map_korr_type(ty)?;
+            Ok((mode, korr_ty))
+        }
+        _ => {
+            let (korr_ty, is_primitive) = map_korr_type(ty)?;
+            let mode = if is_primitive { "r" } else { "own" };
+            Ok((mode, korr_ty))
+        }
+    }
+}
+
+fn map_korr_type(ty: &RustType) -> Result<(String, bool), String> {
+    match ty {
+        RustType::Unit => Err("unit type in value position".to_string()),
+        RustType::Ref { inner, .. } => match inner.as_ref() {
+            RustType::Path { name, args } if name == "str" && args.is_empty() => {
+                Ok(("String".to_string(), true))
+            }
+            RustType::Slice(elem) => {
+                let (t, _) = map_korr_type(elem)?;
+                Ok((format!("Vec<{t}>"), false))
+            }
+            other => map_korr_type(other),
+        },
+        RustType::Slice(elem) => {
+            let (t, _) = map_korr_type(elem)?;
+            Ok((format!("Vec<{t}>"), false))
+        }
+        RustType::Array(elem, len) => {
+            let (t, _) = map_korr_type(elem)?;
+            Ok((format!("[{t}; {len}]"), false))
+        }
+        RustType::Tuple(elems) => {
+            let mut parts = Vec::with_capacity(elems.len());
+            for elem in elems {
+                let (t, _) = map_korr_type(elem)?;
+                parts.push(t);
+            }
+            Ok((format!("({})", parts.join(", ")), false))
+        }
+        RustType::Ptr { mutable, inner } => {
+            let (t, _) = map_korr_type(inner)?;
+            let kw = if *mutable { "mut" } else { "const" };
+            Ok((format!("*{kw} {t}"), true))
+        }
+        RustType::Dyn(tr) => Ok((format!("dyn {tr}"), false)),
+        RustType::Path { name, args } => match (name.as_str(), args.as_slice()) {
+            ("i32", []) => Ok(("int".to_string(), true)),
+            ("i64", []) => Ok(("long".to_string(), true)),
+            ("u32", []) => Ok(("uint".to_string(), true)),
+            ("u64", []) => Ok(("ulong".to_string(), true)),
+            ("u8", []) => Ok(("byte".to_string(), true)),
+            ("f64", []) => Ok(("float".to_string(), true)),
+            ("bool", []) => Ok(("bool".to_string(), true)),
+            ("String", []) => Ok(("String".to_string(), false)),
+            ("Vec", [elem]) => {
+                let (t, _) = map_korr_type(elem)?;
+                Ok((format!("Vec<{t}>"), false))
+            }
+            ("Option", [elem]) => {
+                let (t, _) = map_korr_type(elem)?;
+                Ok((format!("Option<{t}>"), false))
+            }
+            ("HashSet", [elem]) => {
+                let (t, _) = map_korr_type(elem)?;
+                Ok((format!("HashSet<{t}>"), false))
+            }
+            ("HashMap", [k, v]) => {
+                let (kt, _) = map_korr_type(k)?;
+                let (vt, _) = map_korr_type(v)?;
+                Ok((format!("HashMap<{kt}, {vt}>"), false))
+            }
+            ("Result", [ok, _err]) => {
+                let ok_str = match ok {
+                    RustType::Unit => "unit".to_string(),
+                    _ => map_korr_type(ok)?.0,
+                };
+                Ok((format!("{ok_str}!Error"), false))
+            }
+            ("str", []) => Err("unsized str".to_string()),
+            (_, []) => Ok((name.clone(), false)),
+            (_, many) => {
+                let mut mapped = Vec::with_capacity(many.len());
+                for arg in many {
+                    mapped.push(map_korr_type(arg)?.0);
+                }
+                Ok((format!("{name}<{}>", mapped.join(", ")), false))
+            }
+        },
+    }
 }
 
 // ============================================================================

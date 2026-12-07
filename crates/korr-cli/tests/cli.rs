@@ -910,9 +910,236 @@ fn doc_groups_project_modules_and_defaults_to_cwd() {
     let help = korr().arg("--help").output().expect("korr --help");
     let help_text = String::from_utf8(help.stdout).expect("utf8 help");
     assert!(help_text.contains("doc [path]"), "{help_text}");
+    assert!(help_text.contains("bindgen <path>"), "{help_text}");
+    assert!(help_text.contains("--pretty"), "{help_text}");
     assert!(
         help_text.contains("completions <bash|zsh|fish>"),
         "{help_text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_pretty_and_json_flags() {
+    let dir = scratch("check-pretty");
+
+    let clean = dir.join("clean.kr");
+    fs::write(&clean, "fn main()\n  print(1)\n").expect("write clean.kr");
+
+    let pretty_ok = korr()
+        .args(["check", "--pretty"])
+        .arg(&clean)
+        .output()
+        .expect("check --pretty clean");
+    assert!(pretty_ok.status.success());
+    let ok_stdout = String::from_utf8(pretty_ok.stdout).expect("utf8");
+    assert!(ok_stdout.contains("ok (0 errors)"), "{ok_stdout}");
+    assert!(
+        !ok_stdout.contains('\x1b'),
+        "unexpected ansi: {ok_stdout:?}"
+    );
+
+    let json_ok = korr()
+        .arg("check")
+        .arg(&clean)
+        .arg("--json")
+        .output()
+        .expect("check --json clean");
+    assert!(json_ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&json_ok.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    // Type error file
+    let type_err = dir.join("bad_type.kr");
+    fs::write(&type_err, "fn bad(a r int) int\n  a + true\n").expect("write bad_type.kr");
+    let pretty_type = korr()
+        .arg("check")
+        .arg(&type_err)
+        .arg("--pretty")
+        .output()
+        .expect("check --pretty type error");
+    assert!(!pretty_type.status.success());
+    let type_out = String::from_utf8(pretty_type.stdout).expect("utf8");
+    assert!(type_out.contains("error[E_TYPE]:"), "{type_out}");
+    assert!(type_out.contains("-->"), "{type_out}");
+    assert!(type_out.contains(":2:"), "{type_out}");
+    assert!(type_out.contains("2 |   a + true"), "{type_out}");
+    assert!(type_out.contains('^'), "{type_out}");
+    assert!(!type_out.contains('\x1b'), "unexpected ansi: {type_out:?}");
+
+    // Error with help/fix hint
+    let fix_err = dir.join("bad_fix.kr");
+    fs::write(&fix_err, "fn bad() -> int\n  1\n").expect("write bad_fix.kr");
+    let pretty_fix = korr()
+        .args(["check", "--pretty"])
+        .arg(&fix_err)
+        .output()
+        .expect("check --pretty fix hint");
+    assert!(!pretty_fix.status.success());
+    let fix_out = String::from_utf8(pretty_fix.stdout).expect("utf8");
+    assert!(fix_out.contains("error[E_"), "{fix_out}");
+    assert!(fix_out.contains("-->"), "{fix_out}");
+    assert!(fix_out.contains("1 | fn bad() -> int"), "{fix_out}");
+    assert!(fix_out.contains('^'), "{fix_out}");
+    assert!(fix_out.contains("= help:"), "{fix_out}");
+
+    // Explicit --json on erroneous file outputs exact compact JSON
+    let json_err = korr()
+        .args(["check", "--json"])
+        .arg(&fix_err)
+        .output()
+        .expect("check --json err");
+    assert!(!json_err.status.success());
+    let json_text = String::from_utf8(json_err.stdout).expect("utf8");
+    assert!(json_text.starts_with(r#"{"errors":[{"#), "{json_text}");
+    assert!(json_text.contains(r#""code":"E_PARSE""#), "{json_text}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bindgen_scaffolds_valid_extern_rust_for_crate_and_single_file() {
+    let dir = scratch("bindgen-crate");
+    fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"my-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"
+pub fn add_ten(x: i32) -> i32 {
+    x + 10
+}
+
+pub fn greet(name: &str) -> String {
+    format!("hi {name}")
+}
+
+pub fn parse_num(s: &str) -> Result<i32, String> {
+    s.parse().map_err(|e| format!("{e}"))
+}
+
+pub fn mutate(xs: &mut Vec<u64>, flag: bool, opt: Option<u8>, bytes: &[u8]) {
+    let _ = (xs, flag, opt, bytes);
+}
+
+pub fn generic_skip<T>(x: T) -> T {
+    x
+}
+
+pub async fn async_skip() -> i32 {
+    1
+}
+
+fn private_fn() {}
+
+#[cfg(test)]
+mod tests {
+    pub fn should_skip_in_cfg_test() -> i32 {
+        0
+    }
+}
+"#,
+    )
+    .expect("write src/lib.rs");
+
+    fs::write(
+        dir.join("tests/integration.rs"),
+        "pub fn should_skip_in_tests_dir() -> i32 { 0 }\n",
+    )
+    .expect("write tests/integration.rs");
+
+    let out = korr()
+        .arg("bindgen")
+        .arg(&dir)
+        .output()
+        .expect("korr bindgen");
+    assert!(
+        out.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let generated = String::from_utf8(out.stdout).expect("utf8 bindgen output");
+    assert!(generated.starts_with("extern \"Rust\"\n"), "{generated}");
+    assert!(
+        generated.contains("  fn my_crate::add_ten(x r int) int\n"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("  fn my_crate::greet(name r String) String\n"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("  fn my_crate::parse_num(s r String) int!Error\n"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains(
+            "  fn my_crate::mutate(xs w Vec<ulong>, flag r bool, opt own Option<byte>, bytes r Vec<byte>)\n"
+        ),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("// skipped: generic fn my_crate::generic_skip"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("// skipped: async fn my_crate::async_skip"),
+        "{generated}"
+    );
+    assert!(!generated.contains("private_fn"), "{generated}");
+    assert!(
+        !generated.contains("should_skip_in_cfg_test"),
+        "{generated}"
+    );
+    assert!(
+        !generated.contains("should_skip_in_tests_dir"),
+        "{generated}"
+    );
+
+    // Generated Korr extern "Rust" block must pass `korr check`.
+    let kr_file = dir.join("bindings.kr");
+    let full_kr =
+        format!("{generated}\nfn main()\n  let n = add_ten(5)\n  print(greet(\"korr\"))\n");
+    fs::write(&kr_file, full_kr).expect("write bindings.kr");
+
+    let chk = korr()
+        .arg("check")
+        .arg(&kr_file)
+        .output()
+        .expect("korr check");
+    assert!(
+        chk.status.success(),
+        "korr check failed: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&chk.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    // Single .rs file mode uses file stem
+    let single_rs = dir.join("helper-mod.rs");
+    fs::write(&single_rs, "pub fn double_long(v: i64) -> i64 { v * 2 }\n")
+        .expect("write single rs");
+    let single_out = korr()
+        .arg("bindgen")
+        .arg(&single_rs)
+        .output()
+        .expect("korr bindgen single file");
+    assert!(single_out.status.success());
+    let single_gen = String::from_utf8(single_out.stdout).expect("utf8");
+    assert!(
+        single_gen.contains("  fn helper_mod::double_long(v r long) long\n"),
+        "{single_gen}"
     );
 
     let _ = fs::remove_dir_all(&dir);
