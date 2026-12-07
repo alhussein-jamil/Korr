@@ -5,12 +5,14 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use korr_compiler::{diagnostics_json, emit_units, jit_project, jit_tests};
+use korr_compiler::{
+    diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only,
+};
 
 mod lsp;
 
 const SPEC: &str = "\
-# Korr (.kr) — Compact LLM Language Card
+# Korr (.kr) — Language card
 Blocks: 2-space indent (no braces, no semicolons). Comments: //
 Modes in fn params ONLY: r (shared loan), w (exclusive), own (move). Never write & or &mut at call sites.
 Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> (A,B,...) n-ary tuples (2+; (A) groups) fn(A) B T!E Error Handle<T> Sender<T> Receiver<T>
@@ -53,7 +55,7 @@ Commands:
   new <name>                 Create a new Korr project
   init                       Initialize a Korr project in the current directory
   check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
-  test [path]                Run @test functions via Tier 1 Cranelift JIT (default: .)
+  test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
   build [--release] [path]   Compile a binary (dev incremental or --release LLVM/LTO)
   fmt [--check] [path]       Format .kr files in place or verify formatting (default: .)
@@ -61,7 +63,7 @@ Commands:
   clean [path]               Remove cached build artifacts
   doctor                     Verify korr, Rust toolchain, cache, and editor setup
   lsp                        Start the stdio Language Server Protocol server
-  --spec                     Print the compact LLM language card
+  --spec                     Print the language card
   --version, -V              Print version
   --help, -h                 Print this help";
 
@@ -95,7 +97,8 @@ fn main() {
         }
         "test" => {
             let path = opt_path(args.next());
-            test(&path)
+            let only = args.next();
+            test(&path, only.as_deref())
         }
         "run" => run_cmd(args),
         "fmt" => fmt_cmd(args),
@@ -451,16 +454,16 @@ fn check(path: &Path) -> i32 {
     }
 }
 
-fn test(path: &Path) -> i32 {
+fn test(path: &Path, only: Option<&str>) -> i32 {
     // Tier 1 fast path: Cranelift JIT in-process (<10 ms).
     let jit_res = match load(path) {
-        Ok(Project::File(src)) => jit_tests(&src),
+        Ok(Project::File(src)) => jit_tests_only(&src, only),
         Ok(Project::Dir { entry, files }) => {
             let refs: Vec<(&str, &str)> = files
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            jit_project(&entry, &refs)
+            jit_project_only(&entry, &refs, only)
         }
         Err(e) => {
             eprintln!("{e}");
@@ -486,7 +489,10 @@ fn test(path: &Path) -> i32 {
     }
     let (crate_dir, _) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
-    let cmd = cargo_cmd("test", &manifest, &crate_dir.join("target"));
+    let mut cmd = cargo_cmd("test", &manifest, &crate_dir.join("target"));
+    if let Some(name) = only {
+        cmd.arg(name);
+    }
     cargo_finish(cmd, &crate_dir, None)
 }
 
@@ -512,7 +518,7 @@ fn fmt_path(path: &Path, check: bool) -> i32 {
             eprintln!("cannot read {}", p.display());
             return 1;
         };
-        let out = normalize_source(&raw);
+        let out = format_source(&raw);
         if diagnostics_json(&out).contains("E_PARSE") {
             eprintln!("parse error: {}", p.display());
             status = 1;
@@ -531,29 +537,6 @@ fn fmt_path(path: &Path, check: bool) -> i32 {
         }
     }
     status
-}
-
-fn normalize_source(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut blank = false;
-    for line in raw.replace("\r\n", "\n").lines() {
-        let expanded = line.replace('\t', "  ");
-        let trimmed = expanded.trim_end();
-        if trimmed.is_empty() {
-            if !blank && !out.is_empty() {
-                out.push('\n');
-                blank = true;
-            }
-        } else {
-            out.push_str(trimmed);
-            out.push('\n');
-            blank = false;
-        }
-    }
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    out
 }
 
 fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {

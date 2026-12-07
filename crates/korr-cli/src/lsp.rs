@@ -3,15 +3,16 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
-use korr_compiler::diagnostics_json;
+use korr_compiler::{format_source, IdeSession};
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 65_536;
 const MAX_JSON_DEPTH: u32 = 64;
 const MAX_JSON_ITEMS: usize = 100_000;
 
-const INIT_RESULT: &str = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"codeActionProvider\":true}}";
+const INIT_RESULT: &str = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"function\",\"parameter\",\"variable\",\"type\",\"property\",\"enum\",\"enumMember\",\"method\"],\"tokenModifiers\":[]},\"full\":true}}}";
 
 pub fn serve() -> i32 {
     let stdin = io::stdin();
@@ -38,6 +39,7 @@ pub fn serve() -> i32 {
 #[derive(Default)]
 struct Server {
     docs: HashMap<String, Doc>,
+    root: Option<PathBuf>,
     shutdown: bool,
 }
 
@@ -106,7 +108,10 @@ fn handle(server: &mut Server, raw: &str, out: &mut impl Write) -> io::Result<St
     let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
     let id = take_id(&msg);
     match method {
-        "initialize" => reply(out, id.as_ref(), INIT_RESULT)?,
+        "initialize" => {
+            server.root = root_uri(msg.get("params"));
+            reply(out, id.as_ref(), INIT_RESULT)?;
+        }
         "initialized" => reply(out, id.as_ref(), "null")?,
         "shutdown" => {
             server.shutdown = true;
@@ -128,6 +133,38 @@ fn handle(server: &mut Server, raw: &str, out: &mut impl Write) -> io::Result<St
                 &server.code_action_json(msg.get("params")),
             )?;
         }
+        "textDocument/references" => {
+            reply(out, id.as_ref(), &server.references_json(msg.get("params")))?;
+        }
+        "textDocument/completion" => {
+            reply(out, id.as_ref(), &server.completion_json(msg.get("params")))?;
+        }
+        "textDocument/signatureHelp" => {
+            reply(out, id.as_ref(), &server.signature_json(msg.get("params")))?;
+        }
+        "textDocument/documentSymbol" => {
+            reply(out, id.as_ref(), &server.symbols_json(msg.get("params")))?;
+        }
+        "workspace/symbol" => reply(out, id.as_ref(), &server.workspace_json(msg.get("params")))?,
+        "textDocument/prepareRename" => {
+            reply(
+                out,
+                id.as_ref(),
+                &server.prepare_rename_json(msg.get("params")),
+            )?;
+        }
+        "textDocument/rename" => reply(out, id.as_ref(), &server.rename_json(msg.get("params")))?,
+        "textDocument/formatting" => {
+            reply(out, id.as_ref(), &server.formatting_json(msg.get("params")))?;
+        }
+        "textDocument/foldingRange" => {
+            reply(out, id.as_ref(), &server.folding_json(msg.get("params")))?;
+        }
+        "textDocument/semanticTokens/full" => {
+            reply(out, id.as_ref(), &server.tokens_json(msg.get("params")))?;
+        }
+        "textDocument/inlayHint" => reply(out, id.as_ref(), &server.hints_json(msg.get("params")))?,
+        "textDocument/codeLens" => reply(out, id.as_ref(), &server.lenses_json(msg.get("params")))?,
         _ => reply(out, id.as_ref(), "null")?,
     }
     Ok(Step::Continue)
@@ -223,40 +260,407 @@ impl Server {
     }
 
     fn publish(&mut self, uri: String, text: String, out: &mut impl Write) -> io::Result<()> {
-        let diags = collect_diags(&text);
-        let payload = diag_notification(&uri, &diags);
-        self.docs.insert(uri, Doc { text, diags });
-        write_frame(out, &payload)
+        self.docs.insert(
+            uri,
+            Doc {
+                text,
+                diags: Vec::new(),
+            },
+        );
+        self.refresh(out)
+    }
+
+    fn refresh(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let uris: Vec<String> = self.docs.keys().cloned().collect();
+        let mut extra: HashMap<String, Vec<Diag>> = HashMap::new();
+        for uri in &uris {
+            let Some(session) = session_for(&self.docs, self.root.as_deref(), uri) else {
+                continue;
+            };
+            let mut entry = Vec::new();
+            let dir = uri_path(uri).map(|path| project_dir(&path, self.root.as_deref()));
+            for err in session.errors() {
+                let diag = diag_from_ide(&err);
+                if err.file.is_empty() {
+                    entry.push(diag);
+                    continue;
+                }
+                let Some(dir) = &dir else { continue };
+                let path = dir.join(format!("{}.kr", err.file));
+                let other = path_uri(&path);
+                if uris.iter().any(|open| open == &other) {
+                    continue;
+                }
+                extra.entry(other).or_default().push(diag);
+            }
+            write_frame(out, &diag_notification(uri, &entry))?;
+            if let Some(doc) = self.docs.get_mut(uri) {
+                doc.diags = entry;
+            }
+        }
+        for (uri, diags) in extra {
+            write_frame(out, &diag_notification(&uri, &diags))?;
+        }
+        Ok(())
     }
 
     fn hover_json(&self, params: Option<&Json>) -> String {
-        let Some(found) = self.ident_at(params) else {
-            return "null".to_string();
+        let Some((session, line, col, _)) = self.at(params) else {
+            return "null".into();
         };
-        let mut value = found.name;
-        if let Some(decl) = declaration_line(found.text, &value) {
-            value.push('\n');
-            value.push_str(&decl);
-        }
+        let Some(text) = session.hover(line, col) else {
+            return "null".into();
+        };
         let mut body = String::from("{\"contents\":{\"kind\":\"plaintext\",\"value\":\"");
-        push_escaped(&mut body, &value);
+        push_escaped(&mut body, &text);
         body.push_str("\"}}");
         body
     }
 
     fn definition_json(&self, params: Option<&Json>) -> String {
-        let Some(found) = self.ident_at(params) else {
-            return "null".to_string();
+        let Some((session, line, col, uri)) = self.at(params) else {
+            return "null".into();
         };
-        let Some((line, start, end)) = find_decl(found.text, &found.name) else {
-            return "null".to_string();
+        let Some(pos) = session.definition(line, col) else {
+            return "null".into();
         };
+        let target = self.loc_uri(&uri, &pos.file);
         let mut body = String::from("{\"uri\":\"");
-        push_escaped(&mut body, &found.uri);
+        push_escaped(&mut body, &target);
         body.push_str("\",\"range\":");
-        push_range(&mut body, line, start, line, end);
+        push_range(
+            &mut body,
+            pos.line.saturating_sub(1),
+            pos.col.saturating_sub(1),
+            pos.line.saturating_sub(1),
+            pos.end_col.saturating_sub(1),
+        );
         body.push('}');
         body
+    }
+
+    fn references_json(&self, params: Option<&Json>) -> String {
+        let Some((session, line, col, uri)) = self.at(params) else {
+            return "[]".into();
+        };
+        locations_json(&self.located(&uri, &session.references(line, col)))
+    }
+
+    fn completion_json(&self, params: Option<&Json>) -> String {
+        let Some((session, line, col, _)) = self.at(params) else {
+            return "{\"isIncomplete\":false,\"items\":[]}".into();
+        };
+        let mut body = String::from("{\"isIncomplete\":false,\"items\":[");
+        for (i, item) in session.complete(line, col).iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"label\":\"");
+            push_escaped(&mut body, &item.label);
+            body.push_str("\",\"kind\":");
+            body.push_str(&completion_kind(&item.kind).to_string());
+            body.push_str(",\"detail\":\"");
+            push_escaped(&mut body, &item.detail);
+            body.push_str("\"}");
+        }
+        body.push_str("]}");
+        body
+    }
+
+    fn signature_json(&self, params: Option<&Json>) -> String {
+        let Some((session, line, col, _)) = self.at(params) else {
+            return "null".into();
+        };
+        let Some(sig) = session.signature(line, col) else {
+            return "null".into();
+        };
+        let mut body = String::from("{\"signatures\":[{\"label\":\"");
+        push_escaped(&mut body, &sig.label);
+        body.push_str("\",\"parameters\":[");
+        for (i, param) in sig.params.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"label\":\"");
+            push_escaped(&mut body, param);
+            body.push_str("\"}");
+        }
+        body.push_str("]}],\"activeSignature\":0,\"activeParameter\":");
+        body.push_str(&sig.active.to_string());
+        body.push('}');
+        body
+    }
+
+    fn symbols_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "[]".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "[]".into();
+        };
+        let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
+            return "[]".into();
+        };
+        symbols_json(&session.symbols())
+    }
+
+    fn workspace_json(&self, params: Option<&Json>) -> String {
+        let query = object_params(params)
+            .and_then(|params| params.get("query"))
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        let mut body = String::from("[");
+        let mut count = 0usize;
+        for uri in self.docs.keys() {
+            let Some(session) = session_for(&self.docs, self.root.as_deref(), uri) else {
+                continue;
+            };
+            for symbol in session.workspace_symbols(query) {
+                if count > 0 {
+                    body.push(',');
+                }
+                count += 1;
+                let target = self.loc_uri(uri, &symbol.file);
+                body.push_str("{\"name\":\"");
+                push_escaped(&mut body, &symbol.name);
+                body.push_str("\",\"kind\":");
+                body.push_str(&symbol_kind(&symbol.kind).to_string());
+                body.push_str(",\"location\":{\"uri\":\"");
+                push_escaped(&mut body, &target);
+                body.push_str("\",\"range\":");
+                push_symbol_range(&mut body, &symbol);
+                body.push_str("}}");
+            }
+        }
+        body.push(']');
+        body
+    }
+
+    fn prepare_rename_json(&self, params: Option<&Json>) -> String {
+        let Some((session, line, col, _)) = self.at(params) else {
+            return "null".into();
+        };
+        let Some(pos) = session.prepare_rename(line, col) else {
+            return "null".into();
+        };
+        let mut body = String::from("{\"range\":");
+        push_range(
+            &mut body,
+            pos.line.saturating_sub(1),
+            pos.col.saturating_sub(1),
+            pos.line.saturating_sub(1),
+            pos.end_col.saturating_sub(1),
+        );
+        body.push('}');
+        body
+    }
+
+    fn rename_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "null".into();
+        };
+        let Some(new_name) = params.get("newName").and_then(Json::as_str) else {
+            return "null".into();
+        };
+        let Some((session, line, col, uri)) = self.at(Some(params)) else {
+            return "null".into();
+        };
+        let Some(edits) = session.rename(line, col, new_name) else {
+            return "null".into();
+        };
+        let mut body = String::from("{\"changes\":{");
+        let mut grouped: Vec<(String, Vec<korr_compiler::IdePos>)> = Vec::new();
+        for pos in edits {
+            let target = self.loc_uri(&uri, &pos.file);
+            if let Some(slot) = grouped.iter_mut().find(|(u, _)| u == &target) {
+                slot.1.push(pos);
+            } else {
+                grouped.push((target, vec![pos]));
+            }
+        }
+        for (i, (target, poses)) in grouped.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push('"');
+            push_escaped(&mut body, target);
+            body.push_str("\":[");
+            for (j, pos) in poses.iter().enumerate() {
+                if j > 0 {
+                    body.push(',');
+                }
+                body.push_str("{\"range\":");
+                push_range(
+                    &mut body,
+                    pos.line.saturating_sub(1),
+                    pos.col.saturating_sub(1),
+                    pos.line.saturating_sub(1),
+                    pos.end_col.saturating_sub(1),
+                );
+                body.push_str(",\"newText\":\"");
+                push_escaped(&mut body, new_name);
+                body.push_str("\"}");
+            }
+            body.push(']');
+        }
+        body.push_str("}}");
+        body
+    }
+
+    fn formatting_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "null".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "null".into();
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return "null".into();
+        };
+        let next = format_source(&doc.text);
+        if next == doc.text {
+            return "[]".into();
+        }
+        let (end_line, end_char) = text_end(&doc.text);
+        let mut body = String::from("[{\"range\":");
+        push_range(&mut body, 0, 0, end_line, end_char);
+        body.push_str(",\"newText\":\"");
+        push_escaped(&mut body, &next);
+        body.push_str("\"}]");
+        body
+    }
+
+    fn folding_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "[]".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "[]".into();
+        };
+        let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
+            return "[]".into();
+        };
+        let mut body = String::from("[");
+        for (i, fold) in session.folds().iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"startLine\":");
+            body.push_str(&fold.start_line.saturating_sub(1).to_string());
+            body.push_str(",\"endLine\":");
+            body.push_str(&fold.end_line.saturating_sub(1).to_string());
+            body.push('}');
+        }
+        body.push(']');
+        body
+    }
+
+    fn tokens_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "{\"data\":[]}".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "{\"data\":[]}".into();
+        };
+        let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
+            return "{\"data\":[]}".into();
+        };
+        format!("{{\"data\":{}}}", encode_tokens(&session.tokens()))
+    }
+
+    fn hints_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "[]".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "[]".into();
+        };
+        let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
+            return "[]".into();
+        };
+        let mut body = String::from("[");
+        for (i, hint) in session.hints().iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"position\":{\"line\":");
+            body.push_str(&hint.line.saturating_sub(1).to_string());
+            body.push_str(",\"character\":");
+            body.push_str(&hint.col.saturating_sub(1).to_string());
+            body.push_str("},\"label\":\"");
+            push_escaped(&mut body, &hint.label);
+            body.push_str("\"}");
+        }
+        body.push(']');
+        body
+    }
+
+    fn lenses_json(&self, params: Option<&Json>) -> String {
+        let Some(params) = object_params(params) else {
+            return "[]".into();
+        };
+        let Some(uri) = doc_uri(params) else {
+            return "[]".into();
+        };
+        let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
+            return "[]".into();
+        };
+        let mut body = String::from("[");
+        for (i, lens) in session.lenses().iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str("{\"range\":");
+            push_range(
+                &mut body,
+                lens.line.saturating_sub(1),
+                lens.col.saturating_sub(1),
+                lens.line.saturating_sub(1),
+                lens.end_col.saturating_sub(1),
+            );
+            body.push_str(",\"command\":{\"title\":\"Run test\",\"command\":\"korr.runTest\",\"arguments\":[\"");
+            push_escaped(&mut body, &uri);
+            body.push_str("\",\"");
+            push_escaped(&mut body, &lens.name);
+            body.push_str("\"]}}");
+        }
+        body.push(']');
+        body
+    }
+
+    fn at(&self, params: Option<&Json>) -> Option<(IdeSession, u32, u32, String)> {
+        let params = object_params(params)?;
+        let uri = doc_uri(params)?;
+        let (line, character) = position_of(params)?;
+        let session = session_for(&self.docs, self.root.as_deref(), &uri)?;
+        Some((
+            session,
+            line.saturating_add(1),
+            character.saturating_add(1),
+            uri,
+        ))
+    }
+
+    fn loc_uri(&self, current: &str, file: &str) -> String {
+        if file.is_empty() {
+            return current.to_string();
+        }
+        let Some(path) = uri_path(current) else {
+            return current.to_string();
+        };
+        let dir = project_dir(&path, self.root.as_deref());
+        path_uri(&dir.join(format!("{file}.kr")))
+    }
+
+    fn located(
+        &self,
+        uri: &str,
+        positions: &[korr_compiler::IdePos],
+    ) -> Vec<(String, korr_compiler::IdePos)> {
+        positions
+            .iter()
+            .map(|pos| (self.loc_uri(uri, &pos.file), pos.clone()))
+            .collect()
     }
 
     fn code_action_json(&self, params: Option<&Json>) -> String {
@@ -293,26 +697,6 @@ impl Server {
         body.push(']');
         body
     }
-
-    fn ident_at(&self, params: Option<&Json>) -> Option<Found<'_>> {
-        let params = object_params(params)?;
-        let uri = doc_uri(params)?;
-        let doc = self.docs.get(&uri)?;
-        let (line, character) = position_of(params)?;
-        let line_text = nth_line(&doc.text, line)?;
-        let name = ident_at(line_text, character)?;
-        Some(Found {
-            uri,
-            text: &doc.text,
-            name,
-        })
-    }
-}
-
-struct Found<'a> {
-    uri: String,
-    text: &'a str,
-    name: String,
 }
 
 fn object_params(params: Option<&Json>) -> Option<&Json> {
@@ -356,54 +740,6 @@ fn wants_quickfix(params: &Json) -> bool {
 
 fn range_hits(diag: &Diag, range: &Range) -> bool {
     diag.end_line >= range.start_line && diag.start_line <= range.end_line
-}
-
-fn collect_diags(text: &str) -> Vec<Diag> {
-    let json = diagnostics_json(text);
-    let Some(value) = parse_json(&json) else {
-        return Vec::new();
-    };
-    let Some(errors) = value.get("errors").and_then(Json::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for error in errors {
-        let line = error.get("line").and_then(Json::as_u32).unwrap_or(1);
-        let col = error.get("col").and_then(Json::as_u32).unwrap_or(1);
-        let (start_line, start_char, end_line, end_char) = diag_span(text, line, col);
-        out.push(Diag {
-            start_line,
-            start_char,
-            end_line,
-            end_char,
-            code: error
-                .get("code")
-                .and_then(Json::as_str)
-                .unwrap_or("E_UNKNOWN")
-                .to_string(),
-            message: error
-                .get("message")
-                .and_then(Json::as_str)
-                .unwrap_or("error")
-                .to_string(),
-            fix: error.get("fix").and_then(Json::as_str).map(str::to_string),
-        });
-    }
-    out
-}
-
-fn diag_span(text: &str, line_1: u32, col_1: u32) -> (u32, u32, u32, u32) {
-    let line = line_1.saturating_sub(1);
-    let character = col_1.saturating_sub(1);
-    let end = nth_line(text, line)
-        .map(|line_text| token_end(line_text, character))
-        .unwrap_or(character.saturating_add(1));
-    let end = if end > character {
-        end
-    } else {
-        character.saturating_add(1)
-    };
-    (line, character, line, end)
 }
 
 fn diag_notification(uri: &str, diags: &[Diag]) -> String {
@@ -986,20 +1322,6 @@ fn read_exact(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
-fn nth_line(text: &str, line: u32) -> Option<&str> {
-    let mut rest = text;
-    let mut index = 0u32;
-    loop {
-        let (content, next) = split_line(rest);
-        if index == line {
-            return Some(content);
-        }
-        let next = next?;
-        rest = next;
-        index += 1;
-    }
-}
-
 fn split_line(text: &str) -> (&str, Option<&str>) {
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1049,267 +1371,6 @@ fn utf16_byte(line: &str, character: u32) -> usize {
     line.len()
 }
 
-fn ident_at(line: &str, character: u32) -> Option<String> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut idx = char_index(&chars, character)?;
-    if idx == chars.len() || !is_ident_char(chars[idx]) {
-        if idx == 0 || !is_ident_char(chars[idx - 1]) {
-            return None;
-        }
-        idx -= 1;
-    }
-    let mut start = idx;
-    while start > 0 && is_ident_char(chars[start - 1]) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < chars.len() && is_ident_char(chars[end]) {
-        end += 1;
-    }
-    if !chars[start].is_ascii_alphabetic() && chars[start] != '_' {
-        return None;
-    }
-    Some(chars[start..end].iter().collect())
-}
-
-fn char_index(chars: &[char], character: u32) -> Option<usize> {
-    let mut units = 0u32;
-    for (i, ch) in chars.iter().enumerate() {
-        if units == character {
-            return Some(i);
-        }
-        let next = units + u32::try_from(ch.len_utf16()).unwrap_or(1);
-        if character < next {
-            return Some(i);
-        }
-        units = next;
-    }
-    if units == character {
-        Some(chars.len())
-    } else {
-        None
-    }
-}
-
-fn token_end(line: &str, character: u32) -> u32 {
-    let chars: Vec<char> = line.chars().collect();
-    let Some(start) = char_index(&chars, character) else {
-        return character.saturating_add(1);
-    };
-    if start >= chars.len() {
-        return character.saturating_add(1);
-    }
-    let mut end = start + 1;
-    if is_ident_char(chars[start]) {
-        while end < chars.len() && is_ident_char(chars[end]) {
-            end += 1;
-        }
-    }
-    utf16_len(&chars[..end])
-}
-
-fn utf16_len(chars: &[char]) -> u32 {
-    chars
-        .iter()
-        .map(|c| u32::try_from(c.len_utf16()).unwrap_or(1))
-        .sum()
-}
-
-fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn declaration_line(text: &str, name: &str) -> Option<String> {
-    let mut rest = text;
-    loop {
-        let (line, next) = split_line(rest);
-        if find_decl_on_line(line, name).is_some() || let_binds(line, name) {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        let next = next?;
-        rest = next;
-    }
-}
-
-fn find_decl(text: &str, name: &str) -> Option<(u32, u32, u32)> {
-    let mut rest = text;
-    let mut line_no = 0u32;
-    loop {
-        let (line, next) = split_line(rest);
-        if let Some((start, end)) = find_decl_on_line(line, name) {
-            return Some((line_no, start, end));
-        }
-        let next = next?;
-        rest = next;
-        line_no += 1;
-    }
-}
-
-fn find_decl_on_line(line: &str, name: &str) -> Option<(u32, u32)> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let mut in_string = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_string {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if c == '/' && chars.get(i + 1) == Some(&'/') {
-            break;
-        }
-        if let Some(klen) = keyword_at(&chars, i) {
-            let mut j = i + klen;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if ident_matches(&chars, j, name) {
-                let end = j + name.chars().count();
-                return Some((utf16_len(&chars[..j]), utf16_len(&chars[..end])));
-            }
-            i += klen;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn keyword_at(chars: &[char], i: usize) -> Option<usize> {
-    if i > 0 && is_ident_char(chars[i - 1]) {
-        return None;
-    }
-    for kw in ["fn", "struct", "enum"] {
-        let len = kw.len();
-        if starts_with_ascii(chars, i, kw) {
-            let after = i + len;
-            if after < chars.len() && is_ident_char(chars[after]) {
-                continue;
-            }
-            return Some(len);
-        }
-    }
-    None
-}
-
-fn starts_with_ascii(chars: &[char], i: usize, kw: &str) -> bool {
-    let bytes = kw.as_bytes();
-    if chars.len() < i + bytes.len() {
-        return false;
-    }
-    chars[i..i + bytes.len()]
-        .iter()
-        .zip(bytes)
-        .all(|(c, b)| *c as u32 == u32::from(*b))
-}
-
-fn ident_matches(chars: &[char], i: usize, name: &str) -> bool {
-    let name_chars: Vec<char> = name.chars().collect();
-    if chars.len() < i + name_chars.len() {
-        return false;
-    }
-    if chars[i..i + name_chars.len()] != name_chars[..] {
-        return false;
-    }
-    let after = i + name_chars.len();
-    after == chars.len() || !is_ident_char(chars[after])
-}
-
-fn let_binds(line: &str, name: &str) -> bool {
-    let code = strip_comment(line);
-    let Some(rest) = strip_kw(code.trim_start(), "let") else {
-        return false;
-    };
-    let rest = strip_kw(rest, "mut").unwrap_or(rest);
-    if ident_prefix(rest, name) {
-        return true;
-    }
-    let head = rest.split('=').next().unwrap_or(rest);
-    head.contains('(') && ident_list_has(head, name)
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_string = false;
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let (byte, c) = chars[i];
-        if in_string {
-            if c == '\\' {
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
-            return &line[..byte];
-        }
-        i += 1;
-    }
-    line
-}
-
-fn strip_kw<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
-    let text = text.trim_start();
-    let rest = text.strip_prefix(kw)?;
-    if rest.starts_with(is_ident_char) {
-        return None;
-    }
-    Some(rest.trim_start())
-}
-
-fn ident_prefix(text: &str, name: &str) -> bool {
-    let text = text.trim_start();
-    let Some(rest) = text.strip_prefix(name) else {
-        return false;
-    };
-    !rest.starts_with(is_ident_char)
-}
-
-fn ident_list_has(text: &str, name: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if is_ident_char(chars[i]) && (i == 0 || !is_ident_char(chars[i - 1])) {
-            let start = i;
-            while i < chars.len() && is_ident_char(chars[i]) {
-                i += 1;
-            }
-            let ident: String = chars[start..i].iter().collect();
-            if ident == name && (chars[start].is_ascii_alphabetic() || chars[start] == '_') {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
 fn hex_val(c: char) -> Option<u32> {
     match c {
         '0'..='9' => Some(u32::from(c) - u32::from('0')),
@@ -1317,4 +1378,256 @@ fn hex_val(c: char) -> Option<u32> {
         'A'..='F' => Some(u32::from(c) - u32::from('A') + 10),
         _ => None,
     }
+}
+
+fn root_uri(params: Option<&Json>) -> Option<PathBuf> {
+    let params = object_params(params)?;
+    let uri = params.get("rootUri").and_then(Json::as_str)?;
+    uri_path(uri)
+}
+
+fn session_for(docs: &HashMap<String, Doc>, root: Option<&Path>, uri: &str) -> Option<IdeSession> {
+    let path = uri_path(uri)?;
+    let text = docs.get(uri)?.text.clone();
+    let dir = project_dir(&path, root);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut files: Vec<(String, String)> = Vec::new();
+    if is_project(&dir) {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("kr") {
+                    continue;
+                }
+                let Some(name) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name == stem {
+                    continue;
+                }
+                if let Ok(src) = std::fs::read_to_string(&p) {
+                    files.push((name.to_string(), src));
+                }
+            }
+        }
+    }
+    for (other_uri, doc) in docs {
+        if other_uri == uri {
+            continue;
+        }
+        let Some(other) = uri_path(other_uri) else {
+            continue;
+        };
+        if project_dir(&other, root) != dir {
+            continue;
+        }
+        let Some(name) = other.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name == stem {
+            continue;
+        }
+        if let Some(slot) = files.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = doc.text.clone();
+        } else {
+            files.push((name.to_string(), doc.text.clone()));
+        }
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    Some(IdeSession::from_project(&text, &refs))
+}
+
+fn is_project(dir: &Path) -> bool {
+    dir.join("main.kr").is_file() || dir.join("korr.toml").is_file()
+}
+
+fn project_dir(path: &Path, root: Option<&Path>) -> PathBuf {
+    let dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    };
+    if is_project(&dir) {
+        return dir;
+    }
+    if let Some(root) = root {
+        if is_project(root) {
+            return root.to_path_buf();
+        }
+    }
+    dir
+}
+
+fn uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = if let Some(stripped) = rest.strip_prefix("//") {
+        stripped
+    } else {
+        rest
+    };
+    Some(PathBuf::from(percent_decode(path)))
+}
+
+fn path_uri(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn diag_from_ide(err: &korr_compiler::IdeError) -> Diag {
+    Diag {
+        start_line: err.line.saturating_sub(1),
+        start_char: err.col.saturating_sub(1),
+        end_line: err.line.saturating_sub(1),
+        end_char: err.end_col.saturating_sub(1),
+        code: err.code.clone(),
+        message: err.message.clone(),
+        fix: err.fix.clone(),
+    }
+}
+
+fn locations_json(items: &[(String, korr_compiler::IdePos)]) -> String {
+    let mut body = String::from("[");
+    for (i, (uri, pos)) in items.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str("{\"uri\":\"");
+        push_escaped(&mut body, uri);
+        body.push_str("\",\"range\":");
+        push_range(
+            &mut body,
+            pos.line.saturating_sub(1),
+            pos.col.saturating_sub(1),
+            pos.line.saturating_sub(1),
+            pos.end_col.saturating_sub(1),
+        );
+        body.push('}');
+    }
+    body.push(']');
+    body
+}
+
+fn symbols_json(symbols: &[korr_compiler::IdeSymbol]) -> String {
+    let mut body = String::from("[");
+    for (i, symbol) in symbols.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        write_symbol(&mut body, symbol);
+    }
+    body.push(']');
+    body
+}
+
+fn write_symbol(body: &mut String, symbol: &korr_compiler::IdeSymbol) {
+    body.push_str("{\"name\":\"");
+    push_escaped(body, &symbol.name);
+    body.push_str("\",\"kind\":");
+    body.push_str(&symbol_kind(&symbol.kind).to_string());
+    body.push_str(",\"range\":");
+    push_symbol_range(body, symbol);
+    body.push_str(",\"selectionRange\":");
+    push_range(
+        body,
+        symbol.line.saturating_sub(1),
+        symbol.col.saturating_sub(1),
+        symbol.line.saturating_sub(1),
+        symbol.end_col.saturating_sub(1),
+    );
+    body.push_str(",\"children\":");
+    body.push_str(&symbols_json(&symbol.children));
+    body.push('}');
+}
+
+fn push_symbol_range(body: &mut String, symbol: &korr_compiler::IdeSymbol) {
+    push_range(
+        body,
+        symbol.line.saturating_sub(1),
+        0,
+        symbol.end_line.saturating_sub(1),
+        symbol.end_col.saturating_sub(1),
+    );
+}
+
+fn completion_kind(kind: &str) -> u32 {
+    match kind {
+        "method" => 2,
+        "function" => 3,
+        "field" => 5,
+        "variable" | "parameter" => 6,
+        "enum" => 13,
+        "keyword" => 14,
+        "enumMember" => 20,
+        "struct" => 22,
+        "module" => 9,
+        _ => 1,
+    }
+}
+
+fn symbol_kind(kind: &str) -> u32 {
+    match kind {
+        "module" => 2,
+        "field" => 8,
+        "enum" => 10,
+        "function" => 12,
+        "enumMember" => 22,
+        "struct" => 23,
+        _ => 13,
+    }
+}
+
+fn text_end(text: &str) -> (u32, u32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.len() - 1;
+    let col = lines[last].chars().count() as u32;
+    (last as u32, col)
+}
+
+fn encode_tokens(tokens: &[korr_compiler::IdeToken]) -> String {
+    let mut sorted = tokens.to_vec();
+    sorted.sort_by_key(|tok| (tok.line, tok.col));
+    let mut body = String::from("[");
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+    for (i, tok) in sorted.iter().enumerate() {
+        let line = tok.line.saturating_sub(1);
+        let col = tok.col.saturating_sub(1);
+        let dline = line.saturating_sub(prev_line);
+        let dcol = if dline == 0 {
+            col.saturating_sub(prev_col)
+        } else {
+            col
+        };
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!("{dline},{dcol},{},{},0", tok.len, tok.ty));
+        prev_line = line;
+        prev_col = col;
+    }
+    body.push(']');
+    body
 }
