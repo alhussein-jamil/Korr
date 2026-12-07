@@ -491,3 +491,105 @@ fn spec_check_run_and_test() {
         String::from_utf8_lossy(&test_out.stderr)
     );
 }
+
+#[test]
+fn new_project_defaults_and_clean() {
+    let parent = scratch("new-parent");
+    let out = korr()
+        .current_dir(&parent)
+        .args(["new", "hello_app"])
+        .output()
+        .expect("korr new");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proj = parent.join("hello_app");
+    assert!(proj.join("korr.toml").is_file());
+    assert!(proj.join("main.kr").is_file());
+    assert!(proj.join(".gitignore").is_file());
+
+    // Default path = "." for check, test, run, fmt --check, clean
+    let chk = korr()
+        .current_dir(&proj)
+        .arg("check")
+        .output()
+        .expect("check");
+    assert!(chk.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&chk.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    let fmt = korr()
+        .current_dir(&proj)
+        .args(["fmt", "--check"])
+        .output()
+        .expect("fmt");
+    assert!(fmt.status.success());
+
+    let tst = korr()
+        .current_dir(&proj)
+        .arg("test")
+        .output()
+        .expect("test");
+    assert!(
+        tst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tst.stderr)
+    );
+
+    let run = korr().current_dir(&proj).arg("run").output().expect("run");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "hello, world!");
+
+    let cln = korr()
+        .current_dir(&proj)
+        .arg("clean")
+        .output()
+        .expect("clean");
+    assert!(cln.status.success());
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn doctor_and_repl_smoke() {
+    let doc = korr().arg("doctor").output().expect("doctor");
+    assert!(
+        doc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
+    let s = String::from_utf8_lossy(&doc.stdout);
+    assert!(s.contains("[ok] rustc"), "{s}");
+    assert!(s.contains("[ok] cargo"), "{s}");
+
+    let tmp = scratch("repl-cache");
+    let mut child = korr()
+        .env("XDG_CACHE_HOME", &tmp)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("repl");
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"let x = 20\nx + 22\n:quit\n").unwrap();
+    }
+    let out = child.wait_with_output().expect("repl wait");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("42"), "{text}");
+    let _ = fs::remove_dir_all(&tmp);
+}

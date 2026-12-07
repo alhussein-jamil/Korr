@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,10 +27,43 @@ Json: json_parse(s) json_stringify(j) .get(k) .at(i) .as_str() .as_int() .as_flo
 Option/T!E: unwrap_or is_some is_none ok_or map_err | Numeric: abs min max pow
 Prelude & OS: print/println/eprintln(a, b, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir time_ms words keys spawn(f) channel() exec(cmd, args) String!Error (args Vec<String>; non-zero exit is Err of stderr) exit assert assert_eq
 Tests: @test fn name() (Cranelift JIT in ms; auto-fallback to incremental dev build for full stdlib)
-CLI: korr check <path|-> | korr test <path> | korr run <path> [args] | korr build [--release] <path> | korr fmt [--check] <path> | korr lsp | korr --spec | korr --version
+CLI: korr new <name> | init | check [path|-] | test [path] | run [--release] [path] [args] | build [--release] [path] | fmt [--check] [path] | repl | clean [path] | doctor | lsp | --spec
+Example (NO braces, 2-space indent, NO & at call sites):
+struct Counter
+  n int
+fn bump(c w Counter, d r int) int!Error
+  if d<0
+    return Err(\"neg\")
+  c.n+=d
+  Ok(c.n)
+@test
+fn ok()
+  let mut c = Counter{n:1}
+  let v = bump(c, 2) ?? 0
+  assert(v==3)
+fn main()
+  let m = {\"a\": 1}
+  print(\"val={m.get(\"a\") ?? 0}\")
 ";
 
-const USAGE: &str = "usage: korr check <path|-> | korr test <path> | korr run <path> [args...] | korr build [--release] <path> | korr fmt [--check] <path> | korr lsp | korr --spec | korr --version | korr --help";
+const USAGE: &str = "\
+usage: korr <command> [args]
+
+Commands:
+  new <name>                 Create a new Korr project
+  init                       Initialize a Korr project in the current directory
+  check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
+  test [path]                Run @test functions via Tier 1 Cranelift JIT (default: .)
+  run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
+  build [--release] [path]   Compile a binary (dev incremental or --release LLVM/LTO)
+  fmt [--check] [path]       Format .kr files in place or verify formatting (default: .)
+  repl                       Start an interactive Korr REPL
+  clean [path]               Remove cached build artifacts
+  doctor                     Verify korr, Rust toolchain, cache, and editor setup
+  lsp                        Start the stdio Language Server Protocol server
+  --spec                     Print the compact LLM language card
+  --version, -V              Print version
+  --help, -h                 Print this help";
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -40,12 +73,20 @@ fn main() {
             println!("korr {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        "--help" | "-h" => {
+        "--help" | "-h" | "" => {
             println!("{USAGE}");
             0
         }
+        "new" => match args.next() {
+            Some(name) => new_project(&name),
+            None => {
+                eprintln!("usage: korr new <name>");
+                2
+            }
+        },
+        "init" => init_project(Path::new(".")),
         "check" => {
-            let path = need_path(args.next());
+            let path = opt_path(args.next());
             if path == Path::new("-") {
                 check_stdin()
             } else {
@@ -53,18 +94,14 @@ fn main() {
             }
         }
         "test" => {
-            let path = need_path(args.next());
+            let path = opt_path(args.next());
             test(&path)
         }
-        "run" => {
-            let path = need_path(args.next());
-            let mut rest: Vec<String> = args.collect();
-            if rest.first().map(String::as_str) == Some("--") {
-                rest.remove(0);
-            }
-            run(&path, &rest)
-        }
+        "run" => run_cmd(args),
         "fmt" => fmt_cmd(args),
+        "repl" => repl(),
+        "clean" => clean(&opt_path(args.next())),
+        "doctor" => doctor(),
         "lsp" => lsp::serve(),
         "--spec" | "spec" => {
             print!("{SPEC}");
@@ -74,14 +111,19 @@ fn main() {
             let rest: Vec<String> = args.collect();
             let release = rest.iter().any(|a| a == "--release");
             let paths: Vec<&String> = rest.iter().filter(|a| *a != "--release").collect();
-            if paths.len() != 1 {
+            if paths.len() > 1 {
                 usage();
                 2
             } else {
-                build(Path::new(paths[0]), release)
+                let p = paths
+                    .first()
+                    .map(|s| Path::new(s.as_str()))
+                    .unwrap_or(Path::new("."));
+                build(p, release)
             }
         }
         _ => {
+            eprintln!("unknown command: {cmd}\n");
             usage();
             2
         }
@@ -91,6 +133,38 @@ fn main() {
 
 fn usage() {
     eprintln!("{USAGE}");
+}
+
+fn opt_path(arg: Option<String>) -> PathBuf {
+    arg.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn run_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut release = false;
+    let mut path: Option<PathBuf> = None;
+    let mut run_args = Vec::new();
+    let mut after_sep = false;
+    for arg in args {
+        if after_sep {
+            run_args.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if arg == "--release" && path.is_none() {
+            release = true;
+            continue;
+        }
+        if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            run_args.push(arg);
+        }
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    run(&path, release, &run_args)
 }
 
 fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
@@ -107,11 +181,240 @@ fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
         }
         path = Some(PathBuf::from(arg));
     }
-    let Some(path) = path else {
-        usage();
-        return 2;
-    };
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
     fmt_path(&path, check)
+}
+
+fn new_project(name: &str) -> i32 {
+    let clean = sanitize_pkg(name);
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        eprintln!("invalid project name: {name}");
+        return 1;
+    }
+    let dir = Path::new(name);
+    if dir.exists() {
+        eprintln!("directory already exists: {}", dir.display());
+        return 1;
+    }
+    if let Err(e) = fs::create_dir_all(dir) {
+        eprintln!("cannot create {}: {e}", dir.display());
+        return 1;
+    }
+    let rc = write_starter_files(dir, &clean);
+    if rc == 0 {
+        println!("Created Korr project `{clean}` in {}/", dir.display());
+        println!("Next:");
+        println!("  cd {name}");
+        println!("  korr test");
+        println!("  korr run");
+    }
+    rc
+}
+
+fn init_project(dir: &Path) -> i32 {
+    let abs = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let name = sanitize_pkg(
+        abs.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("korr_app"),
+    );
+    let rc = write_starter_files(dir, &name);
+    if rc == 0 {
+        println!("Initialized Korr project `{name}` in {}", dir.display());
+    }
+    rc
+}
+
+fn write_starter_files(dir: &Path, name: &str) -> i32 {
+    let toml_path = dir.join("korr.toml");
+    if !toml_path.exists() {
+        let toml = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if let Err(e) = fs::write(&toml_path, toml) {
+            eprintln!("cannot write {}: {e}", toml_path.display());
+            return 1;
+        }
+    }
+    let main_path = dir.join("main.kr");
+    if !main_path.exists() {
+        let starter = "\
+fn greet(name r String) String
+  \"hello, {name}!\"
+
+@test
+fn greet_works()
+  assert(greet(\"korr\")==\"hello, korr!\")
+
+fn main()
+  print(greet(\"world\"))
+";
+        if let Err(e) = fs::write(&main_path, starter) {
+            eprintln!("cannot write {}: {e}", main_path.display());
+            return 1;
+        }
+    }
+    let gi_path = dir.join(".gitignore");
+    if !gi_path.exists() {
+        let _ = fs::write(&gi_path, "target/\n");
+    }
+    0
+}
+
+fn clean(path: &Path) -> i32 {
+    let dir = parent_dir(path);
+    let (crate_dir, _) = crate_layout(&dir, path);
+    if crate_dir.exists() {
+        if let Err(e) = fs::remove_dir_all(&crate_dir) {
+            eprintln!("cannot remove {}: {e}", crate_dir.display());
+            return 1;
+        }
+        println!("removed {}", crate_dir.display());
+    } else {
+        println!("nothing to clean ({})", crate_dir.display());
+    }
+    0
+}
+
+fn doctor() -> i32 {
+    let mut ok = true;
+    println!("korr {}", env!("CARGO_PKG_VERSION"));
+    for tool in ["rustc", "cargo"] {
+        match Command::new(tool).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                println!("  [ok] {}", String::from_utf8_lossy(&out.stdout).trim());
+            }
+            _ => {
+                println!(
+                    "  [missing] {tool} (required for Tier 2 builds and full-stdlib fallback)"
+                );
+                ok = false;
+            }
+        }
+    }
+    let cache = cache_root();
+    match fs::create_dir_all(&cache) {
+        Ok(()) => println!("  [ok] cache dir: {}", cache.display()),
+        Err(e) => {
+            println!("  [error] cache dir {}: {e}", cache.display());
+            ok = false;
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let ext = PathBuf::from(&home).join(".vscode/extensions/korr.korr-0.1.0");
+        let cursor_ext = PathBuf::from(&home).join(".cursor/extensions/korr.korr-0.1.0");
+        if ext.is_dir() || cursor_ext.is_dir() {
+            println!("  [ok] editor extension installed");
+        } else {
+            println!("  [info] editor extension not installed (run ./editors/install.sh)");
+        }
+    }
+    i32::from(!ok)
+}
+
+fn repl() -> i32 {
+    println!(
+        "Korr {} REPL — type expressions or statements (:help, :spec, :clear, :quit)",
+        env!("CARGO_PKG_VERSION")
+    );
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut decls: Vec<String> = Vec::new();
+    let mut stmts: Vec<String> = Vec::new();
+    let repl_dir = cache_root().join("repl_session");
+    let _ = fs::create_dir_all(&repl_dir);
+    let repl_file = repl_dir.join("main.kr");
+
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else { break };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            ":quit" | ":q" | "exit" => break,
+            ":help" | ":h" => {
+                println!("  :spec   print language card");
+                println!("  :clear  reset session bindings");
+                println!("  :quit   exit REPL");
+                continue;
+            }
+            ":spec" => {
+                print!("{SPEC}");
+                continue;
+            }
+            ":clear" => {
+                decls.clear();
+                stmts.clear();
+                println!("session cleared");
+                continue;
+            }
+            _ => {}
+        }
+        if trimmed.starts_with("fn ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("enum ")
+        {
+            decls.push(raw);
+            continue;
+        }
+        let is_let = trimmed.starts_with("let ");
+        let mut src = String::new();
+        for d in &decls {
+            src.push_str(d);
+            src.push('\n');
+        }
+        src.push_str("fn main()\n");
+        for s in &stmts {
+            src.push_str("  ");
+            src.push_str(s);
+            src.push('\n');
+        }
+        if is_let {
+            src.push_str("  ");
+            src.push_str(trimmed);
+            src.push('\n');
+        } else {
+            src.push_str(&format!("  print({trimmed})\n"));
+        }
+        let diag = diagnostics_json(&src);
+        if diag != r#"{"errors":[]}"# {
+            // Try as a statement (e.g. assignment or void call) if print(expr) failed.
+            if !is_let {
+                let mut stmt_src = String::new();
+                for d in &decls {
+                    stmt_src.push_str(d);
+                    stmt_src.push('\n');
+                }
+                stmt_src.push_str("fn main()\n");
+                for s in &stmts {
+                    stmt_src.push_str("  ");
+                    stmt_src.push_str(s);
+                    stmt_src.push('\n');
+                }
+                stmt_src.push_str("  ");
+                stmt_src.push_str(trimmed);
+                stmt_src.push('\n');
+                if diagnostics_json(&stmt_src) == r#"{"errors":[]}"# {
+                    if fs::write(&repl_file, &stmt_src).is_ok() && run(&repl_file, false, &[]) == 0
+                    {
+                        stmts.push(trimmed.to_string());
+                    }
+                    let _ = stdout.flush();
+                    continue;
+                }
+            }
+            println!("{diag}");
+            continue;
+        }
+        if fs::write(&repl_file, &src).is_ok() {
+            if is_let {
+                stmts.push(trimmed.to_string());
+            } else {
+                let _ = run(&repl_file, false, &[]);
+            }
+        }
+        let _ = stdout.flush();
+    }
+    0
 }
 
 fn check_stdin() -> i32 {
@@ -123,16 +426,6 @@ fn check_stdin() -> i32 {
     let json = diagnostics_json(&src);
     println!("{json}");
     i32::from(json != r#"{"errors":[]}"#)
-}
-
-fn need_path(arg: Option<String>) -> PathBuf {
-    match arg {
-        Some(p) => PathBuf::from(p),
-        None => {
-            usage();
-            std::process::exit(2);
-        }
-    }
 }
 
 fn check(path: &Path) -> i32 {
@@ -263,7 +556,7 @@ fn normalize_source(raw: &str) -> String {
     out
 }
 
-fn run(path: &Path, run_args: &[String]) -> i32 {
+fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
     let dir = parent_dir(path);
     if prepare_crate(path, &dir) != 0 {
         return 1;
@@ -271,10 +564,14 @@ fn run(path: &Path, run_args: &[String]) -> i32 {
     let (crate_dir, name) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
     let mut cmd = cargo_cmd("build", &manifest, &crate_dir.join("target"));
+    if release {
+        cmd.arg("--release");
+    }
     cmd.arg("--message-format=json");
+    let profile = if release { "release" } else { "debug" };
     match cmd.output() {
         Ok(out) if out.status.success() => {
-            let bin = crate_dir.join("target").join("debug").join(&name);
+            let bin = crate_dir.join("target").join(profile).join(&name);
             match Command::new(&bin).args(run_args).status() {
                 Ok(st) => st.code().unwrap_or(1),
                 Err(e) => {
