@@ -47,9 +47,9 @@ const ENUM_MEM: u32 = 11;
 const METHOD: u32 = 12;
 
 const KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "elif", "enum", "extern", "false", "fn", "for", "if",
-    "impl", "in", "let", "match", "mod", "move", "mut", "own", "r", "return", "self", "struct",
-    "trait", "true", "unsafe", "use", "w", "while",
+    "as", "break", "const", "continue", "defer", "elif", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "own", "pub", "r",
+    "return", "select", "self", "struct", "trait", "true", "unsafe", "use", "w", "while",
 ];
 
 const BUILTINS: &[&str] = &[

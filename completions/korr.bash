@@ -9,6 +9,11 @@ _korr_complete() {
   fi
 
   command=${COMP_WORDS[1]}
+  if [[ $command == "completions" && COMP_CWORD -eq 2 ]]; then
+    COMPREPLY=($(compgen -W "bash" -- "$current"))
+    return
+  fi
+
   if [[ $current == -* ]]; then
     case $command in
       run|build)
@@ -16,6 +21,9 @@ _korr_complete() {
         ;;
       fmt)
         COMPREPLY=($(compgen -W "--check" -- "$current"))
+        ;;
+      add)
+        COMPREPLY=($(compgen -W "--path --version --features" -- "$current"))
         ;;
     esac
   fi

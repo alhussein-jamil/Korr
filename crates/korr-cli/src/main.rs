@@ -64,7 +64,7 @@ Commands:
   init                       Initialize a Korr project in the current directory
   add <crate> [options]      Add or update a dependency in korr.toml
   remove <crate>             Remove a dependency from korr.toml
-  completions bash          Print Bash shell completions
+  completions bash           Print Bash shell completions
   check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
   test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)

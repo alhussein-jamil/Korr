@@ -535,7 +535,6 @@ function reportToolOutput(title, result, revealOnSuccess) {
 
 function registerProviders(context) {
   const sel = { language: "korr" };
-  const completionTriggers = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"];
   context.subscriptions.push(
     vscode.languages.registerHoverProvider(sel, {
       async provideHover(document, position) {
@@ -581,8 +580,8 @@ function registerProviders(context) {
           });
         },
       },
-      ...completionTriggers,
-      "."
+      ".",
+      ":"
     ),
     vscode.languages.registerSignatureHelpProvider(
       sel,

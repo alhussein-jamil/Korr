@@ -115,7 +115,7 @@ while_stmt    = "while" , cond , block ;
 for_stmt      = "for" , pattern , "in" , expr , block ;
 break_stmt    = "break" ;
 continue_stmt = "continue" ;
-if_stmt       = "if" , cond , block , [ "else" , ( if_stmt | block ) ] ;
+if_stmt       = "if" , cond , block , { "elif" , cond , block } , [ "else" , ( if_stmt | block ) ] ;
 select_stmt   = "select" , INDENT , select_arm , { select_arm } , DEDENT ;
 select_arm    = ( ident , "=" , expr , "." , "recv" , "(" , ")" | "timeout" , "(" , expr , ")" ) , "=>" , ( block | stmt ) ;
 cond          = "let" , pattern , "=" , expr
