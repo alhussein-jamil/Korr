@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -365,12 +366,13 @@ def dry_run(root):
 
 
 def extract_source(text):
-    lines = text.splitlines()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    lines = cleaned.splitlines()
     captured = []
     in_fence = False
     saw_fence = False
     for line in lines:
-        if line.startswith("```"):
+        if line.strip().startswith("```"):
             if in_fence:
                 break
             in_fence = True
@@ -378,7 +380,7 @@ def extract_source(text):
             continue
         if in_fence:
             captured.append(line)
-    body = "\n".join(captured) if saw_fence else text
+    body = "\n".join(captured) if saw_fence else cleaned
     return body.strip() + "\n"
 
 
@@ -408,7 +410,7 @@ def reply_text(payload):
     raise RuntimeError("model reply content is empty")
 
 
-def post_chat(url, key, model, messages):
+def post_chat(url, key, model, messages, timeout=120):
     body = json.dumps({"model": model, "messages": messages}).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -420,7 +422,7 @@ def post_chat(url, key, model, messages):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:800]
@@ -454,12 +456,12 @@ def tier2(korr, path, expected):
     return ran.stdout, ran.stdout == expected, ""
 
 
-def score_task(korr, directory, task, ask, encoder):
+def score_task(korr, directory, task, ask, encoder, system_prompt):
     messages = [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": task["prompt"]},
     ]
-    prompt_tokens = count_tokens(encoder, SYSTEM) + count_tokens(encoder, task["prompt"])
+    prompt_tokens = count_tokens(encoder, system_prompt) + count_tokens(encoder, task["prompt"])
     completion_tokens = 0
     row = {
         "name": task["name"],
@@ -557,18 +559,31 @@ def live(root, args):
     encoder = tiktoken.get_encoding("cl100k_base")
     korr = find_korr(root)
     url = chat_url(args.base_url)
+    spec_proc = run_cmd([korr, "--spec"], 30)
+    spec = spec_proc.stdout.strip() if spec_proc.returncode == 0 else ""
+    system_prompt = f"{SYSTEM}\n\n{spec}" if spec else SYSTEM
+
+    selected = TASKS
+    if args.tasks:
+        want = {t.strip() for t in args.tasks.split(",") if t.strip()}
+        selected = [t for t in TASKS if t["name"] in want]
+        if not selected:
+            print(f"no tasks matched --tasks {args.tasks}", file=sys.stderr)
+            return 2
 
     def ask(messages):
-        return post_chat(url, key, args.model, messages)
+        return post_chat(url, key, args.model, messages, timeout=args.timeout)
 
     rows = []
     with tempfile.TemporaryDirectory(prefix="korr-agent-eval-") as tmp:
         directory = Path(tmp)
-        for task in TASKS:
-            rows.append(score_task(korr, directory, task, ask, encoder))
+        for task in selected:
+            rows.append(score_task(korr, directory, task, ask, encoder, system_prompt))
     passed = sum(1 for row in rows if row["pass_at_1"])
+    repaired_passed = sum(1 for row in rows if row["pass_at_1"] or row["repair_pass"])
     summary = {
-        "pass_at_1": f"{passed}/{len(TASKS)}",
+        "pass_at_1": f"{passed}/{len(selected)}",
+        "pass_after_repair": f"{repaired_passed}/{len(selected)}",
         "model": args.model,
         "tasks": rows,
     }
@@ -585,6 +600,8 @@ def main():
     parser.add_argument("--base-url", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--api-key-env", default="")
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--tasks", default="", help="Comma-separated subset of task names")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     root = repo_root()
