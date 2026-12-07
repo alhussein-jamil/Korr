@@ -19,26 +19,26 @@ mod lsp;
 // that both humans and LLMs can swallow the whole syntax in one gulp.
 const SPEC: &str = "\
 # Korr (.kr) — Language card
-Blocks: 2-space indent (no braces, no semicolons). Comments: //
-Manifest: korr.toml ([package] + [deps] -> Tier 2 Cargo.toml for extern \"Rust\" crates: version/features/path)
-Modes in fn params ONLY: r (shared loan; r String -> &str, r Vec<T> -> &[T] zero-copy), w (exclusive), own (move). Never write & or &mut at call sites.
-Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> [T;N] (A,B,...) n-ary tuples (2+; (A) groups) fn(A) B T!E T!(E1|E2) Error Handle<T> Sender<T> Receiver<T> TcpListener TcpStream
-Errors: return Ok(v) / Err(e); ? auto-lifts into T!(E1|E2) (match variants) or T!Error. Unused T!E is an error.
-Decls: [pub] fn f<T: B+C>(x r T = def) int | call(x: val) | [@repr(C)] [pub] struct S | [pub] enum E (auto-boxed) | [pub] trait Tr | [pub] const C [T] = e | impl [Tr for] S | extern \"C\"/\"Rust\" (bare or crate::fn) | [pub] mod m | use p
-Control: if / if let / elif / else if / else (also exprs), loop, while / while let, for i in a..b / a..=b, for x in xs, match e (Pat [if guard] => expr | block), select (x = rx.recv() => ...; timeout(ms) => ...), defer e (LIFO), unsafe block, break, continue, return e
-Literals & bindings: let [mut] x = e, const C = e, let [mut] (a,b,c) = tuple, [1,2,3], [0;N], {\"k\":v} HashMap<String,V> string keys (Name{f:e} is struct), [] / HashMap::new() / HashSet::new() (inferred), \"hi {x}\" (escape {{}})
-Ops: + - * / % << >> ^ == != < > <= >= && || ?? ! as, assign = += -= *= /= %=; ?? lazy, looser than ||, Option<T> or T!E yields T; bit_and bit_or bit_not
-Closures & iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
+Blocks: 2-space indent (no braces/semicolons). Comments: //
+Manifest: korr.toml ([package]+[deps] -> Cargo.toml for extern \"Rust\": version/features/path)
+Modes (fn params ONLY): r (shared loan; r String->&str, r Vec<T>->&[T] zero-copy), w (exclusive), own (move). Never & or &mut at call sites.
+Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> [T;N] (A,B,...) tuples(2+) fn(A) B T!E T!(E1|E2) Error Handle<T> Sender<T> Receiver<T> TcpListener TcpStream UdpSocket HttpResponse dyn Trait *const T *mut T
+Errors: Ok(v)/Err(e); ? auto-lifts into T!(E1|E2) or T!Error. Unused T!E is an error.
+Decls: [pub] fn f<T:B+C>(x r T = def) int | call(x:val) | [@repr(C)] [pub] struct S | [pub] enum E | [pub] trait Tr | [pub] const C [T]=e | [pub] static S [T]=e | impl [Tr|Drop for] S | extern \"C\"/\"Rust\" | [pub] mod m | use p
+Control: if/elif/else/if let (exprs too), loop, while/while let, for x in a..b/a..=b/xs, match e (Pat|Pat, a..b, S{f,..}, [if g] => expr|block), select (x=rx.recv()=>...; timeout(ms)=>...), defer e (LIFO), unsafe, break, continue, return e
+Literals: let [mut] x=e, const C=e, let [mut] (a,b)=t, [1,2], [0;N], {\"k\":v} HashMap<String,V> (Name{f:e} struct), []/HashMap::new()/HashSet::new(), \"hi {x}\" (escape {{}}), r\"raw\", \"\"\"multi\"\"\"
+Ops: + - * / % << >> ^ == != < > <= >= && || ?? ! as, = += -= *= /= %=; ?? lazy, Option<T>/T!E->T; bit_and/bit_or/bit_not
+Closures/iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
 String: len is_empty is_digit is_alpha trim split lines chars bytes slice index_of repeat contains starts_with ends_with replace to_upper to_lower parse_int parse_float push_str
-Vec: push pop len is_empty get first last clear slice insert remove contains sort sort_by reverse extend join iter
-HashMap/HashSet: get insert remove contains_key contains len is_empty keys values iter
-Json: json_parse(s) json_stringify(j) .get(k) .at(i) .as_str() .as_int() .as_float() .as_bool() .is_null() .len()
-Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Numeric: abs min max pow sqrt floor ceil round
-Net & Concurrency: spawn(f) channel() Sender.send Receiver(.recv .try_recv .recv_timeout(ms)) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr) http_get(url) http_post(url, body)
-Prelude & OS: print/println/eprintln(a, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir remove_file cwd time_ms sleep_ms words keys exec(cmd, args) String!Error exit assert assert_eq
-Tests: @test fn name() (Cranelift JIT in ms; auto-fallback to incremental dev build for full stdlib)
-CLI: korr new <name> | init | check [path|-] | test [path] | run [--release] [path] [args] | build [--release] [path] | fmt [--check] [path] | doc [path] | repl | clean [path] | doctor | lsp | --spec
-Example (NO braces, 2-space indent, NO & at call sites):
+Vec: push pop len is_empty get first last clear slice insert remove contains sort sort_by reverse extend join iter dedup retain chunk as_ptr as_mut_ptr
+HashMap/HashSet: get insert remove contains_key contains len is_empty keys values get_or_insert iter
+Json: json_parse(s) json_stringify(j) Json::obj()/arr/str/int/float/bool/null .get(k) .at(i) .set(k,v) .push(v) .as_str/int/float/bool .is_null .len
+Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Math: abs min max pow clamp sqrt floor ceil round sin cos tan log exp
+Net/Conc: spawn(f) channel() Sender.send Receiver(.recv .try_recv .recv_timeout) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr .set_read_timeout .set_write_timeout) udp_bind(a) UdpSocket(.local_addr .send_to .recv_from) http_get/post http_request(m,u,b,h)->HttpResponse(.status .body .header)
+Prelude/OS: print/println/eprintln to_string arg/args env/env_set/env_vars read_string/write_string read_bytes/write_bytes read_line stdin_read_all exists is_dir is_file list_dir walk_dir mkdir remove_file remove_dir_all copy_file rename_file temp_dir cwd path_join/parent/basename/ext time_ms now_iso sleep_ms words keys sha256 hex_encode base64_encode/decode rand_int glob_match regex_find size_of<T> ptr_read ptr_write exec(c,a) exit assert assert_eq
+Tests: @test fn name() (Cranelift JIT; auto-fallback to dev build)
+CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [p|-] | test [p] | run [--release] [p] [args] | build [--release] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
+Example (NO braces, 2-space indent, NO & at calls):
 struct Counter
   n int
 fn bump(c w Counter, d r int = 1) int!Error
@@ -49,8 +49,7 @@ fn bump(c w Counter, d r int = 1) int!Error
 @test
 fn ok()
   let mut c = Counter{n:1}
-  let v = bump(c, d: 2) ?? 0
-  assert(v==3)
+  assert(bump(c, d: 2) ?? 0 == 3)
 fn main()
   let m = {\"a\": 1}
   print(\"val={m.get(\"a\") ?? 0}\")

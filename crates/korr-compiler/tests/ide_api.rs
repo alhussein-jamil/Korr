@@ -217,11 +217,76 @@ fn completion_dot_colon_builtins_and_sort_order() {
 
     let v_src = "fn main()\n  let mut v = [1, 2]\n  v.\n";
     let v_items = IdeSession::from_source(v_src).complete(3, 5);
-    for m in ["push", "pop", "sort_by", "iter", "as_mut_ptr"] {
+    for m in [
+        "push",
+        "pop",
+        "sort_by",
+        "iter",
+        "dedup",
+        "retain",
+        "chunk",
+        "as_mut_ptr",
+    ] {
         assert!(
             v_items.iter().any(|i| i.label == m),
             "missing Vec.{m}: {v_items:?}"
         );
+    }
+
+    let udp_items = IdeSession::from_source("fn inspect(s r UdpSocket)\n  s.\n").complete(2, 5);
+    for m in ["local_addr", "send_to", "recv_from"] {
+        let item = udp_items
+            .iter()
+            .find(|i| i.label == m)
+            .unwrap_or_else(|| panic!("missing UdpSocket.{m}"));
+        assert!(!item.documentation.is_empty());
+    }
+    let tcp_items = IdeSession::from_source("fn inspect(t r TcpStream)\n  t.\n").complete(2, 5);
+    for m in ["set_read_timeout", "set_write_timeout"] {
+        let item = tcp_items
+            .iter()
+            .find(|i| i.label == m)
+            .unwrap_or_else(|| panic!("missing TcpStream.{m}"));
+        assert!(!item.documentation.is_empty());
+    }
+    let map_items =
+        IdeSession::from_source("fn inspect(m w HashMap<String, int>)\n  m.\n").complete(2, 5);
+    let goi = map_items
+        .iter()
+        .find(|i| i.label == "get_or_insert")
+        .expect("missing HashMap.get_or_insert");
+    assert!(!goi.documentation.is_empty());
+    let f_items = IdeSession::from_source("fn inspect(x r float)\n  x.\n").complete(2, 5);
+    for m in ["sin", "cos", "tan", "log", "exp", "clamp"] {
+        let item = f_items
+            .iter()
+            .find(|i| i.label == m)
+            .unwrap_or_else(|| panic!("missing float.{m}"));
+        assert!(!item.documentation.is_empty());
+    }
+    let i_items = IdeSession::from_source("fn inspect(n r int)\n  n.\n").complete(2, 5);
+    let iclamp = i_items
+        .iter()
+        .find(|i| i.label == "clamp")
+        .expect("missing int.clamp");
+    assert!(!iclamp.documentation.is_empty());
+
+    let b_items = IdeSession::from_source("fn main()\n  \n").complete(2, 3);
+    for b in [
+        "udp_bind",
+        "walk_dir",
+        "temp_dir",
+        "is_dir",
+        "is_file",
+        "remove_dir_all",
+        "stdin_read_all",
+        "env_vars",
+    ] {
+        let item = b_items
+            .iter()
+            .find(|i| i.label == b)
+            .unwrap_or_else(|| panic!("missing builtin {b}"));
+        assert!(!item.documentation.is_empty());
     }
 
     let j_src = "fn main()\n  let j = Json::obj()\n  j.\n";

@@ -72,7 +72,7 @@
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream|HttpResponse)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream|UdpSocket|HttpResponse)\\b",
       "name": "support.type.korr"
     },
     "number": {

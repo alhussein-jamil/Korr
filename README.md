@@ -30,9 +30,9 @@ Modern coding agents burn tokens on syntactic noise and wait seconds per edit fo
 - **2-space indentation, zero braces or semicolons** — fewer tokens per program, fewer syntax errors.
 - **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` without lifetime annotations.
 - **Compact `T!E` & typed error unions `T!(E1 | E2 | ...)`** — `?` auto-lifts constituent errors or sub-unions into `T!(E1 | E2)` and auto-coerces into `T!Error`, `Err(val)` wraps into the union, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
-- **Batteries-included systems & net surface** — `trait` / `<T: Bound>`, `const`, `pub`, `defer`, default/named args, `korr.toml` Cargo deps, `@repr(C)` + `[T; N]` + `unsafe`, plus `TcpListener`, `TcpStream`, `http_get`, `http_post`, and colorless `select` over channels + timeouts.
+- **Batteries-included systems & net surface** — nested `mod`s, rich `match` with exhaustiveness (`|`, `a..b`, `Struct{f, ..}`), `trait` / `dyn Trait` / `Drop`, `const` & `static`, raw pointers (`*const T` / `*mut T`) + `unsafe`, `r"..."` & `"""..."""` strings, `Json` builder, `TcpListener`, `TcpStream`, `UdpSocket`, `http_request`, and colorless `select` over channels + timeouts.
 - **Two-tier compiler** — Tier 1 Cranelift JIT runs `@test` suites in milliseconds; Tier 2 lowers deterministically to Rust + LLVM/LTO for zero-overhead native binaries.
-- **Agent-native tooling** — `korr --spec` prints the entire language card in ~500 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints.
+- **Agent-native tooling** — `korr --spec` prints the entire language card in under 580 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints; `korr doc` generates Markdown API docs; smart LSP linting + Pylance-grade completions.
 
 ## Install
 
@@ -48,7 +48,7 @@ Options:
 
 ```sh
 sh install.sh --prefix ~/.local          # custom install prefix
-sh install.sh --version v0.1.0           # pin a release tag
+sh install.sh --version v0.2.0           # pin a release tag
 sh install.sh --from-source              # build with cargo
 sh install.sh --uninstall                # remove installed binary
 ```
@@ -59,17 +59,17 @@ sh install.sh --uninstall                # remove installed binary
 cargo install --git https://github.com/alhussein-jamil/Korr korr-cli
 ```
 
-On Bash, the installer also enables CLI completion for commands and flags.
-After installing, open a new terminal or run `source ~/.bashrc`; then type
-`korr ` and press Tab to complete commands.
+Generate shell completions anytime with `korr completions bash|zsh|fish` (auto-configured on Bash by `install.sh`).
 
 ### Editor support (VS Code / Cursor)
+
+Install from the VS Code Marketplace (`alhusseinjamil.korr`) or locally from source:
 
 ```sh
 ./editors/install.sh
 ```
 
-Reload your editor. `.kr` files then get the Korr icon, TextMate highlighting, and a language server: diagnostics, hover, go to definition, references, completion, signature help, outline, rename, format, folding, semantic tokens, inlay hints, quick fixes, and `@test` code lenses. `korr test <path> [name]` runs one test or all of them.
+Reload your editor. `.kr` files get the Korr icon, TextMate highlighting, a built-in Debugger, and a smart language server: diagnostics, static lints with quick fixes, Pylance-grade completions, hover, go to definition, references, signature help, outline, rename, format, folding, semantic tokens, inlay hints, and `@test` code lenses. `korr test <path> [name]` runs one test or all of them.
 
 ## Quickstart
 
@@ -157,12 +157,13 @@ fn eval_works()
   assert_eq(sum, 10)
 ```
 
-Recursive enum variants are auto-boxed during lowering.
+Recursive enum variants are auto-boxed during lowering. `match` enforces exhaustiveness and supports or-patterns (`1 | 2`), integer ranges (`0..=9`), and struct destructuring (`Point{x, ..}`).
 
-### Traits, bounds, default/named args, and `defer`
+### Traits, `dyn Trait`, `Drop`, default/named args, and `defer`
 
 ```korr
 const DEFAULT_PORT int = 8080
+static APP_NAME String = "korr"
 
 pub trait Summary
   fn summarize(self r) String
@@ -175,16 +176,22 @@ impl Summary for Config
   pub fn summarize(self r) String
     "{self.host}:{self.port}"
 
+impl Drop for Config
+  fn drop(self w)
+    println("closing {self.host}")
+
 fn render<T: Summary>(item r T, prefix r String = "cfg") String
   defer println("rendered {prefix}")
   "{prefix}: {item.summarize()}"
 
 fn main()
   let cfg = Config{host: "127.0.0.1", port: DEFAULT_PORT}
-  println(render(item: cfg, prefix: "server"))
+  println(render(item: cfg, prefix: APP_NAME))
+  let obj dyn Summary = cfg
+  println(obj.summarize())
 ```
 
-`defer expr` runs at block exit in LIFO order. `pub` controls module visibility on `fn`, `struct`, `enum`, `const`, `trait`, and `mod`.
+`defer expr` runs at block exit in LIFO order, `impl Drop for T` runs deterministic destructors, `dyn Trait` supports dynamic dispatch, and `pub` controls visibility across nested modules (`fn`, `struct`, `enum`, `const`, `static`, `trait`, `mod`).
 
 ### Networking, concurrency, and low-level systems
 
@@ -220,7 +227,7 @@ fn ping_tcp(addr r String = "127.0.0.1:8080") String!Error
   Ok(out)
 ```
 
-Use colorless `select` with indented channel arms (`msg = rx.recv() => ...`) and optional `timeout(ms) => ...` without async/await coloring, `http_get`/`http_post` for HTTP, and `@repr(C)`, fixed-size stack arrays `[T; N]`, and `unsafe` blocks when interfacing with C ABI layouts or raw pointers via `extern "C"`.
+Use colorless `select` with indented channel arms (`msg = rx.recv() => ...`) and optional `timeout(ms) => ...` without async/await coloring, `http_get`/`http_post`/`http_request` (`HttpResponse`) and `udp_bind` (`UdpSocket`) for networking, and `@repr(C)`, `[T; N]`, `*const T` / `*mut T` raw pointers (`ptr_read`, `ptr_write`, `size_of<T>`), and `unsafe` blocks for low-level systems and C ABI interop.
 
 ### `korr.toml` & Rust crate dependencies
 
@@ -246,7 +253,7 @@ fn main()
   println("{addlib::add_ten(32)} == {add_ten(32)}")
 ```
 
-Full language surface also includes tuples, `HashSet<T>`, `Json`, iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), and OS prelude (`read_string`, `write_string`, `list_dir`, `mkdir`, `remove_file`, `cwd`, `exec`, `time_ms`, `sleep_ms`).
+Full language surface also includes tuples, `HashSet<T>`, raw (`r"..."`) and multiline (`"""..."""`) strings, `Json` builder (`Json::obj()`, `.set`, `.push`), iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), math (`clamp`, `sin`, `cos`, `log`, `exp`), and OS/crypto batteries (`walk_dir`, `temp_dir`, `is_dir`, `is_file`, `remove_dir_all`, `stdin_read_all`, `env_vars`, `sha256`, `base64_encode`, `glob_match`, `regex_find`, `exec`).
 
 ## Two-Tier Compiler Architecture
 
@@ -284,7 +291,8 @@ korr check - < main.kr
 | `korr run [--release] [path] [-- args]` | Build and run a Korr program (default: `.`) |
 | `korr build [--release] [path]` | Compile a binary (incremental dev cache or `--release` LLVM/LTO) |
 | `korr fmt [--check] [path]` | Format `.kr` files in place or verify formatting (default: `.`) |
-| `korr completions bash` | Print Bash completions for CLI commands and flags |
+| `korr doc [path]` | Generate Markdown API documentation from `pub` items (default: `.`) |
+| `korr completions <bash\|zsh\|fish>` | Print shell completions for CLI commands and flags |
 | `korr repl` | Start an interactive Korr REPL |
 | `korr clean [path]` | Remove cached build artifacts |
 | `korr doctor` | Verify `korr`, `rustc`/`cargo`, cache directory, and editor setup |

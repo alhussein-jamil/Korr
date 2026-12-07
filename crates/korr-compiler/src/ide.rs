@@ -87,9 +87,17 @@ const BUILTINS: &[&str] = &[
     "channel",
     "tcp_listen",
     "tcp_connect",
+    "udp_bind",
     "http_get",
     "http_post",
     "http_request",
+    "walk_dir",
+    "temp_dir",
+    "is_dir",
+    "is_file",
+    "remove_dir_all",
+    "stdin_read_all",
+    "env_vars",
     "path_join",
     "path_parent",
     "path_basename",
@@ -2194,6 +2202,9 @@ const MUTATING_STD_METHODS: &[&str] = &[
     "extend",
     "set",
     "push_str",
+    "dedup",
+    "retain",
+    "get_or_insert",
     "as_mut_ptr",
 ];
 
@@ -3690,6 +3701,21 @@ fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String
                     "Returns an iterator over the elements.",
                     "iter()",
                 ),
+                "dedup" => (
+                    "dedup()".into(),
+                    "Removes consecutive duplicate elements in place.",
+                    "dedup()",
+                ),
+                "retain" => (
+                    format!("retain(pred fn({t}) bool)"),
+                    "Retains only elements satisfying predicate pred.",
+                    "retain($1)",
+                ),
+                "chunk" => (
+                    format!("chunk(size r int) Vec<Vec<{t}>>"),
+                    "Splits the vector into chunks of at most size elements.",
+                    "chunk($1)",
+                ),
                 "as_ptr" => (
                     format!("as_ptr() *const {t}"),
                     "Returns a raw const pointer to the vector buffer.",
@@ -3917,6 +3943,11 @@ fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String
                             "Returns a vector of all values in the map.",
                             "values()",
                         ),
+                        "get_or_insert" => (
+                            format!("get_or_insert(key own {k}, default own {v}) {v}"),
+                            "Returns the value for key, inserting default if absent.",
+                            "get_or_insert($1, $2)",
+                        ),
                         _ => (name.to_string(), "", name),
                     };
                     return (detail, doc.to_string(), Some(snip.to_string()));
@@ -4072,6 +4103,34 @@ fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String
                         "Returns the remote peer socket address.",
                         "peer_addr()",
                     ),
+                    "set_read_timeout" => (
+                        "set_read_timeout(ms r int) int!String",
+                        "Sets the socket read timeout in milliseconds.",
+                        "set_read_timeout($1)",
+                    ),
+                    "set_write_timeout" => (
+                        "set_write_timeout(ms r int) int!String",
+                        "Sets the socket write timeout in milliseconds.",
+                        "set_write_timeout($1)",
+                    ),
+                    _ => (name, "", name),
+                },
+                "UdpSocket" => match name {
+                    "local_addr" => (
+                        "local_addr() String!String",
+                        "Returns the local socket address the UDP socket is bound to.",
+                        "local_addr()",
+                    ),
+                    "send_to" => (
+                        "send_to(data r String, addr r String) int!String",
+                        "Sends data as a datagram to addr and returns bytes sent.",
+                        "send_to($1, $2)",
+                    ),
+                    "recv_from" => (
+                        "recv_from() (String, String)!String",
+                        "Receives a datagram and returns (data, sender_addr).",
+                        "recv_from()",
+                    ),
                     _ => (name, "", name),
                 },
                 "HttpResponse" => match name {
@@ -4126,6 +4185,36 @@ fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String
                     "Rounds to the nearest integer.",
                     "round()",
                 ),
+                "sin" => (
+                    "sin() float".into(),
+                    "Returns the sine of the angle in radians.",
+                    "sin()",
+                ),
+                "cos" => (
+                    "cos() float".into(),
+                    "Returns the cosine of the angle in radians.",
+                    "cos()",
+                ),
+                "tan" => (
+                    "tan() float".into(),
+                    "Returns the tangent of the angle in radians.",
+                    "tan()",
+                ),
+                "log" => (
+                    "log() float".into(),
+                    "Returns the natural logarithm.",
+                    "log()",
+                ),
+                "exp" => (
+                    "exp() float".into(),
+                    "Returns e raised to the power self.",
+                    "exp()",
+                ),
+                "clamp" => (
+                    format!("clamp(lo r {t}, hi r {t}) {t}"),
+                    "Clamps self to the inclusive range [lo, hi].",
+                    "clamp($1, $2)",
+                ),
                 _ => (name.to_string(), "", name),
             };
             return (detail, doc.to_string(), Some(snip.to_string()));
@@ -4170,9 +4259,17 @@ fn builtin_info(name: &str) -> (String, String, Option<&'static str>) {
         "channel" => ("fn channel() (Sender<T>, Receiver<T>)", "Creates an MPSC channel pair.", Some("channel()")),
         "tcp_listen" => ("fn tcp_listen(addr r String) TcpListener!Error", "Binds a TCP listener to addr.", Some("tcp_listen($1)")),
         "tcp_connect" => ("fn tcp_connect(addr r String) TcpStream!Error", "Connects a TCP stream to addr.", Some("tcp_connect($1)")),
+        "udp_bind" => ("fn udp_bind(addr r String) UdpSocket!Error", "Binds a UDP socket to addr.", Some("udp_bind($1)")),
         "http_get" => ("fn http_get(url r String) String!Error", "Performs an HTTP GET request and returns body.", Some("http_get($1)")),
         "http_post" => ("fn http_post(url r String, body r String) String!Error", "Performs an HTTP POST request and returns body.", Some("http_post($1, $2)")),
         "http_request" => ("fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error", "Performs an HTTP request returning status, headers, and body.", Some("http_request($1, $2, $3, $4)")),
+        "walk_dir" => ("fn walk_dir(path r String) Vec<String>!Error", "Recursively lists all file paths under path.", Some("walk_dir($1)")),
+        "temp_dir" => ("fn temp_dir() String", "Returns the system temporary directory path.", Some("temp_dir()")),
+        "is_dir" => ("fn is_dir(path r String) bool", "Returns true if path exists and is a directory.", Some("is_dir($1)")),
+        "is_file" => ("fn is_file(path r String) bool", "Returns true if path exists and is a regular file.", Some("is_file($1)")),
+        "remove_dir_all" => ("fn remove_dir_all(path r String) int!Error", "Recursively removes a directory and all its contents.", Some("remove_dir_all($1)")),
+        "stdin_read_all" => ("fn stdin_read_all() String!Error", "Reads all bytes from stdin as a UTF-8 string.", Some("stdin_read_all()")),
+        "env_vars" => ("fn env_vars() HashMap<String, String>", "Returns all environment variables as a map.", Some("env_vars()")),
         "path_join" => ("fn path_join(a r String, b r String) String", "Joins two path segments.", Some("path_join($1, $2)")),
         "path_parent" => ("fn path_parent(p r String) String", "Returns the parent directory of path p.", Some("path_parent($1)")),
         "path_basename" => ("fn path_basename(p r String) String", "Returns the final component of path p.", Some("path_basename($1)")),

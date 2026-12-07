@@ -13,7 +13,7 @@ korr test
 korr run
 ```
 
-A Korr project is a directory containing `main.kr` (and optional `korr.toml` plus sibling module `.kr` files declared via `mod name` or `pub mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, or `korr clean` without a path defaults to the current directory (`.`).
+A Korr project is a directory containing `main.kr` (and optional `korr.toml` plus nested module `.kr` files declared via `mod name` or `pub mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, `korr doc`, or `korr clean` without a path defaults to the current directory (`.`).
 
 ## 2. Core Rules
 
@@ -28,10 +28,14 @@ A Korr project is a directory containing `main.kr` (and optional `korr.toml` plu
    - Use typed error unions `T!(E1 | E2 | ...)` when callers need structured error variants: `?` auto-lifts any constituent error or sub-union, `Err(val)` wraps directly into the union, and `match` destructures union variants (`Err(IoErr(e)) => ...`).
    - Propagate with `?` (also auto-coerces any `U!E` into `T!Error`) or provide a lazy fallback with `??`.
    - Ignoring a `T!E` return value is a compile error.
-4. **Visibility, constants, and `defer`:**
-   - `pub` marks items public across modules (`fn`, `struct`, `enum`, `const`, `trait`, `mod`).
-   - `const NAME [Type] = expr` defines constants at module or block scope.
+4. **Visibility, constants, `static`, and `defer`:**
+   - `pub` marks items public across nested modules (`fn`, `struct`, `enum`, `const`, `static`, `trait`, `mod`).
+   - `const NAME [Type] = expr` defines constants at module or block scope; `static NAME [Type] = expr` defines module-level statics.
    - `defer expr` schedules cleanup at block exit in LIFO order.
+5. **Exhaustive `match`, raw/multiline strings, and `Json` builder:**
+   - `match` enforces exhaustiveness and supports or-patterns (`1 | 2`), ranges (`0..=9`), and struct destructuring (`Point{x, ..}`).
+   - Use `r"..."` for raw strings and `"""..."""` for multiline interpolated strings.
+   - Construct JSON programmatically with `Json::obj()`, `Json::arr()`, `.set(k, v)`, and `.push(v)`.
 
 ```korr
 struct Counter
@@ -52,9 +56,9 @@ fn counter_works()
 
 `korr test` runs `@test` functions with the Cranelift JIT. `korr run` and `korr build --release` lower the program to Rust and build a native binary. See the README for the two tiers.
 
-## 3. Traits, Default/Named Args, and `defer`
+## 3. Traits, `dyn Trait`, `Drop`, Default/Named Args, and `defer`
 
-Functions support default parameter values and named arguments at call sites, while lightweight `trait`s and generic bounds (`<T: Bound + Bound>`) express shared behavior:
+Functions support default parameter values and named arguments at call sites, while lightweight `trait`s, generic bounds (`<T: Bound + Bound>`), `dyn Trait` trait objects, and `impl Drop for T` destructors express shared behavior and deterministic cleanup:
 
 ```korr
 pub trait Describable
@@ -79,7 +83,7 @@ fn main()
 
 ## 4. Networking, Concurrency, and Systems
 
-The prelude includes TCP sockets (`TcpListener`, `TcpStream`, `tcp_listen`, `tcp_connect`), `http_get`, `http_post`, colorless `select` over channels (`msg = rx.recv() => ...`) with optional `timeout(ms) => ...`, non-blocking/timed channel receives (`try_recv`, `recv_timeout`), plus `@repr(C)` structs, fixed-size stack arrays `[T; N]`, and `unsafe` blocks:
+The prelude includes TCP/UDP sockets (`TcpListener`, `TcpStream`, `UdpSocket`, `tcp_listen`, `tcp_connect`, `udp_bind`), `http_get`/`http_post`/`http_request` (`HttpResponse`), colorless `select` over channels (`msg = rx.recv() => ...`) with optional `timeout(ms) => ...`, non-blocking/timed channel receives (`try_recv`, `recv_timeout`), `@repr(C)` structs, fixed-size stack arrays `[T; N]`, raw pointers (`*const T`, `*mut T`, `ptr_read`, `ptr_write`, `size_of<T>`), `unsafe` blocks, and OS/crypto helpers (`walk_dir`, `temp_dir`, `is_dir`, `is_file`, `remove_dir_all`, `stdin_read_all`, `env_vars`, `sha256`, `base64_encode`, `glob_match`, `regex_find`):
 
 ```korr
 @repr(C)
@@ -135,6 +139,6 @@ fn main()
   println("{addlib::add_ten(32)} == {add_ten(32)}")
 ```
 
-## 6. Editor
+## 6. Editor, Docs, and Shell Completions
 
-`./editors/install.sh` installs `editors/vscode` into Cursor and VS Code. Reload the window after it. `korr repl` evaluates statements. `korr --spec` prints the language card.
+Install the extension from the VS Code Marketplace (`alhusseinjamil.korr`) or run `./editors/install.sh` for Cursor and VS Code (syntax highlighting, smart LSP linting & Pylance-grade completions, Debugger, and `@test` lenses). Reload the window after installing. Use `korr doc` to generate Markdown API docs, `korr completions bash|zsh|fish` for shell completions, `korr repl` for the interactive REPL, and `korr --spec` for the language card.
