@@ -1152,6 +1152,14 @@ impl Ck<'_> {
                 }
                 Ty::Unit
             }
+            StmtKind::Loop { body } => {
+                self.loans_r.clear();
+                self.loans_w.clear();
+                self.loop_depth += 1;
+                self.check_block(body, &Ty::Unit);
+                self.loop_depth -= 1;
+                Ty::Unit
+            }
             StmtKind::For {
                 name,
                 start,
@@ -1717,7 +1725,10 @@ impl Ck<'_> {
                         | "exists"
                         | "list_dir"
                         | "mkdir"
+                        | "remove_file"
+                        | "cwd"
                         | "time_ms"
+                        | "sleep_ms"
                         | "exec"
                         | "bit_and"
                         | "bit_or"
@@ -1873,7 +1884,10 @@ impl Ck<'_> {
                     "exists",
                     "list_dir",
                     "mkdir",
+                    "remove_file",
+                    "cwd",
                     "time_ms",
+                    "sleep_ms",
                     "exec",
                     "bit_and",
                     "bit_or",
@@ -2208,18 +2222,31 @@ impl Ck<'_> {
                     Box::new(Ty::String),
                 )
             }
-            "mkdir" => {
+            "mkdir" | "remove_file" => {
                 if self.expect_args(args, 1, span, name) {
                     let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
                     self.unify(&Ty::String, &t, args[0].span, name);
                 }
                 Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
             }
+            "cwd" => {
+                if !args.is_empty() {
+                    self.err(span, "E_TYPE", "cwd takes no arguments".into());
+                }
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
+            }
             "time_ms" => {
                 if !args.is_empty() {
                     self.err(span, "E_TYPE", "time_ms takes no arguments".into());
                 }
                 Ty::Long
+            }
+            "sleep_ms" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &t, args[0].span, name);
+                }
+                Ty::Unit
             }
             "exec" => {
                 if self.expect_args(args, 2, span, name) {
@@ -2762,12 +2789,21 @@ impl Ck<'_> {
     ) -> Option<Ty> {
         let write = matches!(
             name,
-            "push" | "insert" | "remove" | "pop" | "sort" | "sort_by" | "reverse" | "extend"
+            "push"
+                | "insert"
+                | "remove"
+                | "pop"
+                | "sort"
+                | "sort_by"
+                | "reverse"
+                | "extend"
+                | "clear"
         );
         let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
         match name {
             "push" | "pop" | "len" | "is_empty" | "get" | "insert" | "remove" | "contains"
-            | "sort" | "sort_by" | "reverse" | "extend" | "iter" | "join" => {
+            | "sort" | "sort_by" | "reverse" | "extend" | "iter" | "join" | "first" | "last"
+            | "clear" | "slice" => {
                 if !write {
                     self.reborrow(recv, Need::R);
                 }
@@ -2916,6 +2952,30 @@ impl Ck<'_> {
                 }
                 Ty::Unit
             }
+            "first" | "last" => {
+                self.expect_args(args, 0, span, name);
+                if !self.index.is_copy(inner) && inner != &Ty::String {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("{name} needs a copy element, found {}", inner.korr()),
+                    );
+                }
+                self.option_of(inner.clone())
+            }
+            "clear" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Unit
+            }
+            "slice" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    let b = self.check_expr(&args[1], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &a, args[0].span, name);
+                    self.unify(&Ty::Int, &b, args[1].span, name);
+                }
+                Ty::Vec(Box::new(inner.clone()))
+            }
             _ => Ty::Unit,
         };
         if write {
@@ -2932,7 +2992,8 @@ impl Ck<'_> {
         match name {
             "len" | "is_empty" | "is_digit" | "is_alpha" | "trim" | "split" | "contains"
             | "starts_with" | "ends_with" | "replace" | "to_upper" | "to_lower" | "chars"
-            | "parse_int" | "parse_float" | "push_str" | "lines" => {
+            | "parse_int" | "parse_float" | "push_str" | "lines" | "slice" | "index_of"
+            | "repeat" | "bytes" => {
                 if !write {
                     self.reborrow(recv, Need::R);
                 }
@@ -2991,6 +3052,30 @@ impl Ck<'_> {
                 self.expect_args(args, 0, span, name);
                 Ty::Result(Box::new(Ty::Float), Box::new(Ty::String))
             }
+            "slice" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    let b = self.check_expr(&args[1], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &a, args[0].span, name);
+                    self.unify(&Ty::Int, &b, args[1].span, name);
+                }
+                Ty::String
+            }
+            "index_of" => {
+                one_str(self);
+                self.option_of(Ty::Int)
+            }
+            "repeat" => {
+                if self.expect_args(args, 1, span, name) {
+                    let n = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &n, args[0].span, name);
+                }
+                Ty::String
+            }
+            "bytes" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Vec(Box::new(Ty::Byte))
+            }
             _ => Ty::Unit,
         };
         if write {
@@ -3010,7 +3095,9 @@ impl Ck<'_> {
         span: Span,
     ) -> Option<Ty> {
         match name {
-            "abs" | "min" | "max" | "pow" => self.reborrow(recv, Need::R),
+            "abs" | "min" | "max" | "pow" | "sqrt" | "floor" | "ceil" | "round" => {
+                self.reborrow(recv, Need::R)
+            }
             _ => return None,
         }
         let ty = match name {
@@ -3049,6 +3136,17 @@ impl Ck<'_> {
                     }
                 }
                 base.clone()
+            }
+            "sqrt" | "floor" | "ceil" | "round" => {
+                self.expect_args(args, 0, span, name);
+                if *base != Ty::Float {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("{name} needs float, found {}", base.korr()),
+                    );
+                }
+                Ty::Float
             }
             _ => Ty::Unit,
         };
@@ -3246,7 +3344,7 @@ impl Ck<'_> {
         span: Span,
     ) -> Option<Ty> {
         match name {
-            "unwrap_or" | "map_err" => self.reborrow(recv, Need::R),
+            "unwrap_or" | "map_err" | "is_ok" | "is_err" => self.reborrow(recv, Need::R),
             _ => return None,
         }
         let ty = match name {
@@ -3264,6 +3362,10 @@ impl Ck<'_> {
                     Ty::String
                 };
                 Ty::Result(Box::new(ok.clone()), Box::new(err))
+            }
+            "is_ok" | "is_err" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Bool
             }
             _ => Ty::Unit,
         };
@@ -3504,10 +3606,14 @@ impl Ck<'_> {
                 "parse_float",
                 "push_str",
                 "lines",
+                "slice",
+                "index_of",
+                "repeat",
+                "bytes",
             ],
             Ty::Vec(_) => vec![
                 "push", "pop", "len", "is_empty", "get", "insert", "remove", "contains", "sort",
-                "sort_by", "reverse", "extend", "iter", "join",
+                "sort_by", "reverse", "extend", "iter", "join", "first", "last", "clear", "slice",
             ],
             Ty::Json => vec![
                 "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
@@ -3525,7 +3631,7 @@ impl Ck<'_> {
                 "fold",
                 "rev",
             ],
-            Ty::Result(_, _) => vec!["unwrap_or", "map_err"],
+            Ty::Result(_, _) => vec!["unwrap_or", "map_err", "is_ok", "is_err"],
             Ty::Named { path, .. } => match path.last().map(String::as_str) {
                 Some("HashMap") => vec![
                     "get",
@@ -3550,6 +3656,7 @@ impl Ck<'_> {
                     .collect(),
                 None => vec![],
             },
+            Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
             t if t.numeric() => vec!["abs", "min", "max", "pow"],
             _ => vec![],
         };

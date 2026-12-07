@@ -246,6 +246,16 @@ impl P {
         } else {
             self.err_here("expected )");
         }
+        if matches!(self.kind(), Kind::Minus)
+            && self
+                .toks
+                .get(self.i + 1)
+                .is_some_and(|t| matches!(t.kind, Kind::Gt))
+        {
+            self.err_fix("Korr omits -> before return type", "omit ->");
+            self.bump();
+            self.bump();
+        }
         let ret = if self.type_start() {
             Some(self.parse_type())
         } else {
@@ -261,6 +271,12 @@ impl P {
             } else {
                 None
             }
+        } else if matches!(self.kind(), Kind::LBrace) {
+            self.err_fix(
+                "Korr uses 2-space indentation, not braces",
+                "use 2-space indent, no braces",
+            );
+            None
         } else if require_body {
             self.err_here("expected indented body");
             None
@@ -687,6 +703,15 @@ impl P {
                 }
             }
             Kind::KwWhile => self.parse_while(span),
+            Kind::KwLoop => {
+                self.bump();
+                self.expect_nl();
+                let body = self.parse_block();
+                Stmt {
+                    span,
+                    kind: StmtKind::Loop { body },
+                }
+            }
             Kind::KwFor => self.parse_for(span),
             Kind::KwBreak => {
                 self.bump();
@@ -1677,10 +1702,28 @@ impl P {
         out
     }
 
+    fn err_fix(&mut self, msg: &str, fix: &str) {
+        let s = self.span();
+        if self.errors.is_empty() {
+            self.errors.push(Diag {
+                code: "E_PARSE",
+                line: s.line,
+                col: s.col,
+                message: msg.to_string(),
+                fix: Some(fix.to_string()),
+            });
+        }
+    }
+
     fn expect_nl(&mut self) {
         self.skip_semi();
         if matches!(self.kind(), Kind::Newline) {
             self.bump();
+        } else if matches!(self.kind(), Kind::LBrace) {
+            self.err_fix(
+                "Korr uses 2-space indentation, not braces",
+                "use 2-space indent, no braces",
+            );
         } else if !matches!(self.kind(), Kind::Dedent | Kind::Eof) {
             self.err_here("expected newline");
         }
@@ -1878,6 +1921,7 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
             renumber_expr(cond, ids);
             renumber_block(body, ids);
         }
+        StmtKind::Loop { body } => renumber_block(body, ids),
         StmtKind::For {
             start, end, body, ..
         } => {

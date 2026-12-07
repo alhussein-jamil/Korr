@@ -234,11 +234,27 @@ pub fn korr_mkdir(path: &str) -> Result<i32, String> {
     std::fs::create_dir_all(path).map(|_| 0).map_err(|e| e.to_string())
 }
 #[allow(dead_code)]
+pub fn korr_remove_file(path: &str) -> Result<i32, String> {
+    std::fs::remove_file(path).map(|_| 0).map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_cwd() -> Result<String, String> {
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
 pub fn korr_time_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+#[allow(dead_code)]
+pub fn korr_sleep_ms(ms: i32) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
 }
 pub fn korr_exec(cmd: &str, args: &[String]) -> Result<String, String> {
     let out = std::process::Command::new(cmd)
@@ -1041,6 +1057,13 @@ fn emit_stmt(out: &mut Out, ck: &Checked, s: &Stmt, prefix: &[String], tail: boo
             out.level -= 1;
             out.line("}");
         }
+        StmtKind::Loop { body } => {
+            out.line("loop {");
+            out.level += 1;
+            emit_block(out, ck, body, prefix, false);
+            out.level -= 1;
+            out.line("}");
+        }
         StmtKind::If { cond, then, els } => emit_if(out, ck, cond, then, els, prefix, tail),
         StmtKind::Assign { place, op, expr } => {
             let p = emit_place(ck, place, prefix);
@@ -1490,11 +1513,23 @@ fn emit_std_method(
         (Ty::String, "chars") => format!("{r}.chars().map(|c| c.to_string()).collect::<Vec<_>>()"),
         (Ty::String, "parse_int") => format!("{r}.parse::<i32>().map_err(|e| e.to_string())"),
         (Ty::String, "parse_float") => format!("{r}.parse::<f64>().map_err(|e| e.to_string())"),
+        (Ty::String, "slice") => format!(
+            "{{ let __a = ({a0}).max(0) as usize; let __b = ({a1}).max(0) as usize; {r}.chars().skip(__a).take(__b.saturating_sub(__a)).collect::<String>() }}"
+        ),
+        (Ty::String, "index_of") => format!("{r}.find({a0}.as_str()).map(|i| i as i32)"),
+        (Ty::String, "repeat") => format!("{r}.repeat(({a0}).max(0) as usize)"),
+        (Ty::String, "bytes") => format!("{r}.as_bytes().to_vec()"),
         (Ty::Vec(_), "push") => format!("{r}.push({a0})"),
         (Ty::Vec(_), "join") => format!("{r}.join({a0}.as_str())"),
         (Ty::Vec(_), "pop") => format!("{r}.pop()"),
         (Ty::Vec(_), "is_empty") => format!("{r}.is_empty()"),
         (Ty::Vec(_), "get") => format!("{r}.get(({a0}) as usize).cloned()"),
+        (Ty::Vec(_), "first") => format!("{r}.first().cloned()"),
+        (Ty::Vec(_), "last") => format!("{r}.last().cloned()"),
+        (Ty::Vec(_), "clear") => format!("{r}.clear()"),
+        (Ty::Vec(_), "slice") => format!(
+            "{{ let __v = &{r}; let __a = (({a0}).max(0) as usize).min(__v.len()); let __b = (({a1}).max(0) as usize).min(__v.len()); if __a <= __b {{ __v[__a..__b].to_vec() }} else {{ Vec::new() }} }}"
+        ),
         (Ty::Vec(_), "insert") => format!("{r}.insert(({a0}) as usize, {a1})"),
         (Ty::Vec(_), "remove") => format!("{r}.remove(({a0}) as usize)"),
         (Ty::Vec(_), "contains") => format!("{r}.contains(&{a0})"),
@@ -1582,10 +1617,13 @@ fn emit_std_method(
         }
         (Ty::Result(_, _), "unwrap_or") => format!("{r}.unwrap_or({a0})"),
         (Ty::Result(_, _), "map_err") => format!("{r}.map_err(|_| {a0})"),
+        (Ty::Result(_, _), "is_ok") => format!("{r}.is_ok()"),
+        (Ty::Result(_, _), "is_err") => format!("{r}.is_err()"),
         (Ty::Float, "abs") => format!("{r}.abs()"),
         (Ty::Float, "min") => format!("{r}.min({a0})"),
         (Ty::Float, "max") => format!("{r}.max({a0})"),
         (Ty::Float, "pow") => format!("{r}.powi({a0})"),
+        (Ty::Float, "sqrt" | "floor" | "ceil" | "round") => format!("{r}.{name}()"),
         (ty, "abs") if ty.numeric() => format!("{}::wrapping_abs({r})", ty.rust()),
         (ty, "min") if ty.numeric() => format!("{r}.min({a0})"),
         (ty, "max") if ty.numeric() => format!("{r}.max({a0})"),
@@ -1714,7 +1752,16 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
                     "korr_mkdir(&{})",
                     rendered.first().cloned().unwrap_or_default()
                 )),
+                "remove_file" => Some(format!(
+                    "korr_remove_file(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "cwd" => Some("korr_cwd()".into()),
                 "time_ms" => Some("korr_time_ms()".into()),
+                "sleep_ms" => Some(format!(
+                    "korr_sleep_ms({})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
                 "exec" => Some(format!(
                     "korr_exec(&{}, &{})",
                     rendered.first().cloned().unwrap_or_default(),

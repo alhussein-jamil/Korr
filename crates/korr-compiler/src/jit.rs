@@ -37,6 +37,7 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
         StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_)) && expr_jit_ok(ck, init),
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
+        StmtKind::Loop { body } => block_jit_ok(ck, body),
         StmtKind::For {
             start, end, body, ..
         } => expr_jit_ok(ck, start) && expr_jit_ok(ck, end) && block_jit_ok(ck, body),
@@ -132,7 +133,10 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "exists"
                             | "list_dir"
                             | "mkdir"
+                            | "remove_file"
+                            | "cwd"
                             | "time_ms"
+                            | "sleep_ms"
                             | "bit_and"
                             | "bit_or"
                             | "bit_not"
@@ -384,6 +388,7 @@ fn walk_stmt(
             walk_expr(ck, cond, subst, out);
             walk_block(ck, body, subst, out);
         }
+        StmtKind::Loop { body } => walk_block(ck, body, subst, out),
         StmtKind::For {
             start, end, body, ..
         } => {
@@ -735,6 +740,20 @@ fn gen_stmt(
             let c = truth(bcx, raw);
             bcx.ins().brif(c, body_bb, &[], exit_bb, &[]);
             bcx.switch_to_block(body_bb);
+            env.loops.push((header, exit_bb));
+            let _ = gen_block(module, bcx, env, body, false);
+            env.loops.pop();
+            if !terminated(bcx) {
+                bcx.ins().jump(header, &[]);
+            }
+            bcx.switch_to_block(exit_bb);
+            None
+        }
+        StmtKind::Loop { body } => {
+            let header = bcx.create_block();
+            let exit_bb = bcx.create_block();
+            bcx.ins().jump(header, &[]);
+            bcx.switch_to_block(header);
             env.loops.push((header, exit_bb));
             let _ = gen_block(module, bcx, env, body, false);
             env.loops.pop();
