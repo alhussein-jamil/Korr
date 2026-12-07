@@ -304,9 +304,20 @@ fn doctor() -> i32 {
         }
     }
     if let Ok(home) = env::var("HOME") {
-        let ext = PathBuf::from(&home).join(".vscode/extensions/korr.korr-0.1.0");
-        let cursor_ext = PathBuf::from(&home).join(".cursor/extensions/korr.korr-0.1.0");
-        if ext.is_dir() || cursor_ext.is_dir() {
+        let has_ext = [".vscode/extensions", ".cursor/extensions"]
+            .iter()
+            .any(|rel| {
+                fs::read_dir(PathBuf::from(&home).join(rel))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| {
+                        e.file_name().to_string_lossy().starts_with("korr.korr-")
+                            && e.path().is_dir()
+                    })
+            });
+        if has_ext {
             println!("  [ok] editor extension installed");
         } else {
             println!("  [info] editor extension not installed (run ./editors/install.sh)");
