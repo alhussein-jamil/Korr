@@ -37,7 +37,7 @@ Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Numeric: abs 
 Net & Concurrency: spawn(f) channel() Sender.send Receiver(.recv .try_recv .recv_timeout(ms)) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr) http_get(url) http_post(url, body)
 Prelude & OS: print/println/eprintln(a, ...) to_string(x) arg(i) args() env(k) read_string/write_string read_bytes/write_bytes read_line exists list_dir mkdir remove_file cwd time_ms sleep_ms words keys exec(cmd, args) String!Error exit assert assert_eq
 Tests: @test fn name() (Cranelift JIT in ms; auto-fallback to incremental dev build for full stdlib)
-CLI: korr new <name> | init | check [path|-] | test [path] | run [--release] [path] [args] | build [--release] [path] | fmt [--check] [path] | repl | clean [path] | doctor | lsp | --spec
+CLI: korr new <name> | init | check [path|-] | test [path] | run [--release] [path] [args] | build [--release] [path] | fmt [--check] [path] | doc [path] | repl | clean [path] | doctor | lsp | --spec
 Example (NO braces, 2-space indent, NO & at call sites):
 struct Counter
   n int
@@ -64,12 +64,13 @@ Commands:
   init                       Initialize a Korr project in the current directory
   add <crate> [options]      Add or update a dependency in korr.toml
   remove <crate>             Remove a dependency from korr.toml
-  completions bash           Print Bash shell completions
+  completions <bash|zsh|fish>  Print shell completions
   check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
   test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
   build [--release] [path]   Compile a binary (dev incremental or --release LLVM/LTO)
   fmt [--check] [path]       Format .kr files in place or verify formatting (default: .)
+  doc [path]                 Generate Markdown API documentation (default: .)
   repl                       Start an interactive Korr REPL
   clean [path]               Remove cached build artifacts
   doctor                     Verify korr, Rust toolchain, cache, and editor setup
@@ -120,6 +121,7 @@ fn main() {
         }
         "run" => run_cmd(args),
         "fmt" => fmt_cmd(args),
+        "doc" => doc_cmd(args),
         "repl" => repl(),
         "clean" => clean(&opt_path(args.next())),
         "doctor" => doctor(),
@@ -157,12 +159,28 @@ fn usage() {
 }
 
 fn completions(mut args: impl Iterator<Item = String>) -> i32 {
-    if args.next().as_deref() == Some("bash") && args.next().is_none() {
-        print!("{}", include_str!("../../../completions/korr.bash"));
-        0
-    } else {
-        eprintln!("usage: korr completions bash");
-        2
+    let shell = args.next();
+    if args.next().is_some() {
+        eprintln!("usage: korr completions <bash|zsh|fish>");
+        return 2;
+    }
+    match shell.as_deref() {
+        Some("bash") => {
+            print!("{}", include_str!("../../../completions/korr.bash"));
+            0
+        }
+        Some("zsh") => {
+            print!("{}", include_str!("../../../completions/korr.zsh"));
+            0
+        }
+        Some("fish") => {
+            print!("{}", include_str!("../../../completions/korr.fish"));
+            0
+        }
+        _ => {
+            eprintln!("usage: korr completions <bash|zsh|fish>");
+            2
+        }
     }
 }
 
@@ -216,6 +234,23 @@ fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
     }
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     fmt_path(&path, check)
+}
+
+fn doc_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut path = None;
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            println!("usage: korr doc [path]");
+            return 0;
+        }
+        if arg.starts_with('-') || path.is_some() {
+            usage();
+            return 2;
+        }
+        path = Some(PathBuf::from(arg));
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    doc(&path)
 }
 
 fn add_cmd(args: impl Iterator<Item = String>) -> i32 {
@@ -916,6 +951,340 @@ fn fmt_path(path: &Path, check: bool) -> i32 {
         }
     }
     status
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocItem {
+    kind: &'static str,
+    name: String,
+    impl_target: Option<String>,
+    signature: String,
+    docs: Vec<String>,
+}
+
+fn doc(path: &Path) -> i32 {
+    let project = match load(path) {
+        Ok(project) => project,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let entry_label = if path.is_dir() {
+        "main.kr".to_string()
+    } else {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main.kr")
+            .to_string()
+    };
+    print!("{}", render_project_docs(&entry_label, &project));
+    0
+}
+
+fn render_project_docs(entry_label: &str, project: &Project) -> String {
+    let mut sections: Vec<(String, Vec<DocItem>)> = Vec::new();
+    match project {
+        Project::File(src) => {
+            let items = extract_doc_items(src);
+            if !items.is_empty() {
+                sections.push((entry_label.to_string(), items));
+            }
+        }
+        Project::Dir { entry, files } => {
+            let entry_items = extract_doc_items(entry);
+            if !entry_items.is_empty() {
+                sections.push((entry_label.to_string(), entry_items));
+            }
+            for (name, src) in files {
+                let items = extract_doc_items(src);
+                if !items.is_empty() {
+                    sections.push((name.clone(), items));
+                }
+            }
+        }
+    }
+
+    let mut out = String::from("# API Documentation\n");
+    if sections.is_empty() {
+        out.push_str("\n_No public declarations found._\n");
+        return out;
+    }
+
+    for (module_name, items) in sections {
+        out.push_str(&format!("\n## `{module_name}`\n"));
+        for item in items {
+            let heading = match &item.impl_target {
+                Some(target) => format!("{} {target}::{}", item.kind, item.name),
+                None => format!("{} {}", item.kind, item.name),
+            };
+            out.push_str(&format!(
+                "\n### `{heading}`\n\n```korr\n{}\n```\n",
+                item.signature
+            ));
+            if !item.docs.is_empty() {
+                out.push('\n');
+                for line in &item.docs {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_doc_items(src: &str) -> Vec<DocItem> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut items = Vec::new();
+    let mut current_impl: Option<String> = None;
+    let mut impl_body_indent: Option<String> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            i += 1;
+            continue;
+        }
+        let indent = leading_ws(raw);
+
+        if indent.is_empty() {
+            if let Some((kind, name)) = parse_pub_decl_header(trimmed) {
+                current_impl = None;
+                impl_body_indent = None;
+                let (docs, attrs) = collect_doc_and_attrs(&lines, i, indent);
+                let mut sig_lines: Vec<String> = attrs;
+                sig_lines.push(raw.trim_end().to_string());
+                if matches!(kind, "struct" | "enum" | "trait") {
+                    i = collect_indented_block(&lines, i, indent, &mut sig_lines);
+                } else if kind == "fn" {
+                    i = collect_fn_sig_continuations(&lines, i, &mut sig_lines);
+                }
+                items.push(DocItem {
+                    kind,
+                    name,
+                    impl_target: None,
+                    signature: sig_lines.join("\n"),
+                    docs,
+                });
+            } else if trimmed.starts_with("impl ") || trimmed.starts_with("impl\t") {
+                current_impl = Some(trimmed.to_string());
+                impl_body_indent = None;
+            } else if !trimmed.starts_with('@') {
+                current_impl = None;
+                impl_body_indent = None;
+            }
+        } else if let Some(ref impl_header) = current_impl {
+            let body_indent = impl_body_indent
+                .get_or_insert_with(|| indent.to_string())
+                .clone();
+            if indent == body_indent {
+                if let Some(("fn", name)) = parse_pub_decl_header(trimmed) {
+                    let (docs, attrs) = collect_doc_and_attrs(&lines, i, indent);
+                    let mut sig_lines = vec![impl_header.clone()];
+                    for attr in attrs {
+                        sig_lines.push(format!("  {attr}"));
+                    }
+                    let mut fn_lines = vec![trimmed.to_string()];
+                    i = collect_fn_sig_continuations(&lines, i, &mut fn_lines);
+                    for fl in fn_lines {
+                        sig_lines.push(format!("  {fl}"));
+                    }
+                    items.push(DocItem {
+                        kind: "fn",
+                        name,
+                        impl_target: Some(parse_impl_target(impl_header)),
+                        signature: sig_lines.join("\n"),
+                        docs,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    items
+}
+
+fn leading_ws(line: &str) -> &str {
+    let non_ws = line.trim_start_matches([' ', '\t']);
+    &line[..line.len() - non_ws.len()]
+}
+
+fn parse_pub_decl_header(trimmed: &str) -> Option<(&'static str, String)> {
+    let after_pub = trimmed.strip_prefix("pub")?;
+    if !after_pub.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = after_pub.trim_start();
+    if rest.starts_with('@') {
+        rest = skip_inline_attr(rest).trim_start();
+    }
+    for (kw, kind) in [
+        ("fn", "fn"),
+        ("struct", "struct"),
+        ("enum", "enum"),
+        ("trait", "trait"),
+        ("const", "const"),
+        ("static", "static"),
+    ] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            if after_kw.starts_with(char::is_whitespace) {
+                let name: String = after_kw
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return Some((kind, name));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn skip_inline_attr(s: &str) -> &str {
+    let mut paren_depth = 0usize;
+    let mut saw_paren = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '(' {
+            paren_depth += 1;
+            saw_paren = true;
+        } else if ch == ')' && paren_depth > 0 {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                return &s[idx + ch.len_utf8()..];
+            }
+        } else if !saw_paren && ch.is_whitespace() {
+            return &s[idx..];
+        }
+    }
+    ""
+}
+
+fn parse_impl_target(impl_header: &str) -> String {
+    let rest = impl_header
+        .strip_prefix("impl")
+        .unwrap_or(impl_header)
+        .trim();
+    rest.rsplit(" for ")
+        .next()
+        .unwrap_or(rest)
+        .trim()
+        .to_string()
+}
+
+fn collect_doc_and_attrs(
+    lines: &[&str],
+    decl_idx: usize,
+    indent: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut attrs = Vec::new();
+    let mut docs = Vec::new();
+    let mut k = decl_idx;
+
+    while k > 0 {
+        let prev = lines[k - 1];
+        if leading_ws(prev) == indent && prev.trim_start().starts_with('@') {
+            attrs.push(prev.trim().to_string());
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+
+    while k > 0 {
+        let prev = lines[k - 1];
+        if leading_ws(prev) == indent && prev.trim_start().starts_with("//") {
+            let comment = prev.trim_start();
+            let body = comment
+                .strip_prefix("///")
+                .or_else(|| comment.strip_prefix("//"))
+                .unwrap_or(comment);
+            let cleaned = body.strip_prefix(' ').unwrap_or(body).trim_end();
+            docs.push(cleaned.to_string());
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+
+    attrs.reverse();
+    docs.reverse();
+    (docs, attrs)
+}
+
+fn collect_indented_block(
+    lines: &[&str],
+    start_idx: usize,
+    base_indent: &str,
+    out: &mut Vec<String>,
+) -> usize {
+    let mut last_idx = start_idx;
+    let mut pending_blanks: Vec<String> = Vec::new();
+    let mut j = start_idx + 1;
+    while j < lines.len() {
+        let line = lines[j];
+        if line.trim().is_empty() {
+            pending_blanks.push(String::new());
+            j += 1;
+            continue;
+        }
+        let ind = leading_ws(line);
+        if ind.len() > base_indent.len() && ind.starts_with(base_indent) {
+            out.append(&mut pending_blanks);
+            out.push(line.trim_end().to_string());
+            last_idx = j;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    last_idx
+}
+
+fn collect_fn_sig_continuations(lines: &[&str], start_idx: usize, out: &mut Vec<String>) -> usize {
+    let mut idx = start_idx;
+    let mut balance = paren_balance(lines[idx]);
+    while balance > 0 && idx + 1 < lines.len() {
+        idx += 1;
+        let line = lines[idx];
+        out.push(line.trim_end().to_string());
+        balance += paren_balance(line);
+    }
+    idx
+}
+
+fn paren_balance(line: &str) -> i32 {
+    let mut balance = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => balance += 1,
+            ')' => balance -= 1,
+            _ => {}
+        }
+    }
+    balance
 }
 
 fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {

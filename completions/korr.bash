@@ -4,13 +4,13 @@ _korr_complete() {
   COMPREPLY=()
 
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY=($(compgen -W "new init add remove check test run build fmt repl clean doctor lsp completions --spec --version -V --help -h" -- "$current"))
+    COMPREPLY=($(compgen -W "new init add remove check test run build fmt doc repl clean doctor lsp completions --spec --version -V --help -h" -- "$current"))
     return
   fi
 
   command=${COMP_WORDS[1]}
   if [[ $command == "completions" && COMP_CWORD -eq 2 ]]; then
-    COMPREPLY=($(compgen -W "bash" -- "$current"))
+    COMPREPLY=($(compgen -W "bash zsh fish" -- "$current"))
     return
   fi
 

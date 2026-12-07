@@ -398,28 +398,117 @@ fn project_build_from_other_cwd_does_not_pollute_cwd() {
 }
 
 #[test]
-fn bash_completions_are_available_from_cli() {
-    let output = korr()
+fn completions_support_bash_zsh_fish_and_reject_invalid() {
+    let bash_out = korr()
         .args(["completions", "bash"])
         .output()
-        .expect("completions");
+        .expect("bash completions");
     assert!(
-        output.status.success(),
+        bash_out.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&bash_out.stderr)
     );
-    let script = String::from_utf8(output.stdout).expect("UTF-8 completion script");
-    assert!(script.contains("complete -o default -F _korr_complete korr"));
-    assert!(script.contains(
-        "new init add remove check test run build fmt repl clean doctor lsp completions"
+    let bash_script = String::from_utf8(bash_out.stdout).expect("UTF-8 bash completion script");
+    assert!(!bash_script.trim().is_empty());
+    assert!(bash_script.contains("complete -o default -F _korr_complete korr"));
+    assert!(bash_script.contains(
+        "new init add remove check test run build fmt doc repl clean doctor lsp completions"
     ));
+    assert!(bash_script.contains("bash zsh fish"));
 
-    let invalid = korr()
+    let zsh_out = korr()
         .args(["completions", "zsh"])
         .output()
+        .expect("zsh completions");
+    assert!(
+        zsh_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&zsh_out.stderr)
+    );
+    let zsh_script = String::from_utf8(zsh_out.stdout).expect("UTF-8 zsh completion script");
+    assert!(zsh_script.starts_with("#compdef korr\n"));
+    for token in [
+        "new",
+        "init",
+        "add",
+        "remove",
+        "completions",
+        "check",
+        "test",
+        "run",
+        "build",
+        "fmt",
+        "doc",
+        "repl",
+        "clean",
+        "doctor",
+        "lsp",
+        "--spec",
+        "--version",
+        "--help",
+        "--release",
+        "--check",
+        "--path",
+        "--features",
+        "bash",
+        "zsh",
+        "fish",
+    ] {
+        assert!(zsh_script.contains(token), "zsh missing {token}");
+    }
+
+    let fish_out = korr()
+        .args(["completions", "fish"])
+        .output()
+        .expect("fish completions");
+    assert!(
+        fish_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fish_out.stderr)
+    );
+    let fish_script = String::from_utf8(fish_out.stdout).expect("UTF-8 fish completion script");
+    assert!(!fish_script.trim().is_empty());
+    assert!(fish_script.contains("complete -c korr"));
+    for token in [
+        "new",
+        "init",
+        "add",
+        "remove",
+        "completions",
+        "check",
+        "test",
+        "run",
+        "build",
+        "fmt",
+        "doc",
+        "repl",
+        "clean",
+        "doctor",
+        "lsp",
+        "-l spec",
+        "-l version",
+        "-l help",
+        "-l release",
+        "-l check",
+        "-l path",
+        "-l features",
+        "'bash'",
+        "'zsh'",
+        "'fish'",
+    ] {
+        assert!(fish_script.contains(token), "fish missing {token}");
+    }
+
+    let invalid = korr()
+        .args(["completions", "invalid"])
+        .output()
         .expect("invalid shell");
-    assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("usage: korr completions bash"));
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("usage: korr completions <bash|zsh|fish>"));
+
+    let missing = korr().arg("completions").output().expect("missing shell");
+    assert_eq!(missing.status.code(), Some(2));
 }
 
 #[test]
@@ -677,4 +766,154 @@ fn file_path_loads_referenced_sibling_modules_only() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn doc_generates_markdown_for_pub_items_and_omits_private() {
+    let dir = scratch("doc-single");
+    let file = dir.join("lib.kr");
+    let src = "\
+// File banner that is not attached to an item.
+
+// Maximum number of retries.
+pub const MAX_RETRIES int = 3
+
+// Global request counter.
+pub static REQUEST_COUNT int = 0
+
+// A 2D coordinate point.
+// Supports C FFI layout.
+@repr(C)
+pub struct Point
+  x int
+  y int
+
+// Color variants.
+pub enum Color
+  Red
+  Rgb(int, int, int)
+
+// Renderable types.
+pub trait Drawable
+  fn draw(self r Self)
+
+// Adds two integers together.
+pub fn add(a r int, b r int) int
+  let sum = a + b
+  sum
+
+impl Point
+  // Returns squared distance from origin.
+  pub fn norm2(self r Point) int
+    self.x * self.x + self.y * self.y
+
+  fn hidden_method(self r Point) int
+    0
+
+// Internal struct must not appear.
+struct Secret
+  token String
+
+const INTERNAL_LIMIT int = 99
+
+fn private_helper() int
+  42
+";
+    fs::write(&file, src).expect("write lib.kr");
+
+    let out = korr().arg("doc").arg(&file).output().expect("korr doc");
+    assert!(
+        out.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).expect("utf8 markdown");
+
+    assert!(md.contains("# API Documentation"), "{md}");
+    assert!(md.contains("## `lib.kr`"), "{md}");
+    assert!(md.contains("### `const MAX_RETRIES`"), "{md}");
+    assert!(md.contains("Maximum number of retries."), "{md}");
+    assert!(md.contains("### `static REQUEST_COUNT`"), "{md}");
+    assert!(md.contains("Global request counter."), "{md}");
+    assert!(md.contains("### `struct Point`"), "{md}");
+    assert!(
+        md.contains("@repr(C)\npub struct Point\n  x int\n  y int"),
+        "{md}"
+    );
+    assert!(
+        md.contains("A 2D coordinate point.\nSupports C FFI layout."),
+        "{md}"
+    );
+    assert!(md.contains("### `enum Color`"), "{md}");
+    assert!(
+        md.contains("pub enum Color\n  Red\n  Rgb(int, int, int)"),
+        "{md}"
+    );
+    assert!(md.contains("### `trait Drawable`"), "{md}");
+    assert!(
+        md.contains("pub trait Drawable\n  fn draw(self r Self)"),
+        "{md}"
+    );
+    assert!(md.contains("### `fn add`"), "{md}");
+    assert!(
+        md.contains("```korr\npub fn add(a r int, b r int) int\n```"),
+        "{md}"
+    );
+    assert!(md.contains("Adds two integers together."), "{md}");
+    assert!(md.contains("### `fn Point::norm2`"), "{md}");
+    assert!(md.contains("Returns squared distance from origin."), "{md}");
+
+    assert!(!md.contains("File banner"), "{md}");
+    assert!(!md.contains("let sum = a + b"), "{md}");
+    assert!(!md.contains("Secret"), "{md}");
+    assert!(!md.contains("INTERNAL_LIMIT"), "{md}");
+    assert!(!md.contains("private_helper"), "{md}");
+    assert!(!md.contains("hidden_method"), "{md}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doc_groups_project_modules_and_defaults_to_cwd() {
+    let dir = scratch("doc-proj");
+    fs::write(
+        dir.join("main.kr"),
+        "mod math\n\n// Application entrypoint docs.\npub fn run_app() int\n  math::square(4)\n\nfn main()\n  print(run_app())\n",
+    )
+    .expect("write main.kr");
+    fs::write(
+        dir.join("math.kr"),
+        "// Computes n squared.\npub fn square(n r int) int\n  n * n\n\nfn helper() int\n  1\n",
+    )
+    .expect("write math.kr");
+
+    let out = korr()
+        .current_dir(&dir)
+        .arg("doc")
+        .output()
+        .expect("korr doc default cwd");
+    assert!(
+        out.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = String::from_utf8(out.stdout).expect("utf8 markdown");
+    assert!(md.contains("## `main.kr`"), "{md}");
+    assert!(md.contains("### `fn run_app`"), "{md}");
+    assert!(md.contains("Application entrypoint docs."), "{md}");
+    assert!(md.contains("## `math`"), "{md}");
+    assert!(md.contains("### `fn square`"), "{md}");
+    assert!(md.contains("Computes n squared."), "{md}");
+    assert!(!md.contains("fn main()"), "{md}");
+    assert!(!md.contains("fn helper()"), "{md}");
+
+    let help = korr().arg("--help").output().expect("korr --help");
+    let help_text = String::from_utf8(help.stdout).expect("utf8 help");
+    assert!(help_text.contains("doc [path]"), "{help_text}");
+    assert!(
+        help_text.contains("completions <bash|zsh|fish>"),
+        "{help_text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
