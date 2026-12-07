@@ -18,6 +18,10 @@ use crate::ast::{
 use crate::check::{apply, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
 
+// ============================================================================
+//  JIT ELIGIBILITY — bail out early if the program needs features we don't lower yet
+// ============================================================================
+
 fn ty_has_union(ty: &Ty) -> bool {
     match ty {
         Ty::Union(_) => true,
@@ -33,6 +37,8 @@ fn ty_has_union(ty: &Ty) -> bool {
     }
 }
 
+// Anything that touches traits, unions, or union coercions falls back to the
+// interpreter/VM instead of half-compiling and exploding at runtime.
 fn supports_jit(ck: &Checked) -> bool {
     if !ck.index.traits.is_empty()
         || !ck.index.impl_traits.is_empty()
@@ -153,6 +159,8 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                 .get(&e.id)
                 .map(Vec::as_slice)
                 .unwrap_or(args);
+            // Runtime/host-heavy builtins stay out of the JIT for now — no point
+            // wiring 30 FFI shims when the fallback handles them fine.
             if let ExprKind::Path(p) = &callee.kind {
                 if p.segs.len() == 1
                     && matches!(
@@ -216,6 +224,7 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
     }
 }
 
+// HashMap<String|Int|Long, Int|Long> is the sweet spot we can lower cleanly.
 fn hashmap_args(ty: &Ty) -> Option<&[Ty]> {
     match ty {
         Ty::Named { path, args }
@@ -306,6 +315,10 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
     }
 }
 
+// ============================================================================
+//  JIT ENTRYPOINT & MODULE SETUP — compile @test functions and run them in-process
+// ============================================================================
+
 fn test_selected(func: &FuncInfo, only: Option<&str>) -> bool {
     func.test && only.is_none_or(|name| func.path.last().map(String::as_str) == Some(name))
 }
@@ -325,6 +338,7 @@ pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> 
     if !supports_jit(ck) {
         return Err("JIT_FALLBACK".into());
     }
+    // Non-PIC + no colocated libcalls keeps JIT relocations simple on all hosts.
     let mut flag_builder = settings::builder();
     flag_builder
         .set("use_colocated_libcalls", "false")
@@ -373,6 +387,7 @@ pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> 
         let id = ids[&key];
         let ptr = module.get_finalized_function(id);
         korr_rt::reset_assert();
+        // SAFETY: `ptr` was just finalized by Cranelift with a `() -> ()` C signature.
         let code: extern "C" fn() = unsafe { transmute(ptr) };
         code();
         if korr_rt::assert_failed() {
@@ -382,6 +397,11 @@ pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> 
     Ok(())
 }
 
+// ============================================================================
+//  MONOMORPHIZATION & CALL DISCOVERY — chase reachable callees and specialize generics
+// ============================================================================
+
+/// One concrete specialization of a Korr function to compile into the JIT module.
 struct Job {
     key: String,
     func: usize,
@@ -399,6 +419,8 @@ fn is_method(ck: &Checked, func: &FuncInfo) -> bool {
         || ck.index.enums.iter().any(|e| e.path.last() == Some(parent))
 }
 
+// Canonical mangled key (`foo::bar[T=Int,U=String]`) so each generic instantiation
+// gets compiled once and deduplicated across the call graph.
 fn job_key(func: &FuncInfo, subst: &HashMap<String, Ty>) -> String {
     let mut parts: Vec<_> = subst
         .iter()
@@ -569,20 +591,16 @@ fn call_target(
     let ExprKind::Path(path) = &callee.kind else {
         return None;
     };
-    if path.segs.len() != 1 {
-        return None;
-    }
-    let name = &path.segs[0].name;
-    if matches!(
-        name.as_str(),
-        "assert" | "print" | "Ok" | "Err" | "Some" | "None"
-    ) {
+    let segs: Vec<&str> = path.segs.iter().map(|s| s.name.as_str()).collect();
+    if segs.len() == 1 && matches!(segs[0], "assert" | "print" | "Ok" | "Err" | "Some" | "None") {
         return None;
     }
     let func = ck.index.funcs.iter().find(|f| {
-        f.abi.is_none()
-            && !is_method(ck, f)
-            && f.path.last().map(String::as_str) == Some(name.as_str())
+        if f.abi.is_some() || is_method(ck, f) {
+            return false;
+        }
+        let fp: Vec<&str> = f.path.iter().map(String::as_str).collect();
+        fp == segs || (segs.len() == 1 && fp.last() == Some(&segs[0]))
     })?;
     let mut sub = HashMap::new();
     for (p, a) in func.params.iter().zip(args.iter()) {
@@ -593,6 +611,10 @@ fn call_target(
     let id = ck.index.funcs.iter().position(|f| f.path == func.path)?;
     Some((id, sub))
 }
+
+// ============================================================================
+//  FUNCTION SIGNATURES & IR CONTEXT — lower one specialized function into Cranelift IR
+// ============================================================================
 
 fn signature_of(module: &mut JITModule, func: &FuncInfo, subst: &HashMap<String, Ty>) -> Signature {
     let mut sig = module.make_signature();
@@ -607,6 +629,7 @@ fn signature_of(module: &mut JITModule, func: &FuncInfo, subst: &HashMap<String,
     sig
 }
 
+// Everything that isn't a float rides in an `i64` (ints, bools, and heap pointers).
 fn cl_ty(ty: &Ty) -> Type {
     if matches!(ty, Ty::Float) {
         types::F64
@@ -676,14 +699,20 @@ fn define_job(
     Ok(())
 }
 
+/// Per-function lowering state: type substitutions, symbol tables, locals, and active loop targets.
 struct Env<'a> {
     ck: &'a Checked,
     subst: &'a HashMap<String, Ty>,
     ids: &'a HashMap<String, FuncId>,
     imports: &'a HashMap<String, FuncId>,
     locals: HashMap<String, Variable>,
+    /// Stack of `(continue_target, break_target)` blocks for the enclosing loops.
     loops: Vec<(Block, Block)>,
 }
+
+// ============================================================================
+//  STATEMENTS & CONTROL FLOW — loops, branches, assignments, and block exits
+// ============================================================================
 
 fn gen_block(
     module: &mut JITModule,
@@ -780,6 +809,8 @@ fn gen_stmt(
             body,
             ..
         } => {
+            // Classic 4-block loop: header (bounds check) -> body -> step (i += 1) -> exit.
+            // `continue` jumps to `step` so the induction variable still increments.
             let s = gen_expr(module, bcx, env, start);
             let end_v = gen_expr(module, bcx, env, end);
             let var = bcx.declare_var(types::I64);
@@ -915,12 +946,18 @@ fn gen_store(
     }
 }
 
+// ============================================================================
+//  EXPRESSIONS & ARITHMETIC — values, loads, structs, and trapped integer math
+// ============================================================================
+
 fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e: &Expr) -> Value {
     match &e.kind {
         ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
         ExprKind::Float(n) => bcx.ins().f64const(*n),
         ExprKind::Bool(b) => bcx.ins().iconst(types::I64, i64::from(*b)),
         ExprKind::Str(s) => {
+            // Leak the literal bytes for the process lifetime so Cranelift can bake
+            // raw `(ptr, len)` immediates straight into the IR.
             let leaked: &'static [u8] = Box::leak(s.clone().into_bytes().into_boxed_slice());
             let ptr = bcx.ins().iconst(types::I64, leaked.as_ptr() as i64);
             let len = bcx.ins().iconst(types::I64, leaked.len() as i64);
@@ -984,6 +1021,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         }
         ExprKind::Cast { expr, .. } => gen_expr(module, bcx, env, expr),
         ExprKind::Try(inner) => {
+            // Result/Option layout: [tag @ +0, payload @ +8]. Non-zero tag means Err/None -> early return.
             let ptr = gen_expr(module, bcx, env, inner);
             let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
             let err_bb = bcx.create_block();
@@ -996,6 +1034,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             bcx.ins().load(types::I64, MemFlagsData::trusted(), ptr, 8)
         }
         ExprKind::Struct { fields, .. } => {
+            // Every field gets a uniform 8-byte slot so loads/stores never need per-type offsets.
             let size = (fields.len().max(1) * 8) as i64;
             let size_v = bcx.ins().iconst(types::I64, size);
             let ptr = call_import(module, bcx, env, "korr_alloc", &[size_v]);
@@ -1092,6 +1131,8 @@ fn gen_bin(
     }
 }
 
+// Narrower integer types still live in 64-bit registers, so mask/sign-extend
+// back to their declared bit-width after arithmetic.
 fn fit_int(bcx: &mut FunctionBuilder, v: Value, ty: &Ty) -> Value {
     match ty {
         Ty::Byte => {
@@ -1165,6 +1206,9 @@ fn shift_mask(bcx: &mut FunctionBuilder, r: Value, ty: &Ty) -> Value {
     bcx.ins().band(r, m)
 }
 
+// Guarded signed division/remainder:
+//   - divisor == 0      -> call `korr_div_zero` (trips test assert) and yield 0
+//   - i64::MIN / -1     -> hardware trap on x86_64! Wrap to i64::MIN (or 0 for `%`)
 fn idiv(
     module: &mut JITModule,
     bcx: &mut FunctionBuilder,
@@ -1220,6 +1264,8 @@ fn cmp_f(bcx: &mut FunctionBuilder, cc: FloatCC, l: Value, r: Value) -> Value {
     bcx.ins().uextend(types::I64, c)
 }
 
+// Cranelift refuses to emit instructions after a block terminator (`jump`/`return`/`brif`),
+// so callers check this before emitting fallthrough jumps.
 fn terminated(bcx: &FunctionBuilder) -> bool {
     let Some(block) = bcx.current_block() else {
         return true;
@@ -1239,6 +1285,10 @@ fn truth(bcx: &mut FunctionBuilder, v: Value) -> Value {
         v
     }
 }
+
+// ============================================================================
+//  CALLS & BUILTIN METHODS — direct calls, FFI, Vec, HashMap, and String dispatch
+// ============================================================================
 
 fn gen_call(
     module: &mut JITModule,
@@ -1291,20 +1341,29 @@ fn gen_call(
             let kind = bcx.ins().iconst(types::I64, if str_key { 1 } else { 0 });
             return call_import(module, bcx, env, "korr_map_new", &[kind]);
         }
-        let name = &p.segs[0].name;
-        if let Some(func) = env.ck.index.funcs.iter().find(|f| {
-            f.abi.as_deref() == Some("C")
-                && f.path.last().map(String::as_str) == Some(name.as_str())
-        }) {
+        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+        let path_matches = |f: &FuncInfo| -> bool {
+            let fp: Vec<&str> = f.path.iter().map(String::as_str).collect();
+            fp == segs || (segs.len() == 1 && fp.last() == Some(&segs[0]))
+        };
+        if let Some(func) = env
+            .ck
+            .index
+            .funcs
+            .iter()
+            .find(|f| f.abi.as_deref() == Some("C") && path_matches(f))
+        {
             let fname = func.path.last().unwrap().clone();
             let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
             return call_import(module, bcx, env, &fname, &vals);
         }
-        if let Some(func) = env.ck.index.funcs.iter().find(|f| {
-            f.abi.is_none()
-                && !is_method(env.ck, f)
-                && f.path.last().map(String::as_str) == Some(name.as_str())
-        }) {
+        if let Some(func) = env
+            .ck
+            .index
+            .funcs
+            .iter()
+            .find(|f| f.abi.is_none() && !is_method(env.ck, f) && path_matches(f))
+        {
             let mut sub = HashMap::new();
             for (param, arg) in func.params.iter().zip(args.iter()) {
                 if let Ty::Param(n) = &param.ty {
@@ -1459,6 +1518,12 @@ fn i64_is_zero(bcx: &mut FunctionBuilder, value: Value) -> Value {
     cmp_i(bcx, IntCC::Equal, value, zero)
 }
 
+// ============================================================================
+//  TAGGED ENUMS & PATTERN MATCHING — 16-byte [tag, payload] boxes and linear arm checks
+// ============================================================================
+
+// Allocate `[tag: i64, payload: i64]` on the runtime heap. Zero-sized/unit
+// variants use the same 16-byte box with an uninitialized payload slot.
 fn pack_tag(
     module: &mut JITModule,
     bcx: &mut FunctionBuilder,
@@ -1506,6 +1571,7 @@ fn gen_match(
         }
         bcx.switch_to_block(next);
     }
+    // Exhaustiveness fallback: if no arm matched at runtime, trip `korr_assert(0)`.
     let zero = bcx.ins().iconst(types::I64, 0);
     call_import(module, bcx, env, "korr_assert", &[zero]);
     bcx.def_var(result, zero);
@@ -1642,6 +1708,10 @@ fn expr_ty(env: &Env, e: &Expr) -> Ty {
         .unwrap_or(Ty::Int)
 }
 
+// ============================================================================
+//  RUNTIME IMPORTS & HOST SYMBOLS — declare korr_* FFI and wire up JITBuilder
+// ============================================================================
+
 fn call_id(
     module: &mut JITModule,
     bcx: &mut FunctionBuilder,
@@ -1751,6 +1821,8 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     }
 }
 
+// C-ABI shims for things `korr-rt` doesn't export directly (or where Cranelift's
+// libcall ABI differs, like `frem` and `i32` wrapping `abs`).
 extern "C" fn host_abs(x: i64) -> i64 {
     i64::from((x as i32).wrapping_abs())
 }
@@ -1768,6 +1840,8 @@ extern "C" fn host_div_zero() {
     korr_rt::korr_assert(0);
 }
 
+// Bind every `korr_*` runtime symbol and host shim into Cranelift's JIT symbol table.
+// Miss one here and `finalize_definitions()` will complain loudly at link time.
 fn register_hosts(builder: &mut JITBuilder) {
     builder.symbol("korr_assert", (korr_rt::korr_assert as *const ()).cast());
     builder.symbol(
@@ -1863,6 +1937,10 @@ fn register_hosts(builder: &mut JITBuilder) {
     builder.symbol("korr_print_f64", (host_print_f64 as *const ()).cast());
     builder.symbol("korr_div_zero", (host_div_zero as *const ()).cast());
 }
+
+// ============================================================================
+//  TESTS — smoke-checking the host shims
+// ============================================================================
 
 #[cfg(test)]
 mod tests {

@@ -593,3 +593,63 @@ fn doctor_and_repl_smoke() {
     assert!(text.contains("42"), "{text}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn file_path_loads_referenced_sibling_modules_only() {
+    let dir = scratch("file-sibling-mods");
+    let cache = scratch("file-sibling-cache");
+    fs::write(
+        dir.join("main.kr"),
+        "mod helper\n\n@test\nfn checks()\n  assert(helper::twice(21) == 42)\n\nfn main()\n  print(helper::twice(21))\n",
+    )
+    .expect("write main.kr");
+    fs::write(
+        dir.join("helper.kr"),
+        "pub fn twice(n r int) int\n  n * 2\n",
+    )
+    .expect("write helper.kr");
+    // Unreferenced broken sibling must not be loaded or break check/test/run.
+    fs::write(dir.join("broken.kr"), "fn {{{ invalid syntax\n").expect("write broken.kr");
+
+    let main_kr = dir.join("main.kr");
+    let chk = korr().arg("check").arg(&main_kr).output().expect("check");
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&chk.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    let tst = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["test"])
+        .arg(&main_kr)
+        .arg("checks")
+        .output()
+        .expect("test");
+    assert!(
+        tst.status.success(),
+        "test failed: {} {}",
+        String::from_utf8_lossy(&tst.stdout),
+        String::from_utf8_lossy(&tst.stderr)
+    );
+
+    let run = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .arg("run")
+        .arg(&main_kr)
+        .output()
+        .expect("run");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}

@@ -11,6 +11,12 @@ use korr_compiler::{
 
 mod lsp;
 
+// ============================================================================
+//  LANGUAGE CARD & CLI USAGE — the one-page cheat sheet
+// ============================================================================
+
+// Printed verbatim by `korr --spec` and `:spec` in the REPL; compact enough
+// that both humans and LLMs can swallow the whole syntax in one gulp.
 const SPEC: &str = "\
 # Korr (.kr) — Language card
 Blocks: 2-space indent (no braces, no semicolons). Comments: //
@@ -68,6 +74,10 @@ Commands:
   --spec                     Print the language card
   --version, -V              Print version
   --help, -h                 Print this help";
+
+// ============================================================================
+//  CLI ENTRYPOINT & ARG PARSING — no clap, just a match and a dream
+// ============================================================================
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -144,6 +154,8 @@ fn opt_path(arg: Option<String>) -> PathBuf {
     arg.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+// Hand-rolled `korr run [--release] [path] [-- args...]`. Anything after `--`
+// goes straight to the compiled binary so flags don't collide with ours.
 fn run_cmd(args: impl Iterator<Item = String>) -> i32 {
     let mut release = false;
     let mut path: Option<PathBuf> = None;
@@ -189,6 +201,10 @@ fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     fmt_path(&path, check)
 }
+
+// ============================================================================
+//  PROJECT SCAFFOLDING & HOUSEKEEPING — new, init, clean, doctor
+// ============================================================================
 
 fn new_project(name: &str) -> i32 {
     let clean = sanitize_pkg(name);
@@ -279,6 +295,8 @@ fn clean(path: &Path) -> i32 {
     0
 }
 
+// Sanity-checks the local toolchain, cache dir, and editor plugin so bug
+// reports start with something more useful than "it doesn't work".
 fn doctor() -> i32 {
     let mut ok = true;
     println!("korr {}", env!("CARGO_PKG_VERSION"));
@@ -326,6 +344,12 @@ fn doctor() -> i32 {
     i32::from(!ok)
 }
 
+// ============================================================================
+//  INTERACTIVE REPL — wraps each line in a synthetic `main.kr`
+// ============================================================================
+
+// Keeps a running list of top-level decls and prior statements, typechecks
+// the synthesized file, and only commits the line if it actually compiles.
 fn repl() -> i32 {
     println!(
         "Korr {} REPL — type expressions or statements (:help, :spec, :clear, :quit)",
@@ -432,6 +456,10 @@ fn repl() -> i32 {
     }
     0
 }
+
+// ============================================================================
+//  CHECK, TEST, FORMAT & BUILD COMMANDS — the daily driver verbs
+// ============================================================================
 
 fn check_stdin() -> i32 {
     let mut src = String::new();
@@ -604,6 +632,10 @@ fn build(path: &Path, release: bool) -> i32 {
     cargo_finish(cmd, &crate_dir, Some(bin))
 }
 
+// ============================================================================
+//  CARGO INVOCATION & RUSTC DIAGNOSTIC MAPPING
+// ============================================================================
+
 fn cargo_finish(mut cmd: Command, src: &Path, bin: Option<PathBuf>) -> i32 {
     cmd.arg("--message-format=json");
     match cmd.output() {
@@ -629,6 +661,9 @@ fn cargo_finish(mut cmd: Command, src: &Path, bin: Option<PathBuf>) -> i32 {
     }
 }
 
+// Translates `cargo --message-format=json` errors back into Korr line/col
+// via the `// korr:` line markers emitted into the generated Rust source.
+// Because nobody wants to debug generated `main.rs` line 412 when they wrote 20 lines of `.kr`.
 fn rustc_json(stdout: &str, src: &Path) -> String {
     let mut body = String::from("{\"errors\":[");
     let mut n = 0;
@@ -700,6 +735,10 @@ fn cargo_cmd(sub: &str, manifest: &Path, target_dir: &Path) -> Command {
     cmd
 }
 
+// ============================================================================
+//  CACHE LAYOUT & HASHING — where generated Rust crates go to live
+// ============================================================================
+
 fn parent_dir(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.to_path_buf()
@@ -711,6 +750,8 @@ fn parent_dir(path: &Path) -> PathBuf {
     }
 }
 
+// Manifest projects build under `target/korr-out/<name>` so Cargo shares
+// dependency artifacts; standalone `.kr` files get a hashed scratch crate in cache.
 fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     if let Some((manifest_dir, manifest)) = load_manifest(dir) {
         let name = sanitize_pkg(&manifest.name);
@@ -755,6 +796,7 @@ fn sanitize_pkg(name: &str) -> String {
     }
 }
 
+// FNV-1a 64-bit: tiny, zero-dependency, good enough for cache keys.
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in bytes {
@@ -783,6 +825,10 @@ fn path_hash(dir: &Path, manifest_raw: Option<&str>) -> u32 {
     }
     hash as u32
 }
+
+// ============================================================================
+//  EMITTER STAGING & MODULE LOADING — .kr -> generated Cargo crate
+// ============================================================================
 
 fn prepare_crate(path: &Path, dir: &Path) -> i32 {
     let (out, name) = crate_layout(dir, path);
@@ -817,6 +863,8 @@ fn prepare_crate(path: &Path, dir: &Path) -> i32 {
             return 1;
         }
     };
+    // Force the linker to keep `libc` around if the manifest asked for it,
+    // even when only extern "C" symbols reference it indirectly.
     if deps.iter().any(|d| d.name == "libc") {
         if let Some((_, body)) = units.iter_mut().find(|(p, _)| p == "main.rs") {
             body.push_str("#[allow(dead_code)]\nfn korr_link_libc() -> usize { core::mem::size_of::<libc::c_int>() }\n");
@@ -852,6 +900,8 @@ fn prepare_crate(path: &Path, dir: &Path) -> i32 {
     0
 }
 
+// Only touch disk if contents actually changed, otherwise Cargo sees a fresh
+// mtime and helpfully recompiles the world.
 fn write_if_changed(path: &Path, body: &str) -> Result<(), std::io::Error> {
     if let Ok(old) = fs::read_to_string(path) {
         if old == body {
@@ -882,32 +932,48 @@ enum Project {
     },
 }
 
-fn load_siblings(dir: &Path, skip_stem: &str) -> Vec<(String, String)> {
+// Scans `mod foo` / `pub mod foo` declarations so we only pull in modules the
+// entry file actually reaches, not every stray `.kr` file in the folder.
+fn referenced_mod_names(src: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        let rest = trimmed.strip_prefix("pub ").unwrap_or(trimmed).trim_start();
+        if let Some(after) = rest.strip_prefix("mod ") {
+            let ident = after.trim();
+            if !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                names.push(ident.to_string());
+            }
+        }
+    }
+    names
+}
+
+// BFS over `mod` edges starting from the entry file; sorted for deterministic
+// codegen and diagnostics regardless of filesystem traversal order.
+fn load_referenced_modules(dir: &Path, entry_src: &str, skip_stem: &str) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    seen.insert(skip_stem.to_string());
+    let mut queue = referenced_mod_names(entry_src);
     let mut files = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return files;
-    };
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if !p.extension().is_some_and(|e| e == "kr") {
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
             continue;
         }
-        let Some(stem) = p.file_stem() else { continue };
-        let name = stem.to_string_lossy().to_string();
-        if name == skip_stem {
-            continue;
-        }
-        if let Ok(src) = fs::read_to_string(&p) {
+        let path = dir.join(format!("{name}.kr"));
+        if let Ok(src) = fs::read_to_string(&path) {
+            queue.extend(referenced_mod_names(&src));
             files.push((name, src));
         }
     }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
 fn load(path: &Path) -> Result<Project, String> {
     if path.is_dir() {
         let entry = fs::read_to_string(path.join("main.kr")).map_err(|e| e.to_string())?;
-        let files = load_siblings(path, "main");
+        let files = load_referenced_modules(path, &entry, "main");
         Ok(Project::Dir { entry, files })
     } else {
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -919,7 +985,7 @@ fn load(path: &Path) -> Result<Project, String> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let files = load_siblings(parent, &stem);
+        let files = load_referenced_modules(parent, &src, &stem);
         if files.is_empty() {
             Ok(Project::File(src))
         } else {
@@ -927,6 +993,10 @@ fn load(path: &Path) -> Result<Project, String> {
         }
     }
 }
+
+// ============================================================================
+//  MANIFEST PARSING (korr.toml -> Cargo.toml) — zero-dep TOML subset
+// ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KorrManifest {
@@ -1085,6 +1155,8 @@ fn upsert_dep(deps: &mut Vec<ManifestDep>, name: &str, spec: String) {
     }
 }
 
+// Joins multi-line `{ ... }` and `[ ... ]` dep specs onto one logical line
+// so the rest of the parser can stay blissfully line-oriented.
 fn join_logical_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut buf = String::new();
@@ -1310,6 +1382,8 @@ fn quote_toml(s: &str) -> String {
     format!("\"{}\"", escape_toml_str(s))
 }
 
+// Resolves relative `path = "..."` deps against `korr.toml`'s directory so
+// the generated Cargo.toml in `target/korr-out/` doesn't lose its bearings.
 fn resolve_dep_path(manifest_dir: &Path, raw: &str) -> String {
     let p = Path::new(raw);
     let joined = if p.is_absolute() {
@@ -1345,6 +1419,8 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+// Emits the generated `Cargo.toml` with an empty `[workspace]` table so Cargo
+// never walks up and tries to adopt the user's outer workspace.
 fn cargo_toml(
     name: &str,
     version: &str,
@@ -1366,6 +1442,10 @@ fn cargo_toml(
     out.push_str("\n[profile.dev]\nincremental = true\n\n[profile.release]\nlto = true\ncodegen-units = 1\nincremental = false\n\n[workspace]\n");
     out
 }
+
+// ============================================================================
+//  UNIT TESTS — manifest parsing & cache key sanity checks
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
