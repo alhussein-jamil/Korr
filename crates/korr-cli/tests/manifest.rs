@@ -201,3 +201,164 @@ fn new_and_init_create_korr_toml_with_deps_section() {
 
     let _ = fs::remove_dir_all(&parent);
 }
+
+#[test]
+fn add_update_and_remove_deps_in_korr_toml() {
+    let dir = scratch("manifest-add-remove");
+
+    // 1. Creates korr.toml when missing and adds path dep.
+    let add_mylib = korr()
+        .current_dir(&dir)
+        .args(["add", "mylib", "--path", "./mylib"])
+        .output()
+        .expect("korr add mylib");
+    assert!(
+        add_mylib.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_mylib.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&add_mylib.stdout),
+        "added mylib to korr.toml\n"
+    );
+
+    // 2. Adds versioned dep with features without clobbering [package] or mylib.
+    let add_serde = korr()
+        .current_dir(&dir)
+        .args(["add", "serde", "--version", "1.0", "--features", "derive"])
+        .output()
+        .expect("korr add serde");
+    assert!(
+        add_serde.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_serde.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&add_serde.stdout),
+        "added serde to korr.toml\n"
+    );
+
+    // 3. Idempotent update of existing dep preserves position and other entries.
+    let update_serde = korr()
+        .current_dir(&dir)
+        .args([
+            "add",
+            "serde",
+            "--version",
+            "1.0.210",
+            "--features",
+            "derive,std",
+        ])
+        .output()
+        .expect("korr add serde update");
+    assert!(
+        update_serde.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update_serde.stderr)
+    );
+
+    let toml_after_update = fs::read_to_string(dir.join("korr.toml")).expect("read korr.toml");
+    assert!(
+        toml_after_update.contains("[package]\nname = "),
+        "{toml_after_update}"
+    );
+    assert!(
+        toml_after_update.contains("mylib = { path = \"./mylib\" }\n"),
+        "{toml_after_update}"
+    );
+    assert!(
+        toml_after_update
+            .contains("serde = { version = \"1.0.210\", features = [\"derive\", \"std\"] }\n"),
+        "{toml_after_update}"
+    );
+    assert_eq!(toml_after_update.matches("serde = ").count(), 1);
+
+    // 4. Positional version shorthand `korr add foo 1.0`.
+    let add_foo = korr()
+        .current_dir(&dir)
+        .args(["add", "foo", "1.0"])
+        .output()
+        .expect("korr add foo");
+    assert!(add_foo.status.success());
+
+    // 5. Remove existing dep.
+    let rm_serde = korr()
+        .current_dir(&dir)
+        .args(["remove", "serde"])
+        .output()
+        .expect("korr remove serde");
+    assert!(
+        rm_serde.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm_serde.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rm_serde.stdout),
+        "removed serde from korr.toml\n"
+    );
+    let toml_after_rm = fs::read_to_string(dir.join("korr.toml")).expect("read korr.toml");
+    assert!(!toml_after_rm.contains("serde"), "{toml_after_rm}");
+    assert!(
+        toml_after_rm.contains("mylib = { path = \"./mylib\" }\n"),
+        "{toml_after_rm}"
+    );
+    assert!(toml_after_rm.contains("foo = \"1.0\"\n"), "{toml_after_rm}");
+
+    // 6. Removing missing dep exits with code 1.
+    let rm_missing = korr()
+        .current_dir(&dir)
+        .args(["remove", "serde"])
+        .output()
+        .expect("korr remove missing");
+    assert_eq!(rm_missing.status.code(), Some(1));
+
+    // 7. Help mentions add and remove.
+    let help = korr().arg("--help").output().expect("korr --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("add <crate>"));
+    assert!(help_text.contains("remove <crate>"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_mod_directory_net_mod_kr_checks_and_runs() {
+    let dir = scratch("nested-net-mod");
+    let cache = scratch("nested-net-cache");
+    fs::create_dir_all(dir.join("net")).expect("create net dir");
+    fs::write(
+        dir.join("main.kr"),
+        "mod net\n\nfn main()\n  print(net::port())\n",
+    )
+    .expect("write main.kr");
+    fs::write(dir.join("net/mod.kr"), "pub fn port() int\n  8080\n").expect("write net/mod.kr");
+
+    let chk = korr().arg("check").arg(&dir).output().expect("korr check");
+    assert!(
+        chk.status.success(),
+        "check failed: {} {}",
+        String::from_utf8_lossy(&chk.stdout),
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&chk.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    let run = korr()
+        .env("XDG_CACHE_HOME", &cache)
+        .arg("run")
+        .arg(&dir)
+        .output()
+        .expect("korr run");
+    assert!(
+        run.status.success(),
+        "run failed: {} {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8080\n");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+}

@@ -62,6 +62,8 @@ usage: korr <command> [args]
 Commands:
   new <name>                 Create a new Korr project
   init                       Initialize a Korr project in the current directory
+  add <crate> [options]      Add or update a dependency in korr.toml
+  remove <crate>             Remove a dependency from korr.toml
   check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
   test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
@@ -99,6 +101,8 @@ fn main() {
             }
         },
         "init" => init_project(Path::new(".")),
+        "add" => add_cmd(args),
+        "remove" => remove_cmd(args),
         "check" => {
             let path = opt_path(args.next());
             if path == Path::new("-") {
@@ -200,6 +204,327 @@ fn fmt_cmd(args: impl Iterator<Item = String>) -> i32 {
     }
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     fmt_path(&path, check)
+}
+
+fn add_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut crate_name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut features: Vec<String> = Vec::new();
+    let mut iter = args.peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--help" || arg == "-h" {
+            println!(
+                "usage: korr add <crate> [--path <dir>] [--version <ver>] [--features <f1,f2>]"
+            );
+            return 0;
+        } else if let Some(val) = arg.strip_prefix("--path=") {
+            path = Some(val.to_string());
+        } else if arg == "--path" {
+            let Some(val) = iter.next() else {
+                eprintln!("missing value for --path");
+                return 2;
+            };
+            path = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--version=") {
+            version = Some(val.to_string());
+        } else if arg == "--version" || arg == "-v" {
+            let Some(val) = iter.next() else {
+                eprintln!("missing value for --version");
+                return 2;
+            };
+            version = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--features=") {
+            push_features(&mut features, val);
+        } else if arg == "--features" || arg == "-F" {
+            let Some(val) = iter.next() else {
+                eprintln!("missing value for --features");
+                return 2;
+            };
+            push_features(&mut features, &val);
+        } else if arg.starts_with('-') {
+            eprintln!("unknown option: {arg}");
+            return 2;
+        } else if crate_name.is_none() {
+            crate_name = Some(arg);
+        } else if version.is_none() {
+            version = Some(arg);
+        } else {
+            eprintln!("unexpected argument: {arg}");
+            return 2;
+        }
+    }
+    let Some(name) = crate_name else {
+        eprintln!("usage: korr add <crate> [--path <dir>] [--version <ver>] [--features <f1,f2>]");
+        return 2;
+    };
+    if !is_valid_dep_key(&name) {
+        eprintln!("invalid crate name: {name}");
+        return 2;
+    }
+    let spec = format_added_dep_spec(version.as_deref(), path.as_deref(), &features);
+    add_dep_to_manifest(Path::new("korr.toml"), &name, &spec)
+}
+
+fn remove_cmd(args: impl Iterator<Item = String>) -> i32 {
+    let mut crate_name: Option<String> = None;
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            println!("usage: korr remove <crate>");
+            return 0;
+        } else if arg.starts_with('-') {
+            eprintln!("unknown option: {arg}");
+            return 2;
+        } else if crate_name.is_none() {
+            crate_name = Some(arg);
+        } else {
+            eprintln!("unexpected argument: {arg}");
+            return 2;
+        }
+    }
+    let Some(name) = crate_name else {
+        eprintln!("usage: korr remove <crate>");
+        return 2;
+    };
+    remove_dep_from_manifest(Path::new("korr.toml"), &name)
+}
+
+fn push_features(out: &mut Vec<String>, raw: &str) {
+    for feat in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|existing| existing == feat) {
+            out.push(feat.to_string());
+        }
+    }
+}
+
+fn is_valid_dep_key(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn format_added_dep_spec(version: Option<&str>, path: Option<&str>, features: &[String]) -> String {
+    let version = if version.is_none() && path.is_none() {
+        Some("*")
+    } else {
+        version
+    };
+    if let (Some(ver), None, true) = (version, path, features.is_empty()) {
+        return quote_toml(ver);
+    }
+    let mut parts = Vec::new();
+    if let Some(ver) = version {
+        parts.push(format!("version = {}", quote_toml(ver)));
+    }
+    if let Some(dir) = path {
+        parts.push(format!("path = {}", quote_toml(dir)));
+    }
+    if !features.is_empty() {
+        let items: Vec<String> = features.iter().map(|f| quote_toml(f)).collect();
+        parts.push(format!("features = [{}]", items.join(", ")));
+    }
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn add_dep_to_manifest(manifest_path: &Path, name: &str, spec: &str) -> i32 {
+    let text = if manifest_path.is_file() {
+        match fs::read_to_string(manifest_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {e}", manifest_path.display());
+                return 1;
+            }
+        }
+    } else {
+        let dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let pkg = sanitize_pkg(
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("korr_app"),
+        );
+        format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n\n[deps]\n")
+    };
+    let updated = upsert_manifest_dep(&text, name, spec);
+    if let Err(e) = fs::write(manifest_path, updated) {
+        eprintln!("cannot write {}: {e}", manifest_path.display());
+        return 1;
+    }
+    println!("added {name} to korr.toml");
+    0
+}
+
+fn remove_dep_from_manifest(manifest_path: &Path, name: &str) -> i32 {
+    if !manifest_path.is_file() {
+        eprintln!("korr.toml not found");
+        return 1;
+    }
+    let text = match fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", manifest_path.display());
+            return 1;
+        }
+    };
+    let Some(updated) = remove_manifest_dep(&text, name) else {
+        eprintln!("{name} not found in korr.toml");
+        return 1;
+    };
+    if let Err(e) = fs::write(manifest_path, updated) {
+        eprintln!("cannot write {}: {e}", manifest_path.display());
+        return 1;
+    }
+    println!("removed {name} from korr.toml");
+    0
+}
+
+fn upsert_manifest_dep(text: &str, name: &str, spec: &str) -> String {
+    let entry = format!("{name} = {spec}");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_deps = false;
+    let mut in_target_subtable = false;
+    let mut saw_deps = false;
+    let mut replaced = false;
+    let mut skip_depth: i32 = 0;
+    let mut entry_depth: i32 = 0;
+    let mut insert_at: Option<usize> = None;
+
+    for raw in text.lines() {
+        let stripped = strip_toml_comment(raw).trim();
+        if skip_depth > 0 {
+            skip_depth = (skip_depth + bracket_delta(stripped)).max(0);
+            continue;
+        }
+        if entry_depth == 0 && stripped.starts_with('[') && stripped.ends_with(']') {
+            let header = stripped[1..stripped.len() - 1].trim();
+            let is_deps = header == "deps" || header == "dependencies";
+            let is_target_sub = header
+                .strip_prefix("deps.")
+                .or_else(|| header.strip_prefix("dependencies."))
+                .is_some_and(|sub| sub.trim() == name);
+            if is_target_sub {
+                in_deps = false;
+                in_target_subtable = true;
+                continue;
+            }
+            in_target_subtable = false;
+            in_deps = is_deps;
+            out_lines.push(raw.to_string());
+            if is_deps && !saw_deps {
+                saw_deps = true;
+                insert_at = Some(out_lines.len());
+            }
+            continue;
+        }
+        if in_target_subtable {
+            continue;
+        }
+        if in_deps && entry_depth == 0 {
+            if let Some((k, _)) = split_kv(stripped) {
+                if k == name {
+                    if !replaced {
+                        out_lines.push(entry.clone());
+                        replaced = true;
+                    }
+                    skip_depth = bracket_delta(stripped).max(0);
+                    insert_at = Some(out_lines.len());
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw.to_string());
+        if in_deps {
+            entry_depth = (entry_depth + bracket_delta(stripped)).max(0);
+            if !stripped.is_empty() {
+                insert_at = Some(out_lines.len());
+            }
+        }
+    }
+
+    if replaced {
+        let mut res = out_lines.join("\n");
+        if !res.is_empty() {
+            res.push('\n');
+        }
+        return res;
+    }
+
+    if let Some(idx) = insert_at {
+        out_lines.insert(idx, entry);
+        let mut res = out_lines.join("\n");
+        res.push('\n');
+        res
+    } else {
+        let mut res = out_lines.join("\n");
+        if !res.is_empty() {
+            res.push('\n');
+        }
+        if !res.is_empty() && !res.ends_with("\n\n") {
+            res.push('\n');
+        }
+        res.push_str("[deps]\n");
+        res.push_str(&entry);
+        res.push('\n');
+        res
+    }
+}
+
+fn remove_manifest_dep(text: &str, name: &str) -> Option<String> {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_deps = false;
+    let mut in_target_subtable = false;
+    let mut skip_depth: i32 = 0;
+    let mut entry_depth: i32 = 0;
+    let mut removed = false;
+
+    for raw in text.lines() {
+        let stripped = strip_toml_comment(raw).trim();
+        if skip_depth > 0 {
+            skip_depth = (skip_depth + bracket_delta(stripped)).max(0);
+            continue;
+        }
+        if entry_depth == 0 && stripped.starts_with('[') && stripped.ends_with(']') {
+            let header = stripped[1..stripped.len() - 1].trim();
+            in_deps = header == "deps" || header == "dependencies";
+            let is_target_sub = header
+                .strip_prefix("deps.")
+                .or_else(|| header.strip_prefix("dependencies."))
+                .is_some_and(|sub| sub.trim() == name);
+            if is_target_sub {
+                in_target_subtable = true;
+                removed = true;
+                continue;
+            }
+            in_target_subtable = false;
+            out_lines.push(raw.to_string());
+            continue;
+        }
+        if in_target_subtable {
+            continue;
+        }
+        if in_deps && entry_depth == 0 {
+            if let Some((k, _)) = split_kv(stripped) {
+                if k == name {
+                    removed = true;
+                    skip_depth = bracket_delta(stripped).max(0);
+                    continue;
+                }
+            }
+        }
+        if in_deps {
+            entry_depth = (entry_depth + bracket_delta(stripped)).max(0);
+        }
+        out_lines.push(raw.to_string());
+    }
+
+    if !removed {
+        return None;
+    }
+    let mut res = out_lines.join("\n");
+    if text.ends_with('\n') || !res.is_empty() {
+        res.push('\n');
+    }
+    Some(res)
 }
 
 // ============================================================================
@@ -680,18 +1005,73 @@ fn rustc_json(stdout: &str, src: &Path) -> String {
         };
         let msg = json_str(line, "message").unwrap_or_else(|| "rustc error".into());
         let rs = fs::read_to_string(src.join(&file)).unwrap_or_default();
-        let (kl, kc) = korr_compiler::span_before(&rs, line_no).unwrap_or((line_no, 1));
+        let (kr_file, kl, kc) = map_rust_span(&rs, line_no);
         if n > 0 {
             body.push(',');
         }
         n += 1;
-        body.push_str(&format!(
-            "{{\"code\":\"E_RUST\",\"line\":{kl},\"col\":{kc},\"message\":\"{}\"}}",
-            escape_json(&msg)
-        ));
+        if let Some(f) = kr_file {
+            body.push_str(&format!(
+                "{{\"code\":\"E_RUST\",\"file\":\"{}\",\"line\":{kl},\"col\":{kc},\"message\":\"{}\"}}",
+                escape_json(&f),
+                escape_json(&msg)
+            ));
+        } else {
+            body.push_str(&format!(
+                "{{\"code\":\"E_RUST\",\"line\":{kl},\"col\":{kc},\"message\":\"{}\"}}",
+                escape_json(&msg)
+            ));
+        }
     }
     body.push_str("]}");
     body
+}
+
+fn map_rust_span(rs: &str, line_no: u32) -> (Option<String>, u32, u32) {
+    let lines: Vec<&str> = rs.lines().collect();
+    let start = (line_no as usize).min(lines.len());
+    for raw in lines[..start].iter().rev() {
+        if let Some(rest) = raw.trim().strip_prefix("// korr:") {
+            if let Some(mapped) = parse_korr_marker(rest.trim()) {
+                return mapped;
+            }
+        }
+    }
+    if let Some((kl, kc)) = korr_compiler::span_before(rs, line_no) {
+        return (None, kl, kc);
+    }
+    (None, line_no, 1)
+}
+
+fn parse_korr_marker(rest: &str) -> Option<(Option<String>, u32, u32)> {
+    let parts: Vec<&str> = rest.split(':').collect();
+    match parts.as_slice() {
+        [l, c] => {
+            if let (Ok(line), Ok(col)) = (l.parse::<u32>(), c.parse::<u32>()) {
+                return Some((None, line, col));
+            }
+            if !l.is_empty() {
+                if let Ok(line) = c.parse::<u32>() {
+                    return Some((Some(l.to_string()), line, 1));
+                }
+            }
+            None
+        }
+        [prefix @ .., l, c] if !prefix.is_empty() => {
+            let file = prefix.join(":");
+            if file.is_empty() {
+                return None;
+            }
+            if let (Ok(line), Ok(col)) = (l.parse::<u32>(), c.parse::<u32>()) {
+                return Some((Some(file), line, col));
+            }
+            if let Ok(line) = c.parse::<u32>() {
+                return Some((Some(format!("{file}:{l}")), line, 1));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn json_str(line: &str, key: &str) -> Option<String> {
@@ -955,16 +1335,29 @@ fn referenced_mod_names(src: &str) -> Vec<String> {
 fn load_referenced_modules(dir: &Path, entry_src: &str, skip_stem: &str) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     seen.insert(skip_stem.to_string());
-    let mut queue = referenced_mod_names(entry_src);
+    let mut queue: Vec<(PathBuf, String, String)> = referenced_mod_names(entry_src)
+        .into_iter()
+        .map(|name| (dir.to_path_buf(), String::new(), name))
+        .collect();
     let mut files = Vec::new();
-    while let Some(name) = queue.pop() {
-        if !seen.insert(name.clone()) {
+    while let Some((mod_dir, prefix, name)) = queue.pop() {
+        let key = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if !seen.insert(key.clone()) {
             continue;
         }
-        let path = dir.join(format!("{name}.kr"));
-        if let Ok(src) = fs::read_to_string(&path) {
-            queue.extend(referenced_mod_names(&src));
-            files.push((name, src));
+        let file_path = mod_dir.join(format!("{name}.kr"));
+        let mod_path = mod_dir.join(&name).join("mod.kr");
+        let src = fs::read_to_string(&file_path).or_else(|_| fs::read_to_string(&mod_path));
+        if let Ok(src) = src {
+            let child_dir = mod_dir.join(&name);
+            for child in referenced_mod_names(&src) {
+                queue.push((child_dir.clone(), key.clone(), child));
+            }
+            files.push((key, src));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1511,5 +1904,58 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
             path_hash(dir, Some("[deps]\na = \"1\"\n")),
             path_hash(dir, Some("[deps]\na = \"2\"\n"))
         );
+    }
+
+    #[test]
+    fn loads_nested_mod_directories_and_flat_siblings() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("korr-nested-mod-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join("net/sub")).expect("mkdir net/sub");
+        fs::write(dir.join("helper.kr"), "pub fn h() int\n  1\n").expect("write helper");
+        fs::write(
+            dir.join("net/mod.kr"),
+            "pub mod tcp\npub mod sub\npub fn up() int\n  2\n",
+        )
+        .expect("write net/mod.kr");
+        fs::write(dir.join("net/tcp.kr"), "pub fn ping() int\n  3\n").expect("write net/tcp.kr");
+        fs::write(dir.join("net/sub/mod.kr"), "pub fn deep() int\n  4\n")
+            .expect("write net/sub/mod.kr");
+
+        let entry = "mod helper\nmod net\nfn main()\n  print(helper::h())\n";
+        let loaded = load_referenced_modules(&dir, entry, "main");
+        let keys: Vec<&str> = loaded.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["helper", "net", "net/sub", "net/tcp"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rustc_json_maps_korr_file_and_line_markers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("korr-erust-map-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::write(
+            dir.join("src/main.rs"),
+            "fn ok() {}\n// korr:main.kr:12\nfn broken() { let x: i32 = \"bad\"; }\n// korr:8:4\nfn also_broken() { let y: i32 = \"bad\"; }\n",
+        )
+        .expect("write main.rs");
+
+        let cargo_out = concat!(
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":3}]}}\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"plain error\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":5}]}}\n"
+        );
+        let mapped = rustc_json(cargo_out, &dir);
+        assert_eq!(
+            mapped,
+            "{\"errors\":[{\"code\":\"E_RUST\",\"file\":\"main.kr\",\"line\":12,\"col\":1,\"message\":\"mismatched types\"},{\"code\":\"E_RUST\",\"line\":8,\"col\":4,\"message\":\"plain error\"}]}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
