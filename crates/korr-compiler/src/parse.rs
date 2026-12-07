@@ -4,8 +4,16 @@ use crate::ast::*;
 use crate::diag::Diag;
 use crate::lex::{lex, span_of, Kind, Tok, TplPart};
 
+// ============================================================================
+//  PARSER STATE & ENTRY POINT — cursor, nesting guard, and lex handoff
+// ============================================================================
+
+// Hard ceiling on recursive nesting so pathological `((((...` input fails
+// gracefully instead of blowing the Rust call stack.
 const MAX_NEST: u32 = 64;
 
+// Single-pass parser state. Errors are sticky: once `errors` is non-empty, most
+// parse routines bail out with dummy AST nodes instead of cascading garbage.
 struct P {
     toks: Vec<Tok>,
     i: usize,
@@ -46,7 +54,12 @@ pub(crate) fn parse(src: &str) -> Parsed {
     }
 }
 
+// ============================================================================
+//  TOKEN STREAM & ERROR RECOVERY — peeking, bumping, and >> splitting
+// ============================================================================
+
 impl P {
+    // Clamps to the final token (always `Eof`) so callers never have to check bounds.
     fn cur(&self) -> &Tok {
         &self.toks[self.i.min(self.toks.len() - 1)]
     }
@@ -66,6 +79,7 @@ impl P {
     }
 
     fn bump(&mut self) -> Tok {
+        // Consume the synthetic `>` left behind by `split_shr` before advancing `self.i`.
         if self.pending_gt {
             self.pending_gt = false;
             let t = self.cur();
@@ -83,6 +97,8 @@ impl P {
         t
     }
 
+    // Nested generics like `Vec<Option<i32>>` lex as `Shr` (`>>`). Eat the whole
+    // `Shr` token and leave one virtual `>` queued for the outer type list.
     fn split_shr(&mut self) {
         if self.i + 1 < self.toks.len() {
             self.i += 1;
@@ -90,6 +106,7 @@ impl P {
         self.pending_gt = true;
     }
 
+    // First-error-wins: later noise from half-parsed constructs gets suppressed.
     fn err_here(&mut self, message: &str) {
         if self.errors.is_empty() {
             let t = self.cur();
@@ -138,6 +155,10 @@ impl P {
         Expr { id, span, kind }
     }
 
+    // ========================================================================
+    //  TOP-LEVEL ITEMS — modules, imports, constants, and attribute soup
+    // ========================================================================
+
     fn parse_items(&mut self) -> Vec<Item> {
         let mut items = Vec::new();
         while !matches!(self.kind(), Kind::Eof | Kind::Dedent) {
@@ -151,6 +172,8 @@ impl P {
     }
 
     fn parse_item(&mut self) -> Item {
+        // Attributes (`@test`, `@repr(C)`) and `pub` can appear in either order
+        // before the item keyword, so we check for attributes both before and after `pub`.
         let mut test = false;
         let mut repr_c = false;
         if matches!(self.kind(), Kind::AtTest) {
@@ -294,6 +317,7 @@ impl P {
             self.err_here("expected =");
         }
         let expr = self.parse_expr();
+        // Block-shaped expressions (`if`, `match`) already ate their trailing Dedent/Newline.
         if !matches!(expr.kind, ExprKind::If(_) | ExprKind::Match { .. }) {
             self.expect_nl();
         }
@@ -312,6 +336,10 @@ impl P {
             name_span,
         }
     }
+
+    // ========================================================================
+    //  FUNCTIONS, PARAMS & GENERICS — signatures, modes, and bounds
+    // ========================================================================
 
     fn parse_fn(
         &mut self,
@@ -334,6 +362,7 @@ impl P {
                 String::new()
             }
         };
+        // `extern "Rust"` blocks can bind qualified paths like `std::env::var` directly.
         if extern_item {
             while self.errors.is_empty() && matches!(self.kind(), Kind::ColonColon) {
                 self.bump();
@@ -363,6 +392,7 @@ impl P {
         } else {
             self.err_here("expected )");
         }
+        // Friendly nudge for Rust muscle memory (`fn foo() -> i32`).
         if matches!(self.kind(), Kind::Minus)
             && self
                 .toks
@@ -430,6 +460,7 @@ impl P {
         }
         let span = self.span();
         let name = self.expect_ident("expected parameter name");
+        // Function-typed params (`cb fn(i32) i32`) skip the explicit `r`/`w`/`own` mode.
         let mode = if matches!(self.kind(), Kind::KwFn) {
             Mode::Own
         } else {
@@ -543,6 +574,10 @@ impl P {
         g
     }
 
+    // ========================================================================
+    //  TYPES & PATHS — arrays, unions, fn types, and turbofish lookahead
+    // ========================================================================
+
     fn type_start(&self) -> bool {
         matches!(
             self.kind(),
@@ -550,6 +585,7 @@ impl P {
         )
     }
 
+    // `T!E` binds looser than primary types, so `(A | B)!E` and `[T; 4]!E` work naturally.
     fn parse_type(&mut self) -> Type {
         let primary = self.parse_primary_type();
         if matches!(self.kind(), Kind::Bang) {
@@ -616,6 +652,7 @@ impl P {
             let span = self.span();
             self.bump();
             let mut xs = vec![self.parse_type()];
+            // `(A | B | C)` is an anonymous union; `(A, B)` is a tuple; `(A)` unwraps.
             if matches!(self.kind(), Kind::Pipe) {
                 while matches!(self.kind(), Kind::Pipe) && self.errors.is_empty() {
                     self.bump();
@@ -727,6 +764,8 @@ impl P {
         Seg { name, tys, span }
     }
 
+    // Speculative parse for `foo<T>(...)` / `Foo<T> { ... }` in expression position.
+    // Without `::`, `(`, or `{` after `>`, `<` was actually a less-than comparison, so rewind!
     fn maybe_expr_args(&mut self) -> Vec<Type> {
         let save = self.i;
         let nerr = self.errors.len();
@@ -762,6 +801,10 @@ impl P {
         self.pop_nest();
         tys
     }
+
+    // ========================================================================
+    //  NOMINAL TYPES, TRAITS & EXTERN — structs, enums, impls, and FFI blocks
+    // ========================================================================
 
     fn parse_struct(&mut self, is_pub: bool, repr_c: bool) -> StructItem {
         let span = self.span();
@@ -990,6 +1033,10 @@ impl P {
         UseItem { path }
     }
 
+    // ========================================================================
+    //  STATEMENTS & CONTROL FLOW — offside blocks, bindings, loops, and select
+    // ========================================================================
+
     fn parse_block(&mut self) -> Block {
         if !self.push_nest() {
             return Block { stmts: vec![] };
@@ -1091,6 +1138,7 @@ impl P {
             }
             _ => {
                 let expr = self.parse_expr();
+                // Only valid lvalues (`x`, `a.b`, `v[i]`) can steal a trailing `=` / `+=` etc.
                 if let Some(op) = self.assign_op() {
                     if is_place(&expr) {
                         self.bump();
@@ -1145,6 +1193,7 @@ impl P {
         } else {
             let nspan = self.span();
             let name = self.expect_ident("expected name");
+            // Disambiguate `let x r = ...` (explicit mode) from `let x = ...` via 1-token lookahead.
             let mode = if let Kind::Ident(s) = self.kind() {
                 if Mode::parse(&s).is_some() && self.lookahead_eq() {
                     let m = Mode::parse(&s).unwrap();
@@ -1195,6 +1244,7 @@ impl P {
         let iter = self.parse_expr();
         self.expect_nl();
         let body = self.parse_block();
+        // Fast-path `for i in a..b` into a dedicated `For` node; everything else is `ForIn`.
         if let (
             Pat::Bind(name, at),
             ExprKind::Range {
@@ -1279,6 +1329,7 @@ impl P {
         }
     }
 
+    // Channel multiplexing: `val = ch.recv() => ...` or `timeout(ms) => ...`.
     fn parse_select(&mut self, span: Span) -> Stmt {
         if !self.push_nest() {
             return Stmt {
@@ -1359,6 +1410,10 @@ impl P {
             Block { stmts: vec![st] }
         }
     }
+
+    // ========================================================================
+    //  MATCH & PATTERNS — arms, guards, and variant destructuring
+    // ========================================================================
 
     fn parse_match(&mut self) -> Expr {
         let span = self.span();
@@ -1454,6 +1509,7 @@ impl P {
             Kind::Ident(s) => {
                 let name = s.clone();
                 let nspan = self.span();
+                // Capitalized bare idents (`None`, `Red`) are unit variants; lowercase are bindings.
                 let upper = name.chars().next().is_some_and(|c| c.is_uppercase());
                 self.bump();
                 if matches!(self.kind(), Kind::LParen) {
@@ -1496,6 +1552,12 @@ impl P {
             }
         }
     }
+
+    // ========================================================================
+    //  EXPRESSIONS & PRECEDENCE CLIMB — ranges down to postfix and primaries
+    // ========================================================================
+    // Precedence (lowest → highest):
+    //   range (`..`/`..=`) → `??` → `||` → `&&` → cmp → `^` → shift → add → mul → unary → postfix → primary
 
     fn parse_expr(&mut self) -> Expr {
         if !self.errors.is_empty() {
@@ -1710,6 +1772,8 @@ impl P {
                 return self.expr(self.span(), ExprKind::Int(0));
             }
             let span = self.span();
+            // `-9223372036854775808` overflows `i64` as a positive literal, so the lexer emits
+            // `Kind::IntMin` and we fold the `-` + `IntMin` pair directly into `i64::MIN`.
             if matches!(self.kind(), Kind::Minus) && matches!(self.next_kind(), Kind::IntMin) {
                 self.bump();
                 self.bump();
@@ -1868,6 +1932,7 @@ impl P {
                 self.expr(span, ExprKind::Int(n))
             }
             Kind::IntMin => {
+                // Un-negated `9223372036854775808` has no `i64` home.
                 self.err_here("bad integer");
                 self.bump();
                 self.expr(span, ExprKind::Int(0))
@@ -1982,6 +2047,7 @@ impl P {
             }
             Kind::Ident(_) | Kind::KwSelf => {
                 let path = self.parse_path(false);
+                // `Foo { x: 1 }` vs bare path; empty `{}` in expression position is a map literal.
                 if matches!(self.kind(), Kind::LBrace) {
                     if !self.push_nest() {
                         return self.expr(span, ExprKind::Int(0));
@@ -2118,6 +2184,10 @@ impl P {
         )
     }
 
+    // ========================================================================
+    //  LEXER / PARSER UTILITIES — indent expectations, diagnostics, and hole parsing
+    // ========================================================================
+
     fn expect_ident(&mut self, msg: &str) -> String {
         self.expect_name(msg)
     }
@@ -2205,6 +2275,12 @@ impl P {
     }
 }
 
+// ============================================================================
+//  STRING INTERPOLATION & AST ID RENUMBERING — hole parsing and monotonic IDs
+// ============================================================================
+
+// Re-lexes and parses `{expr}` inside a template string, then renumbers its
+// fresh AST IDs into the caller's ID sequence so typechecker maps don't collide.
 fn parse_hole(src: &str, ids: &mut u32) -> Option<Expr> {
     let src = src.trim();
     if src.is_empty() {
@@ -2320,6 +2396,8 @@ fn renumber_expr(e: &mut Expr, ids: &mut u32) {
     }
 }
 
+// Called after module expansion splices external files into the AST so every
+// expression across the whole program has a unique, deterministic ID.
 pub(crate) fn renumber_items(items: &mut [Item]) {
     let mut ids = 1u32;
     renumber_item_list(items, &mut ids);

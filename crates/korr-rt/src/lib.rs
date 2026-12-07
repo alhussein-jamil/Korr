@@ -2,12 +2,18 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// ============================================================================
+//  FFI TYPES & ASSERT STATE — C-layout headers and the global test-failure latch
+// ============================================================================
+
+/// Heap-allocated Korr string header (`ptr` + byte `len`). Leaked for the process lifetime.
 #[repr(C)]
 pub struct KStr {
     pub ptr: *mut u8,
     pub len: usize,
 }
 
+/// Heap-allocated Korr vector header (`ptr`, `len`, `cap`, and element stride in bytes).
 #[repr(C)]
 pub struct KVec {
     pub ptr: *mut u8,
@@ -16,6 +22,7 @@ pub struct KVec {
     pub elem: usize,
 }
 
+// Sticky flag flipped by `korr_assert(0)` so JIT/VM tests can report failure without aborting.
 static ASSERT_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn reset_assert() {
@@ -26,6 +33,12 @@ pub fn assert_failed() -> bool {
     ASSERT_FAILED.load(Ordering::Relaxed)
 }
 
+// ============================================================================
+//  STRINGS (KStr) — process-leaked byte buffers with defensive UTF-8 / raw-byte ops
+// ============================================================================
+
+// Hand ownership of both the byte buffer and the `KStr` header to the process heap.
+// No GC, no refcounts — test runs are short-lived and the OS cleans up on exit.
 fn leak_kstr(mut bytes: Vec<u8>) -> *mut KStr {
     let ptr = bytes.as_mut_ptr();
     let len = bytes.len();
@@ -37,6 +50,8 @@ fn leak_kstr(mut bytes: Vec<u8>) -> *mut KStr {
 /// `s` must be non-null. A null data pointer, a zero length, or a length that
 /// cannot form a slice yields an empty view and is not read.
 unsafe fn kstr_bytes<'a>(s: *const KStr) -> &'a [u8] {
+    // SAFETY: `s` is non-null per caller contract; null `ptr`, zero `len`, or >isize::MAX
+    // short-circuit to `&[]` before `from_raw_parts` ever touches memory.
     let s = unsafe { &*s };
     if s.ptr.is_null() || s.len == 0 || s.len > isize::MAX as usize {
         &[]
@@ -61,6 +76,7 @@ pub unsafe extern "C" fn korr_str_new(ptr: *const u8, len: i64) -> *mut KStr {
     if bytes.try_reserve_exact(n).is_err() || bytes.capacity() < n {
         return std::ptr::null_mut();
     }
+    // SAFETY: `try_reserve_exact` succeeded for `n` bytes and `ptr` is non-null/readable for `n`.
     unsafe {
         std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), n);
         bytes.set_len(n);
@@ -107,6 +123,8 @@ fn kstr_from_bytes(bytes: &[u8]) -> *mut KStr {
     leak_kstr(buf)
 }
 
+// Fast path on valid UTF-8 so Unicode whitespace/case rules work as expected;
+// if someone feeds us raw binary bytes, fall back to ASCII/byte semantics instead of panicking.
 fn utf8_pair<'a>(hay: &'a [u8], needle: &'a [u8]) -> Option<(&'a str, &'a str)> {
     Some((
         std::str::from_utf8(hay).ok()?,
@@ -249,6 +267,10 @@ pub unsafe extern "C" fn korr_str_to_lower(s: *const KStr) -> *mut KStr {
     unsafe { map_case(kstr_view(s), false) }
 }
 
+// ============================================================================
+//  VECTORS (KVec) — 8-byte-slot growable arrays with paranoia-grade bounds checks
+// ============================================================================
+
 #[no_mangle]
 pub extern "C" fn korr_vec_new(elem: i64) -> *mut KVec {
     Box::into_raw(Box::new(KVec {
@@ -259,6 +281,8 @@ pub extern "C" fn korr_vec_new(elem: i64) -> *mut KVec {
     }))
 }
 
+// Reconstruct a `Vec<i64>` only if the raw header passes alignment, bounds, and
+// `isize::MAX` byte-size sanity checks. Garbage headers get treated as empty.
 fn vec_i64_parts(ptr: *mut u8, len: usize, cap: usize) -> Option<(*mut i64, usize, usize)> {
     if ptr.is_null() || len > cap || ptr.align_offset(std::mem::align_of::<i64>()) != 0 {
         return None;
@@ -311,6 +335,8 @@ pub unsafe extern "C" fn korr_vec_push_i64(v: *mut KVec, x: i64) {
     if v.is_null() {
         return;
     }
+    // SAFETY: `v` is non-null; `vec_i64_parts` already verified alignment, len <= cap, and size.
+    // `mem::forget(buf)` hands the buffer back to `KVec` instead of freeing it on return.
     unsafe {
         let vec = &mut *v;
         let mut buf = match vec_i64_parts(vec.ptr, vec.len, vec.cap) {
@@ -376,6 +402,8 @@ pub unsafe extern "C" fn korr_vec_pop_i64(v: *mut KVec) -> i64 {
     if v.is_null() {
         return 0;
     }
+    // SAFETY: `v` is non-null and we validate ptr, alignment, len <= cap, and byte size
+    // before reading `vec.ptr.add(len - 1)`.
     unsafe {
         let vec = &mut *v;
         if vec.ptr.is_null() || vec.len == 0 || vec.len > vec.cap {
@@ -396,6 +424,10 @@ pub unsafe extern "C" fn korr_vec_pop_i64(v: *mut KVec) -> i64 {
         val
     }
 }
+
+// ============================================================================
+//  ASSERT, PRINT & ARENA ALLOC — minimal host hooks and zeroed bump-style leaks
+// ============================================================================
 
 #[no_mangle]
 pub extern "C" fn korr_assert(cond: i64) {
@@ -436,6 +468,8 @@ pub extern "C" fn korr_alloc(size: i64) -> *mut u8 {
     if buf.try_reserve_exact(size).is_err() || buf.capacity() < size {
         return std::ptr::null_mut();
     }
+    // SAFETY: `try_reserve_exact` succeeded for `size` bytes, so zero-initializing and
+    // leaking `buf` hands the JIT a clean, zeroed `size`-byte slab.
     unsafe {
         std::ptr::write_bytes(buf.as_mut_ptr(), 0, size);
         buf.set_len(size);
@@ -445,11 +479,17 @@ pub extern "C" fn korr_alloc(size: i64) -> *mut u8 {
     ptr
 }
 
+// ============================================================================
+//  HASH MAPS (KMap) — boxed Rust HashMaps behind an opaque i64/String tag
+// ============================================================================
+
+/// Backing map variant selected once at `korr_map_new` time; mismatched ops are silent no-ops.
 enum KMapKind {
     I64(std::collections::HashMap<i64, i64>),
     Str(std::collections::HashMap<String, i64>),
 }
 
+/// Opaque handle to a heap-leaked `HashMap` passed as an `i64` pointer in JIT code.
 pub struct KMap {
     kind: KMapKind,
 }
@@ -601,6 +641,10 @@ pub unsafe extern "C" fn korr_map_len(m: *const KMap) -> i64 {
     };
     i64::try_from(n).unwrap_or(i64::MAX)
 }
+
+// ============================================================================
+//  TESTS — torturing every null pointer, misaligned buffer, and bad UTF-8 edge case
+// ============================================================================
 
 #[cfg(test)]
 mod tests {

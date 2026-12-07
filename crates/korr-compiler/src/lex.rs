@@ -3,6 +3,10 @@
 use crate::ast::Span;
 use crate::diag::Diag;
 
+// ============================================================================
+//  TOKENS — every atom the parser can chew on, layout tokens included
+// ============================================================================
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
     Ident(String),
@@ -15,6 +19,7 @@ pub(crate) enum Kind {
     Template(Vec<TplPart>),
     AtTest,
     AtRepr,
+    // Layout tokens synthesized from indentation changes — Python-style, no tabs allowed.
     Indent,
     Dedent,
     Newline,
@@ -105,16 +110,23 @@ pub(crate) struct Tok {
     pub width: u32,
 }
 
+// One indentation-bearing logical line. Physical lines inside `()`, `{}`, or `[]`
+// get folded into the same `Logical` before we emit Indent/Dedent/Newline.
 struct Logical {
     indent: usize,
     line: u32,
     toks: Vec<Tok>,
 }
 
+// ============================================================================
+//  DRIVER & LAYOUT PASS — physical lines -> logical lines -> Indent/Dedent
+// ============================================================================
+
 pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
     let b = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1u32;
+    // Bracket nesting depth: while > 0, newlines and leading spaces are just air.
     let mut depth = 0i32;
     let mut logicals: Vec<Logical> = Vec::new();
     let mut cur: Option<Logical> = None;
@@ -129,6 +141,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                 i += 1;
                 col += 1;
             }
+            // Hard stance on tabs: life is too short for mixed-width indentation bugs.
             if i < b.len() && b[i] == b'\t' {
                 return Err(Diag {
                     code: "E_PARSE",
@@ -142,6 +155,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
             if i >= b.len() {
                 break;
             }
+            // Blank lines and comment-only lines don't participate in indentation diffs.
             if b[i] == b'\n' {
                 i += 1;
                 line += 1;
@@ -174,6 +188,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
                 logicals.push(cur.take().unwrap());
             }
         } else {
+            // Inside `()`, `{}`, or `[]`: keep feeding tokens into the active logical line.
             let mut col = 1u32;
             while i < b.len() && b[i] == b' ' {
                 i += 1;
@@ -211,6 +226,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
         logicals.push(last);
     }
 
+    // Walk logical lines and turn indentation deltas into explicit Indent/Dedent tokens.
     let mut out = Vec::new();
     let mut stack = vec![0usize];
     for logical in logicals {
@@ -254,6 +270,7 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
             width: 0,
         });
     }
+    // Flush any open blocks at EOF so the parser doesn't have to guess.
     while stack.len() > 1 {
         stack.pop();
         let line = out.last().map(|t| t.line).unwrap_or(1);
@@ -273,6 +290,10 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
     });
     Ok(out)
 }
+
+// ============================================================================
+//  TOKEN SCANNING — single-line loop and per-token dispatch
+// ============================================================================
 
 fn scan_line(
     b: &[u8],
@@ -307,6 +328,9 @@ fn scan_line(
     Ok(())
 }
 
+// Longest-match muncher for a single non-whitespace token.
+// Updates `depth` on `(`, `)`, `{`, `}`, `[`, `]` so the outer loop knows
+// whether newlines are significant.
 fn lex_one(
     b: &[u8],
     i: &mut usize,
@@ -325,6 +349,8 @@ fn lex_one(
             *i += 1;
             *col += 1;
         }
+        // Only treat `.` as a decimal point if a digit follows — otherwise `1..10`
+        // or `1.abs()` would get eaten as a broken float.
         if *i < b.len() && b[*i] == b'.' && *i + 1 < b.len() && b[*i + 1].is_ascii_digit() {
             *i += 1;
             *col += 1;
@@ -349,6 +375,8 @@ fn lex_one(
             });
         }
         let text = std::str::from_utf8(&b[begin..*i]).unwrap();
+        // Classic two's-complement corner case: `9223372036854775808` overflows `i64`,
+        // so stash it as `IntMin` and let the parser bless `-IntMin` into `i64::MIN`.
         if text == "9223372036854775808" {
             return Ok(Tok {
                 kind: Kind::IntMin,
@@ -523,6 +551,7 @@ fn lex_one(
                 *col += 1;
                 Kind::AndAnd
             } else {
+                // Rust muscle memory strikes again — nudge the user gently.
                 return Err(Diag {
                     code: "E_PARSE",
                     line: *line,
@@ -619,6 +648,13 @@ fn lex_one(
     })
 }
 
+// ============================================================================
+//  STRINGS & INTERPOLATION — literal strings, `{{`/`}}` escapes, and `{expr}`
+// ============================================================================
+
+// Tracks an open `{...}` interpolation hole inside a string literal.
+// If the string ends before the hole closes, we rewind to `resume_i` and
+// treat the `{` as a plain character (or fail cleanly on the real string end).
 struct Hole {
     text: String,
     depth: u32,
@@ -754,6 +790,7 @@ fn lex_string(
             *col += 1;
             continue;
         }
+        // Escaped braces `{{` and `}}` flatten to a single literal brace.
         if ch == '{' && *i + 1 < b.len() && b[*i + 1] == b'{' {
             buf.push('{');
             *i += 2;
@@ -800,6 +837,7 @@ fn lex_string(
     if !buf.is_empty() {
         parts.push(TplPart::Lit(buf));
     }
+    // Only emit `Template` if we actually saw a `{hole}`; plain strings stay `Str`.
     let kind = if parts.iter().any(|p| matches!(p, TplPart::Hole(_))) {
         Kind::Template(parts)
     } else {
@@ -819,6 +857,10 @@ fn lex_string(
         width: 0,
     })
 }
+
+// ============================================================================
+//  KEYWORDS & SPANS — identifier classification and token-to-span conversion
+// ============================================================================
 
 fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'

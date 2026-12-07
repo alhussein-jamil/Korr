@@ -1,4 +1,4 @@
-/target
+target/
 *.o
 .cache/
 __pycache__/

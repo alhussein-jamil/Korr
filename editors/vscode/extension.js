@@ -4,7 +4,13 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
+// ============================================================================
+//  EXTENSION STATE & TOKEN LEGEND — zero npm deps, just Node + VS Code API
+// ============================================================================
+
 const collection = vscode.languages.createDiagnosticCollection("korr");
+// Must match `INIT_RESULT.capabilities.semanticTokensProvider.legend.tokenTypes`
+// in `crates/korr-cli/src/lsp.rs` index-for-index.
 const tokenLegend = new vscode.SemanticTokensLegend(
   [
     "keyword",
@@ -39,10 +45,16 @@ const waiters = new Map();
 const timers = new Map();
 let pending = [];
 
+// ============================================================================
+//  COMPILER DISCOVERY & STATUS BAR — find `korr` and keep the user posted
+// ============================================================================
+
 function binName() {
   return process.platform === "win32" ? "korr.exe" : "korr";
 }
 
+// Search order: explicit `korr.compiler` setting -> workspace `target/{release,debug}`
+// -> `~/.cargo/bin` or `~/.local/bin` -> bare `korr` on `$PATH`.
 function compilerPath() {
   const configured = vscode.workspace.getConfiguration("korr").get("compiler");
   if (configured && fs.existsSync(configured)) return configured;
@@ -93,6 +105,10 @@ function setStatus(state, detail) {
   updateStatusVisibility();
 }
 
+// ============================================================================
+//  LSP TRANSPORT & LIFECYCLE — raw Content-Length framing over stdio
+// ============================================================================
+
 function send(method, params, id) {
   if (!lspProc || !lspProc.stdin || !lspProc.stdin.writable) return;
   const msg = { jsonrpc: "2.0", method, params: params || {} };
@@ -101,6 +117,8 @@ function send(method, params, id) {
   lspProc.stdin.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
 }
 
+// If the LSP dies or times out, trip `lspBroken` and fall back to spawning
+// `korr check -` per save/edit so squiggles never silently vanish.
 function failLsp(reason) {
   if (stopping || lspBroken) return;
   lspBroken = true;
@@ -164,6 +182,7 @@ function applyLspDiagnostics(params) {
   collection.set(uri, diagnostics);
 }
 
+// Byte-slice framing (not string length!) because UTF-8 != UTF-16 code units.
 function drainLsp() {
   while (true) {
     const headerEnd = lspBuf.indexOf("\r\n\r\n");
@@ -324,6 +343,10 @@ function ensureDoc(document) {
   });
 }
 
+// ============================================================================
+//  FALLBACK LINTER & DEBOUNCER — when the LSP is down or still waking up
+// ============================================================================
+
 function toRange(range) {
   const start = (range && range.start) || { line: 0, character: 0 };
   const end = (range && range.end) || { line: start.line || 0, character: (start.character || 0) + 1 };
@@ -421,6 +444,10 @@ function schedule(document) {
   );
 }
 
+// ============================================================================
+//  LSP KIND MAPPINGS & CLI RUNNER — numeric protocol enums & `korr` subprocess
+// ============================================================================
+
 function completionKind(kind) {
   const map = {
     2: vscode.CompletionItemKind.Method,
@@ -501,6 +528,10 @@ function reportToolOutput(title, result, revealOnSuccess) {
     if (result.code !== 0 || revealOnSuccess) output.show(true);
   }
 }
+
+// ============================================================================
+//  LANGUAGE PROVIDERS — wiring VS Code's UI directly to our LSP requests
+// ============================================================================
 
 function registerProviders(context) {
   const sel = { language: "korr" };
@@ -724,6 +755,10 @@ function registerProviders(context) {
   );
 }
 
+// ============================================================================
+//  EDITOR COMMANDS — palette actions & CodeLens test runner
+// ============================================================================
+
 function registerCommands(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand("korr.restart", () => restartLsp()),
@@ -782,6 +817,10 @@ function registerCommands(context) {
   );
 }
 
+// ============================================================================
+//  ACTIVATION & SHUTDOWN — hook document events and exit cleanly
+// ============================================================================
+
 function activate(context) {
   output = vscode.window.createOutputChannel("Korr");
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -830,6 +869,8 @@ function activate(context) {
   for (const document of vscode.workspace.textDocuments) kick(document);
 }
 
+// Polite LSP shutdown (`shutdown` + `exit` in one write) so `korr lsp` doesn't
+// linger as an orphan process after VS Code closes.
 function deactivate() {
   stopping = true;
   for (const [, handle] of timers) clearTimeout(handle);

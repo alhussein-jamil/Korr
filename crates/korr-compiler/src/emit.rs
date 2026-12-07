@@ -6,8 +6,16 @@ use crate::ast::*;
 use crate::check::{ty_of, union_rust_name, union_variant_name, Checked, FuncInfo, Ty, UnionLift};
 use crate::diag::to_json;
 
+// ============================================================================
+//  EMITTER STATE & ENTRY POINTS — single-file vs split-crate output
+// ============================================================================
+
+// Tracks `r`-mode String/Vec parameters that were lowered to `&str` / `&[T]`
+// so call sites and operators know not to tack on redundant `.as_str()` or `&`.
 type ViewMap = HashMap<String, Ty>;
 
+// Line-oriented code buffer. Stashes Korr source spans in `pending` and flushes
+// a `// korr:line:col` breadcrumb right before the next emitted line when enabled.
 struct Out {
     buf: String,
     level: usize,
@@ -54,6 +62,8 @@ pub(crate) fn emit_checked(checked: &Checked) -> Result<String, String> {
         &mut files,
         "main.rs",
     );
+    // Cheap heuristic: only glue the prelude onto single-file output if the
+    // generated code actually touches a `korr_*` helper or `Korr*` runtime type.
     if out.buf.contains("korr_") || out.buf.contains("Korr") {
         Ok(format!("{PRELUDE}{}", out.buf))
     } else {
@@ -89,6 +99,10 @@ pub(crate) fn emit_units(checked: &Checked) -> Result<Vec<(String, String)>, Str
     files.insert(0, ("korr_prelude.rs".into(), PRELUDE.to_string()));
     Ok(files)
 }
+
+// ============================================================================
+//  RUNTIME PRELUDE — zero-dep Rust shims bundled into generated crates
+// ============================================================================
 
 const PRELUDE: &str = r#"#[allow(dead_code)]
 pub fn korr_arg(i: i32) -> Result<String, String> {
@@ -798,6 +812,12 @@ impl<F: FnOnce()> Drop for KorrDefer<F> {
 
 "#;
 
+// ============================================================================
+//  ANONYMOUS UNIONS — synthesize concrete Rust enums before items
+// ============================================================================
+
+// Korr's `(A | B)` union types have no direct Rust equivalent, so we hoist every
+// concrete union into a top-level `pub enum KorrUnion_...` in deterministic order.
 fn emit_unions(out: &mut Out, ck: &Checked) {
     for (name, members) in collect_unions(ck) {
         out.line("#[allow(dead_code)]");
@@ -900,6 +920,10 @@ fn walk_union_tys(ty: &Ty, map: &mut BTreeMap<String, Vec<Ty>>) {
     }
 }
 
+// ============================================================================
+//  TOP-LEVEL ITEMS & MODULES — structs, enums, traits, impls, and FFI
+// ============================================================================
+
 fn join_path(prefix: &[String], name: &str) -> Vec<String> {
     let mut p = prefix.to_vec();
     p.push(name.to_string());
@@ -995,6 +1019,8 @@ fn emit_const_item(out: &mut Out, ck: &Checked, c: &ConstItem, prefix: &[String]
         .unwrap_or(Ty::Unit);
     let empty_views = ViewMap::new();
     let val = emit_expr(ck, &c.expr, prefix, &empty_views);
+    // Function-valued or non-const-evaluable Korr `const`s lower to a zero-arg
+    // Rust fn (`__korr_const_NAME`) so `String::from(...)` etc. still compile.
     if ck.const_is_fn.contains(&c.expr.id) {
         out.line(&format!(
             "#[allow(dead_code, non_snake_case)] {vis}fn __korr_const_{}() -> {} {{ {val} }}",
@@ -1083,6 +1109,8 @@ fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
                 .iter()
                 .map(|t| {
                     let fty = ty_of(t, &e.generics);
+                    // Self-referential enum fields get boxed automatically so Rust doesn't
+                    // complain about infinite size (`E0072`).
                     if ty_mentions(&fty, &e.name) {
                         format!("Box<{}>", fty.rust())
                     } else {
@@ -1148,6 +1176,8 @@ fn emit_fn(
     abi_wrap: Option<&str>,
     lower_views: bool,
 ) {
+    // `fn main() i32!E` gets wrapped in a Rust `fn main()` that prints any `Err`
+    // and exits with the returned code, because Rust's `Termination` isn't our vibe.
     let entry = f.name == "main"
         && f.ret
             .as_ref()
@@ -1232,6 +1262,8 @@ fn emit_param(ck: &Checked, p: &Param, generics: &[String], lower_views: bool) -
         p.ty.as_ref()
             .map(|t| ty_of(t, generics))
             .unwrap_or(Ty::Unit);
+    // Read-only String/Vec params in normal functions lower to `&str` / `&[T]`
+    // so callers can pass literals or slices without allocating.
     if lower_views && p.mode == Mode::R {
         match &ty {
             Ty::String => return format!("{}: &str", p.name),
@@ -1369,6 +1401,11 @@ fn channel_type_arg(ck: &Checked, call: &Expr) -> String {
     }
 }
 
+// ============================================================================
+//  STATEMENTS & CONTROL FLOW — blocks, bindings, loops, and select
+// ============================================================================
+
+// Rebinding a name shadows any outer `&str` / `&[T]` view with a fresh local.
 fn drop_pat_views(pat: &Pat, views: &mut ViewMap) {
     match pat {
         Pat::Wild | Pat::Lit(_) => {}
@@ -1435,6 +1472,7 @@ fn emit_stmt(
             }
         }
         StmtKind::Defer(expr) => {
+            // RAII drop guard runs the deferred expr when the enclosing Rust block unwinds or returns.
             let val = emit_expr(ck, expr, prefix, views);
             out.line(&format!(
                 "let _korr_defer_{} = KorrDefer(Some(|| {{ let _ = {val}; }}));",
@@ -1520,6 +1558,7 @@ fn emit_stmt(
             }
         }
         StmtKind::Select { arms } => {
+            // Poll channels in a 1ms sleep loop; not epoll, but zero dependencies and works everywhere.
             out.line("{");
             out.level += 1;
             out.line("let __korr_select_start = std::time::Instant::now();");
@@ -1621,6 +1660,10 @@ fn emit_if_inline(
     nested.buf.trim_end().to_string()
 }
 
+// ============================================================================
+//  PLACES, VIEWS & UNION COERCIONS — borrow lowering and sub-union lifts
+// ============================================================================
+
 /// Emit an expression used as a place: no clone on indexed reads.
 fn emit_place(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> String {
     match &e.kind {
@@ -1680,6 +1723,7 @@ fn qualify_union_enum(name: &str, prefix: &[String]) -> String {
     }
 }
 
+// Lifts a narrow error/union into a wider `(A | B | C)` union enum via `.map_err(...)`.
 fn emit_union_lift_fn(lift: &UnionLift, prefix: &[String]) -> String {
     match lift {
         UnionLift::Member { enum_name, variant } => {
@@ -1726,6 +1770,10 @@ fn emit_union_lift_val(lift: &UnionLift, val: &str, prefix: &[String]) -> String
         }
     }
 }
+
+// ============================================================================
+//  EXPRESSIONS & PATTERN MATCHING — literals, ops, closures, and match arms
+// ============================================================================
 
 fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> String {
     match &e.kind {
@@ -1775,6 +1823,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
         ExprKind::Unary { op, expr } => {
             let x = emit_expr(ck, expr, prefix, views);
             match op {
+                // Integer negation wraps (two's complement) rather than panicking on MIN in debug builds.
                 UnOp::Neg
                     if matches!(
                         ck.exprs.get(&expr.id),
@@ -1842,6 +1891,8 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
             format!("{}.{}", emit_place(ck, expr, prefix, views), name)
         }
         ExprKind::Index { .. } => {
+            // Indexing a non-Copy element (like `Vec<String>[i]`) clones out of the slot
+            // so Korr's value-ish indexing doesn't trip Rust's "cannot move out of index".
             let place = emit_place(ck, e, prefix, views);
             match ck.exprs.get(&e.id) {
                 Some(ty) if !ck.index.is_copy(ty) => format!("{place}.clone()"),
@@ -1919,6 +1970,8 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
         ExprKind::Coalesce { left, right } => {
             let l = emit_expr(ck, left, prefix, views);
             let r = emit_expr(ck, right, prefix, views);
+            // `Err(_)` / `None` both lower to `.unwrap_or_else(...)`; infer-errored Results need a cast
+            // so rustc doesn't stall on an unconstrained `E` type parameter.
             let (recv, lazy) = match ck.exprs.get(&left.id) {
                 Some(Ty::Result(ok, err)) if **err == Ty::Infer && **ok != Ty::Infer => (
                     format!("(({l}) as Result<{}, ()>)", ok.rust()),
@@ -2050,6 +2103,8 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> Stri
     }
 }
 
+// When matching on a borrowed enum or boxed recursive variant, Rust binds pattern
+// variables as `&T` or `Box<T>`. Rebind Copy/boxed fields so Korr arm bodies see `T` / `&T`.
 fn match_rebinds(ck: &Checked, pat: &Pat, scrut_ty: Option<&Ty>, borrowed: bool) -> String {
     let Pat::Variant { name, fields, .. } = pat else {
         return String::new();
@@ -2120,6 +2175,10 @@ fn qualify_variant(ck: &Checked, e: &Expr, name: &str) -> Option<String> {
     }
     Some(format!("{}::{name}", en.path.last()?))
 }
+
+// ============================================================================
+//  STDLIB METHODS & CALL LOWERING — builtins, traits, and mode passing
+// ============================================================================
 
 fn emit_std_method(
     ck: &Checked,
@@ -2850,6 +2909,10 @@ fn emit_path(p: &Path) -> String {
     }
 }
 
+// ============================================================================
+//  PATTERNS & INTEGER ARITHMETIC — wrapping math, div-by-zero, and index updates
+// ============================================================================
+
 fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
     let m = if mutable { "mut " } else { "" };
     match pat {
@@ -2998,6 +3061,7 @@ fn int_suffix(ty: &Ty) -> &'static str {
     }
 }
 
+// Korr integer ops wrap on overflow (`wrapping_*`) and exit(1) cleanly on `/ 0` or `% 0`.
 fn emit_int_binop(ty: Option<&Ty>, op: BinOp, l: &str, r: &str) -> Option<String> {
     let ty = ty?;
     if !ty.integer() {
@@ -3031,6 +3095,7 @@ fn emit_int_binop(ty: Option<&Ty>, op: BinOp, l: &str, r: &str) -> Option<String
     })
 }
 
+// `v[i] += 1` evaluates `i` once into `korr_slot` so side-effecting index exprs aren't run twice.
 fn emit_index_update(
     ck: &Checked,
     place: &Expr,
@@ -3087,6 +3152,10 @@ fn bin(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
     }
 }
+
+// ============================================================================
+//  STRING INTERPOLATION, ESCAPING & INDEX LOOKUP — format!() and path resolution
+// ============================================================================
 
 fn emit_interp(ck: &Checked, parts: &[InterpPart], prefix: &[String], views: &ViewMap) -> String {
     if parts.iter().all(|p| matches!(p, InterpPart::Lit(_))) {

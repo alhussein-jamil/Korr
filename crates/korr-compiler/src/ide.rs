@@ -10,6 +10,11 @@ use crate::check::{
 };
 use crate::lex::{self, Kind};
 
+// ============================================================================
+//  SEMANTIC TOKEN LEGEND & TABLES — LSP token types, keywords, and builtins
+// ============================================================================
+
+// Order here is the wire protocol contract: `IdeToken::ty` indexes into this slice.
 pub const TOKEN_TYPES: &[&str] = &[
     "keyword",
     "string",
@@ -26,6 +31,7 @@ pub const TOKEN_TYPES: &[&str] = &[
     "method",
 ];
 
+// Indices into `TOKEN_TYPES` — keep in lockstep with the slice above.
 const KW: u32 = 0;
 const STR: u32 = 1;
 const NUM: u32 = 2;
@@ -83,6 +89,10 @@ const BUILTINS: &[&str] = &[
     "http_get",
     "exit",
 ];
+
+// ============================================================================
+//  PUBLIC IDE TYPES — wire structs returned to the LSP / editor frontend
+// ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdePos {
@@ -158,6 +168,10 @@ pub struct IdeError {
     pub fix: Option<String>,
 }
 
+// ============================================================================
+//  IDE SESSION — snapshot of a checked program ready for editor queries
+// ============================================================================
+
 pub struct IdeSession {
     checked: check::Checked,
     sources: HashMap<String, String>,
@@ -168,6 +182,7 @@ impl IdeSession {
         Self::from_project(src, &[])
     }
 
+    // Type-check once, keep raw sources around for text-based completion & tokenizing.
     pub fn from_project(entry: &str, files: &[(&str, &str)]) -> Self {
         let map: HashMap<&str, &str> = files.iter().copied().collect();
         let checked =
@@ -237,6 +252,7 @@ impl IdeSession {
         if edits.is_empty() {
             edits.push(pos_of(def));
         }
+        // `new_name` was validated above; the caller applies the text replacement at each `IdePos`.
         let _ = new_name;
         Some(edits)
     }
@@ -247,6 +263,7 @@ impl IdeSession {
         if dot {
             return self.field_complete(src, line, col, &prefix);
         }
+        // If the file didn't even parse enough to produce facts, still offer keywords.
         if self.checked.facts.is_empty() {
             return keyword_complete(&prefix);
         }
@@ -417,6 +434,7 @@ impl IdeSession {
             .collect()
     }
 
+    // Reverse scan so inner/narrower spans (e.g. a field inside an expression) win first.
     fn hit(&self, file: &str, line: u32, col: u32) -> Option<&Fact> {
         self.checked.facts.iter().rev().find(|fact| {
             fact.file == file && fact.line == line && col >= fact.col && col < fact.end_col
@@ -533,6 +551,12 @@ impl IdeSession {
     }
 }
 
+// ============================================================================
+//  SOURCE FORMATTING — whitespace hygiene in 20 lines
+// ============================================================================
+
+// Normalizes CRLF -> LF, expands stray tabs, strips trailing spaces, and collapses
+// consecutive blank lines. Not a full AST pretty-printer, just enough to keep diffs clean.
 pub fn format_source(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut blank = false;
@@ -555,6 +579,10 @@ pub fn format_source(raw: &str) -> String {
     }
     out
 }
+
+// ============================================================================
+//  FACT & SCOPE HELPERS — formatting hovers, scope bounds, deduplication
+// ============================================================================
 
 fn display_fact(fact: &Fact) -> String {
     if !fact.hover.is_empty() {
@@ -648,6 +676,10 @@ fn dedupe_pos(items: impl Iterator<Item = IdePos>) -> Vec<IdePos> {
     }
     out
 }
+
+// ============================================================================
+//  COMPLETION & SIGNATURE MATH — prefix hunting, dot receivers, active param
+// ============================================================================
 
 fn line_text(src: &str, line: u32) -> Option<&str> {
     src.lines().nth(line.saturating_sub(1) as usize)
@@ -763,6 +795,10 @@ fn expr_ending_at(items: &[Item], line: u32, dot_col: u32) -> Option<&Expr> {
     });
     found
 }
+
+// ============================================================================
+//  AST WALKERS — expression and statement visitors for IDE queries
+// ============================================================================
 
 fn walk_exprs<'a>(items: &'a [Item], visit: &mut dyn FnMut(&'a Expr)) {
     for item in items {
@@ -990,6 +1026,10 @@ fn visit_stmt(stmt: &Stmt, visit: &mut dyn FnMut(&Stmt)) {
         _ => {}
     }
 }
+
+// ============================================================================
+//  OUTLINE, FOLDS & SEMANTIC TOKENS — symbol trees, folds, and coloring
+// ============================================================================
 
 fn outline_items(items: &[Item], file: &str) -> Vec<IdeSymbol> {
     let mut out = Vec::new();
@@ -1233,6 +1273,7 @@ fn semantic_tokens(src: &str, facts: &[Fact], file: &str) -> Vec<IdeToken> {
         out.sort_by_key(|tok| (tok.line, tok.col));
         return out;
     };
+    // Reverse scan again: `facts` appends inner/more-specific symbols later.
     let mut prev_ident = false;
     for tok in &toks {
         let Some(ty) = token_ty(&tok.kind) else {
@@ -1249,6 +1290,7 @@ fn semantic_tokens(src: &str, facts: &[Fact], file: &str) -> Vec<IdeToken> {
             }) {
                 ty = fact_token(fact);
             } else if prev_ident && matches!(name.as_str(), "r" | "w" | "own") {
+                // `r`, `w`, `own` are contextual mode keywords after a param name, not reserved globally.
                 ty = KW;
             }
             prev_ident = true;

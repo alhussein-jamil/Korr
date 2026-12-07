@@ -1,5 +1,10 @@
 //! Syntax tree. Expression ids are unique so types can be stored beside the tree.
 
+// ============================================================================
+//  SOURCE LOCATIONS & PROGRAM ROOT — spans and top-level item dispatch
+// ============================================================================
+
+// 1-based line and column, matching editor conventions (no byte-offset math here).
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
     pub line: u32,
@@ -11,6 +16,7 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
+// Every top-level declaration that can live at module scope.
 #[derive(Clone, Debug)]
 pub enum Item {
     Fn(FnItem),
@@ -23,6 +29,10 @@ pub enum Item {
     Mod(ModItem),
     Use(UseItem),
 }
+
+// ============================================================================
+//  TOP-LEVEL ITEMS — functions, types, traits, impls, modules, and FFI
+// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct ConstItem {
@@ -40,14 +50,17 @@ pub struct FnItem {
     pub test: bool,
     pub name: String,
     pub generics: Vec<String>,
+    // `(type_param, [trait_bounds])` — kept parallel to `generics` for simplicity.
     pub generic_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
+    // `None` for trait method signatures and `extern` declarations.
     pub body: Option<Block>,
     pub span: Span,
     pub name_span: Span,
 }
 
+// Korr's parameter passing modes: read-only borrow, exclusive write borrow, or move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     R,
@@ -56,6 +69,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    // Parse a mode keyword from source text; `None` lets callers default to `R`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "r" => Some(Mode::R),
@@ -76,6 +90,10 @@ pub struct Param {
     pub span: Span,
 }
 
+// ============================================================================
+//  TYPE EXPRESSIONS & PATHS — surface syntax for types before resolution
+// ============================================================================
+
 #[derive(Clone, Debug)]
 pub struct Type {
     pub span: Span,
@@ -85,7 +103,9 @@ pub struct Type {
 #[derive(Clone, Debug)]
 pub enum TypeKind {
     Path(Path, Vec<Type>),
+    // Error union `T ! E` — Korr's answer to `Result<T, E>` without the angle-bracket tax.
     Bang(Box<Type>, Box<Type>),
+    // Anonymous sum type `A | B | C`.
     Union(Vec<Type>),
     Tuple(Vec<Type>),
     Array(Box<Type>, usize),
@@ -98,6 +118,7 @@ pub struct Path {
     pub segs: Vec<Seg>,
 }
 
+// One `foo` or `foo[T, U]` hop in a qualified path.
 #[derive(Clone, Debug)]
 pub struct Seg {
     pub name: String,
@@ -178,6 +199,10 @@ pub struct UseItem {
     pub path: Path,
 }
 
+// ============================================================================
+//  STATEMENTS & CONTROL FLOW — blocks, bindings, loops, and `select`
+// ============================================================================
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
@@ -215,6 +240,7 @@ pub enum StmtKind {
     Unsafe {
         body: Block,
     },
+    // Numeric range loop `for i in a..b` (or `..=b`); general iterators hit `ForIn`.
     For {
         name: String,
         at: Span,
@@ -263,14 +289,20 @@ pub enum SelectArmKind {
     Timeout(Expr),
 }
 
+// `else if` chains nest a `Stmt::If` directly rather than flattening into a list.
 #[derive(Clone, Debug)]
 pub enum Else {
     Block(Block),
     If(Box<Stmt>),
 }
 
+// ============================================================================
+//  EXPRESSIONS — value-producing nodes with side-table IDs
+// ============================================================================
+
 #[derive(Clone, Debug)]
 pub struct Expr {
+    // Unique ID assigned during parsing; `check` indexes its type table by this.
     pub id: u32,
     pub span: Span,
     pub kind: ExprKind,
@@ -295,6 +327,7 @@ pub enum ExprKind {
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        // Parallel to `args`; `Some(name)` for keyword arguments.
         arg_names: Vec<Option<String>>,
     },
     Field {
@@ -310,6 +343,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: Type,
     },
+    // Postfix `?` error propagation.
     Try(Box<Expr>),
     Struct {
         path: Path,
@@ -319,6 +353,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
         arms: Vec<Arm>,
     },
+    // Expression-form `if` wraps the same `StmtKind::If` node as statement-form `if`.
     If(Box<Stmt>),
     Closure {
         movable: bool,
@@ -327,11 +362,13 @@ pub enum ExprKind {
     },
     Tuple(Vec<Expr>),
     Map(Vec<(Expr, Expr)>),
+    // Null/error coalescing `a ?? b`.
     Coalesce {
         left: Box<Expr>,
         right: Box<Expr>,
     },
     List(Vec<Expr>),
+    // Array/list repeat literal `[val; count]`.
     Repeat {
         value: Box<Expr>,
         count: Box<Expr>,
@@ -353,6 +390,10 @@ pub enum InterpPart {
     Lit(String),
     Hole(Expr),
 }
+
+// ============================================================================
+//  OPERATORS & PATTERNS — assignment, unary/binary ops, and destructuring
+// ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssignOp {

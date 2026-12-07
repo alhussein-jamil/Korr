@@ -6,6 +6,12 @@ use crate::ast::*;
 use crate::diag::Diag;
 use crate::parse::parse;
 
+// ============================================================================
+//  TYPE REPRESENTATION — Korr's internal type universe & Rust lowering
+// ============================================================================
+
+/// Internal type representation used throughout typechecking and codegen.
+/// `korr()` formats for humans and diagnostics; `rust()` emits valid Rust syntax.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ty {
     Unit,
@@ -42,6 +48,7 @@ pub(crate) enum Ty {
 }
 
 impl Ty {
+    /// Formats a `Ty` the way Korr source spells it (diagnostics, hover text).
     pub fn korr(&self) -> String {
         match self {
             Ty::Unit => "unit".into(),
@@ -83,6 +90,8 @@ impl Ty {
         }
     }
 
+    /// Lowers a `Ty` to its Rust backend representation.
+    /// Stdlib types map directly to `std::` or Korr runtime shims (`KorrJson`, `KorrTcp*`).
     pub fn rust(&self) -> String {
         match self {
             Ty::Unit => "()".into(),
@@ -152,6 +161,12 @@ impl Ty {
     }
 }
 
+// ============================================================================
+//  UNION TYPES — flattening, sorting, and lifting into KorrUnion_* enums
+// ============================================================================
+
+// Each distinct union type lowers to a generated Rust enum `KorrUnion_<M1>_<M2>...`.
+// Canonicalization ensures `int | String` and `String | int` (or nested unions) are the same type.
 pub(crate) fn union_variant_name(ty: &Ty) -> String {
     match ty {
         Ty::Named { path, args } if args.is_empty() => {
@@ -186,6 +201,7 @@ pub(crate) fn union_rust_name(members: &[Ty]) -> String {
     format!("KorrUnion_{}", parts.join("_"))
 }
 
+/// Flattens nested unions, sorts members deterministically, and unwraps 1-element unions.
 pub(crate) fn canonical_union(members: Vec<Ty>) -> Ty {
     let mut flat = Vec::new();
     for m in members {
@@ -208,6 +224,7 @@ pub(crate) fn canonical_union(members: Vec<Ty>) -> Ty {
     }
 }
 
+/// Describes how a narrower type or sub-union widens into a target union enum.
 #[derive(Clone, Debug)]
 pub(crate) enum UnionLift {
     Member {
@@ -241,6 +258,10 @@ fn union_lift(from: &Ty, members: &[Ty]) -> Option<UnionLift> {
     }
     None
 }
+
+// ============================================================================
+//  SYMBOL INDEX & LSP FACTS — metadata tables built before typechecking
+// ============================================================================
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParamInfo {
@@ -312,6 +333,7 @@ pub(crate) struct ConstRef {
     pub local_id: Option<u32>,
 }
 
+/// Per-module symbol table and visibility tree.
 #[derive(Clone, Debug)]
 struct ModScope {
     funcs: Vec<usize>,
@@ -339,6 +361,7 @@ impl ModScope {
     }
 }
 
+/// Global symbol index populated during Pass 1 before any function bodies are checked.
 #[derive(Clone, Debug)]
 pub(crate) struct Index {
     pub funcs: Vec<FuncInfo>,
@@ -350,6 +373,7 @@ pub(crate) struct Index {
     root: ModScope,
 }
 
+// Fact kind tags consumed by the LSP / hover / go-to-definition layer.
 pub(crate) const F_FUNC: u8 = 1;
 pub(crate) const F_PARAM: u8 = 2;
 pub(crate) const F_LOCAL: u8 = 3;
@@ -381,6 +405,7 @@ pub(crate) struct Fact {
     pub test: bool,
 }
 
+/// Everything codegen and the LSP need to know after typechecking finishes.
 pub(crate) struct Checked {
     pub program: Program,
     pub errors: Vec<Diag>,
@@ -402,6 +427,13 @@ pub(crate) struct Checked {
     pub facts: Vec<Fact>,
 }
 
+// ============================================================================
+//  CHECK ENTRYPOINT & MODULE LOADING — parse, load submodules, index, check
+// ============================================================================
+
+/// Front-to-back typechecking pipeline for a Korr source file.
+/// Parses the root, lazily loads `mod foo;` files, builds the symbol index,
+/// stamps LSP facts, and runs const/default/body checking.
 pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> Checked {
     let parsed = parse(src);
     if !parsed.errors.is_empty() {
@@ -478,6 +510,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         root: ModScope::new(),
     };
     index_items(&program.items, &[], None, &mut index);
+    // Built-in Option<T> lives in the prelude, so inject it into the index before canonicalizing.
     index.enums.push(EnumInfo {
         path: vec!["Option".into()],
         generics: vec!["T".into()],
@@ -572,6 +605,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     }
 }
 
+/// Recursively loads external `mod foo;` declarations via `load` and tags any parse errors with their file.
 fn fill_mods(
     items: &mut [Item],
     load: &dyn Fn(&str) -> Option<String>,
@@ -619,6 +653,12 @@ fn fill_mods(
     }
 }
 
+// ============================================================================
+//  PASS 1: ITEM INDEXING — walk AST and populate the symbol index
+// ============================================================================
+
+/// Collects top-level signatures, structs, enums, consts, traits, impls, and imports.
+/// No bodies are checked yet; we just want every name on the board first.
 fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut Index) {
     for item in items {
         match item {
@@ -656,6 +696,7 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     })
                     .collect();
                 let id = index.enums.len();
+                // Built-in Option<T> lives in the prelude, so inject it into the index before canonicalizing.
                 index.enums.push(EnumInfo {
                     path: path.clone(),
                     generics: e.generics.clone(),
@@ -842,6 +883,7 @@ fn index_fn_with_trait(
     }
 }
 
+// Maps `extern "Rust\ncrate::path"` items to all callable path spellings.
 fn extern_rust_paths(name: &str, raw_abi: Option<&str>) -> Vec<Vec<String>> {
     let Some(abi) = raw_abi else {
         return vec![];
@@ -920,6 +962,10 @@ fn join(prefix: &[String], name: &str) -> Vec<String> {
     p
 }
 
+// ============================================================================
+//  IDE HOVER & STD METHOD CATALOG — quick-info strings and autocomplete lists
+// ============================================================================
+
 pub(crate) fn mode_word(mode: Mode) -> &'static str {
     match mode {
         Mode::R => "r",
@@ -945,6 +991,7 @@ pub(crate) fn fn_hover(info: &FuncInfo) -> String {
     format!("fn {name}({ps}) {}", info.ret.korr())
 }
 
+/// Method names exposed on built-in types; powers both autocomplete and "did you mean?" hints.
 pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
     match ty {
         Ty::String => vec![
@@ -1019,6 +1066,10 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
     }
 }
 
+// ============================================================================
+//  FACT STAMPING — emit definition facts for hover, go-to-def, and tests
+// ============================================================================
+
 #[allow(clippy::too_many_arguments)]
 fn push_fact(
     facts: &mut Vec<Fact>,
@@ -1057,6 +1108,7 @@ fn push_fact(
     id
 }
 
+/// Walks the AST once after indexing to emit definition `Fact` entries for every item.
 fn stamp_items(
     items: &[Item],
     file: &str,
@@ -1354,6 +1406,10 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
     }
 }
 
+// ============================================================================
+//  MODULE SCOPES & IMPORT RESOLUTION — path lookup, visibility, AST-to-Ty
+// ============================================================================
+
 fn scope_mut<'a>(root: &'a mut ModScope, prefix: &[String]) -> &'a mut ModScope {
     let mut cur = root;
     for name in prefix {
@@ -1373,6 +1429,7 @@ fn scope_ref<'a>(root: &'a ModScope, prefix: &[String]) -> Option<&'a ModScope> 
     Some(cur)
 }
 
+/// Lowers a parsed AST `Type` into an internal `Ty`, binding any in-scope generic names.
 pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
     match &ty.kind {
         TypeKind::Tuple(xs) => Ty::Tuple(xs.iter().map(|t| ty_of(t, generics)).collect()),
@@ -1433,6 +1490,7 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
     }
 }
 
+/// Checks that every `use` import resolves and doesn't punch through module privacy.
 fn resolve_imports(scope: &ModScope, index: &Index, errors: &mut Vec<Diag>) {
     for (alias, path, span) in &scope.imports {
         match lookup_any(index, &index.root, &[], path) {
@@ -1468,6 +1526,7 @@ enum Found {
     Private(String),
 }
 
+/// Resolves a path from `mod_path`, walking up enclosing modules until found or out of scope.
 fn lookup_any(
     index: &Index,
     scope: &ModScope,
@@ -1609,7 +1668,13 @@ fn lookup_in_child(
     None
 }
 
+// ============================================================================
+//  INDEX CANONICALIZATION, COPY & RECURSION — structural type properties
+// ============================================================================
+
 impl Index {
+    /// Expands single-segment type paths to their full module-qualified paths so
+    /// cross-module type comparisons don't trip on `Foo` vs `bar::Foo`.
     pub fn canonicalize(&mut self) {
         let structs: Vec<Vec<String>> = self.structs.iter().map(|s| s.path.clone()).collect();
         let enums: Vec<Vec<String>> = self.enums.iter().map(|e| e.path.clone()).collect();
@@ -1662,6 +1727,8 @@ impl Index {
         }
     }
 
+    /// Structural Copy check: primitives are Copy; structs/enums are Copy iff all fields/payloads are.
+    /// `seen` breaks cycles on recursive types (which are never Copy anyway).
     pub fn is_copy(&self, ty: &Ty) -> bool {
         self.is_copy_seen(ty, &mut Vec::new())
     }
@@ -1722,8 +1789,10 @@ impl Index {
     }
 }
 
+// Sanity cap so a mutually recursive type blows the depth check instead of the Rust stack.
 const MAX_TYPE_DEPTH: u32 = 256;
 
+/// Rejects infinite-size value structs (direct or mutual recursion without indirection).
 fn struct_is_recursive(index: &Index, info: &StructInfo) -> bool {
     let ty = Ty::Named {
         path: info.path.clone(),
@@ -1828,6 +1897,7 @@ fn ty_inline_recursive(
     }
 }
 
+// Self-referential enum payloads get boxed in codegen, so direct enum recursion is fine.
 fn enum_field_boxed(enum_name: Option<&str>, ty: &Ty) -> bool {
     let Some(name) = enum_name else {
         return false;
@@ -1888,6 +1958,12 @@ pub(crate) fn apply(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
     }
 }
 
+// ============================================================================
+//  CHECKER STATE & FUZZY SUGGESTIONS — Ck context, locals, and "did you mean?"
+// ============================================================================
+
+/// How an expression's value is being used — drives move vs. r/w borrow checking.
+/// `Read` is for scalars/conditions; `R`, `W`, and `Own` correspond to Korr parameter modes.
 #[derive(Clone, Copy)]
 enum Need {
     Read,
@@ -1906,6 +1982,7 @@ struct Local {
     fact: u32,
 }
 
+/// Mutable typechecker state: symbol scopes, active r/w loans, diagnostics, and LSP facts.
 struct Ck<'a> {
     index: &'a Index,
     root_items: &'a [Item],
@@ -1949,6 +2026,8 @@ fn nearest(scopes: &[HashMap<String, Local>], name: &str) -> Option<String> {
     )
 }
 
+// Only suggest a typo fix if there's an unambiguous winner within edit distance 2;
+// guessing wrong is more annoying than saying nothing.
 fn nearest_in<'a>(candidates: impl IntoIterator<Item = &'a str>, name: &str) -> Option<String> {
     let mut found: Vec<(u32, &'a str)> = Vec::new();
     for key in candidates {
@@ -2047,7 +2126,12 @@ fn mark_ty_set(index: &Index, ty: &Ty, set: &mut std::collections::HashSet<Vec<S
     }
 }
 
+// ============================================================================
+//  CONSTANTS, DEFAULTS & TOP-LEVEL ITEMS — pre-passes, traits, and functions
+// ============================================================================
+
 impl Ck<'_> {
+    // True when an expression can emit as a Rust `const` rather than a `const fn`.
     fn is_rust_const_expr(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
@@ -2091,6 +2175,7 @@ impl Ck<'_> {
         None
     }
 
+    /// On-demand constant evaluation/checking with cycle detection.
     fn ensure_const_checked(&mut self, path: &[String]) -> Ty {
         if let Some(ty) = self.const_types.get(path) {
             return ty.clone();
@@ -2273,6 +2358,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Verifies that an `impl Trait for Type` block matches every signature and mode in the trait.
     fn check_impl_trait(&mut self, trait_name: &str, im: &ImplItem, prefix: &[String]) {
         let Some(tr) = self
             .index
@@ -2384,6 +2470,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Typechecks a single function body, binding its parameters in the root frame.
     fn check_fn(&mut self, f: &FnItem, prefix: &[String]) {
         let Some(body) = &f.body else {
             return;
@@ -2433,6 +2520,11 @@ impl Ck<'_> {
         self.close_scopes();
     }
 
+    // ============================================================================
+    //  BLOCKS & STATEMENTS — control flow, bindings, assignments, and select
+    // ============================================================================
+
+    /// Loans are statement-scoped in Korr, so each statement starts with a clean slate.
     fn check_block(&mut self, b: &Block, expected: &Ty) -> Ty {
         if b.stmts.is_empty() {
             return Ty::Unit;
@@ -2483,6 +2575,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Checks a statement; `expected` is the block's expected tail type when this is the last stmt.
     fn check_stmt(&mut self, s: &Stmt, expected: &Ty) -> Ty {
         self.mark(s.span);
         match &s.kind {
@@ -2625,6 +2718,8 @@ impl Ck<'_> {
                         Ty::Unit
                     }
                     Some(Else::Block(b)) => {
+                        // Snapshot moved locals before `then` so `else` sees the pre-branch state,
+                        // then conservatively union whatever either arm moved.
                         let before = self.moved_set();
                         let a = self.check_block(then, expected);
                         let moved_a = self.moved_set();
@@ -2636,6 +2731,8 @@ impl Ck<'_> {
                         self.merge_branch(expected, &a, &bty, s.span)
                     }
                     Some(Else::If(inner)) => {
+                        // Snapshot moved locals before `then` so `else` sees the pre-branch state,
+                        // then conservatively union whatever either arm moved.
                         let before = self.moved_set();
                         let a = self.check_block(then, expected);
                         let moved_a = self.moved_set();
@@ -2661,6 +2758,7 @@ impl Ck<'_> {
                 let rhs = self.check_expr(expr, hint.as_ref(), Need::Read);
                 self.loans_r.clear();
                 self.loans_w.clear();
+                // Reassigning a whole local revives it if it had been moved earlier.
                 if *op == AssignOp::Eq {
                     if let ExprKind::Path(p) = &place.kind {
                         if p.segs.len() == 1 {
@@ -2672,6 +2770,7 @@ impl Ck<'_> {
                 }
                 let lhs = self.check_place_write(place);
                 self.exprs.insert(place.id, lhs.clone());
+                // Reassigning a whole local revives it if it had been moved earlier.
                 if *op == AssignOp::Eq {
                     self.unify(&lhs, &rhs, expr.span, "assignment");
                 } else if *op == AssignOp::Add && lhs == Ty::String {
@@ -2727,6 +2826,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Joins the types of two `if`/`else` arms, letting `Never` yield to the other side.
     fn merge_branch(&mut self, expected: &Ty, a: &Ty, b: &Ty, span: Span) -> Ty {
         if *a == Ty::Never {
             return b.clone();
@@ -2762,6 +2862,11 @@ impl Ck<'_> {
         a.clone()
     }
 
+    // ============================================================================
+    //  EXPRESSIONS, OPERATORS & PATHS — literals, ? propagation, binops, and names
+    // ============================================================================
+
+    /// Checks an expression and records its resolved `Ty` in `self.exprs` for codegen.
     fn check_expr(&mut self, e: &Expr, expected: Option<&Ty>, need: Need) -> Ty {
         self.mark(e.span);
         let ty = self.check_expr_inner(e, expected, need);
@@ -2886,6 +2991,8 @@ impl Ck<'_> {
                 body,
             } => self.check_closure(*movable, params, body, expected),
             ExprKind::Try(inner) => {
+                // `?` supports three error conversions: exact match, Debug->String (`try_coerce`),
+                // or widening into a union error type (`try_union_lift`).
                 let t = self.check_expr(inner, None, Need::Own);
                 match t {
                     Ty::Result(ok, err) => {
@@ -3002,6 +3109,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Typechecks binary operators; `+` has a special String+int concatenation rule.
     fn check_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) -> Ty {
         if op == BinOp::Add {
             let a = self.check_expr(left, None, Need::R);
@@ -3075,6 +3183,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Resolves a path expression: local variable, unit enum variant, function item, struct, or const.
     fn check_path(
         &mut self,
         path: &Path,
@@ -3239,6 +3348,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Resolves a bare unit variant like `None` or `Red`, using `expected` to disambiguate.
     fn unit_variant(&mut self, name: &str, expected: Option<&Ty>, span: Span) -> Option<Ty> {
         if let Some(Ty::Named { path, args }) = expected {
             if let Some(en) = self
@@ -3289,6 +3399,11 @@ impl Ck<'_> {
         None
     }
 
+    // ============================================================================
+    //  CALLS, GENERICS & TRAIT BOUNDS — argument resolution, inference, ctors
+    // ============================================================================
+
+    /// Dispatches a call expression: builtins, enum ctors, collection `::new()`, closures, or fns.
     fn check_call(
         &mut self,
         callee: &Expr,
@@ -3630,6 +3745,8 @@ impl Ck<'_> {
         }
     }
 
+    /// Matches positional/named args against parameter slots and fills in defaults.
+    /// Stores the final ordered argument list in `resolved_calls` for codegen.
     fn resolve_call_args(
         &mut self,
         func: &FuncInfo,
@@ -3699,6 +3816,8 @@ impl Ck<'_> {
         Some(slots.into_iter().map(Option::unwrap).collect())
     }
 
+    /// Typechecks resolved call arguments left-to-right, building a generic substitution map
+    /// and verifying trait bounds once type variables are bound.
     fn infer_call_resolved(
         &mut self,
         func: &FuncInfo,
@@ -3725,6 +3844,7 @@ impl Ck<'_> {
             };
             let want = apply(&p.ty, &subst);
             let got = if *is_default {
+                // Default expressions are evaluated in the callee's world, not the caller's locals.
                 let saved_scopes = std::mem::take(&mut self.scopes);
                 self.scopes.push(HashMap::new());
                 let t = self.check_expr(a, Some(&want), need);
@@ -3846,6 +3966,7 @@ impl Ck<'_> {
         })
     }
 
+    /// Checks enum variant constructors (`Some`, `Ok`, `Err`, or user enums) with optional `Enum::` prefix.
     fn ctor(
         &mut self,
         enum_name: Option<&str>,
@@ -3969,6 +4090,11 @@ impl Ck<'_> {
         )
     }
 
+    // ============================================================================
+    //  BUILTINS, CONCURRENCY & CLOSURES — runtime intrinsics, spawn/channel, lambdas
+    // ============================================================================
+
+    /// Typechecks Korr's built-in prelude functions (I/O, fs, JSON, net, bitwise, etc.).
     fn builtin_call(&mut self, name: &str, args: &[Expr], callee_id: u32, span: Span) -> Ty {
         let ty = match name {
             "println" | "print" | "eprintln" => {
@@ -4266,6 +4392,7 @@ impl Ck<'_> {
         }
     }
 
+    /// `channel<T>()` or `let (tx, rx): (Sender<T>, Receiver<T>) = channel()` — either side can supply `T`.
     fn builtin_channel(
         &mut self,
         seg: &Seg,
@@ -4313,6 +4440,7 @@ impl Ck<'_> {
         Some(ty_of(&seg.tys[0], &self.generics))
     }
 
+    /// Checks `a ?? b` on `Option` or `Result`, Special-casing bare `None ?? b` so `None` gets its type from `b`.
     fn check_coalesce(&mut self, left: &Expr, right: &Expr, span: Span) -> Ty {
         if bare_none(left) {
             let alt = self.check_expr(right, None, Need::Own);
@@ -4452,6 +4580,7 @@ impl Ck<'_> {
         a
     }
 
+    /// Checks a closure expression; `movable` (`move |...|`) forces outer captures to `Need::Own`.
     fn check_closure(
         &mut self,
         movable: bool,
@@ -4505,6 +4634,10 @@ impl Ck<'_> {
             }
         }
     }
+
+    // ============================================================================
+    //  STDLIB & USER METHODS — built-in type methods, trait/inherent dispatch
+    // ============================================================================
 
     fn iter_method(
         &mut self,
@@ -4623,6 +4756,7 @@ impl Ck<'_> {
         Some(ty)
     }
 
+    /// Routes method calls on built-in types (`Vec`, `String`, `HashMap`, `Option`, `Tcp*`, etc.).
     fn std_method(
         &mut self,
         base: &Ty,
@@ -4702,6 +4836,8 @@ impl Ck<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<Ty> {
+        // Mutating methods (`push`, `insert`, etc.) check args first, then roll back temporary
+        // read loans and take a `Need::W` loan on the receiver so `v.push(v.len())` works.
         let write = matches!(
             name,
             "push"
@@ -5516,6 +5652,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Resolves a method call: stdlib types first, then bounded generic traits, then inherent `impl`s.
     #[allow(clippy::too_many_arguments)]
     fn check_method(
         &mut self,
@@ -5673,6 +5810,7 @@ impl Ck<'_> {
         nearest_in(cands, name)
     }
 
+    // Re-applies the method's actual receiver mode (`R`, `W`, or `Own`) after typing the receiver.
     fn reborrow(&mut self, recv: &Expr, need: Need) {
         if let ExprKind::Path(p) = &recv.kind {
             if p.segs.len() == 1 {
@@ -5680,6 +5818,10 @@ impl Ck<'_> {
             }
         }
     }
+
+    // ============================================================================
+    //  STRUCTS, PATTERNS & PLACES — literals, match arms, indexing, and field access
+    // ============================================================================
 
     fn check_struct(&mut self, path: &Path, fields: &[(String, Expr)], span: Span) -> Ty {
         let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
@@ -5720,6 +5862,7 @@ impl Ck<'_> {
         ty
     }
 
+    /// Checks a `match`, preserving `Mode::R` bindings when matching on a borrowed local.
     fn check_match(&mut self, expr: &Expr, arms: &[Arm], expected: Option<&Ty>) -> Ty {
         let borrowed = match &expr.kind {
             ExprKind::Path(p) if p.segs.len() == 1 => self
@@ -5932,6 +6075,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Validates the LHS of an assignment (mutability, non-const, writable place).
     fn check_place_write(&mut self, place: &Expr) -> Ty {
         match &place.kind {
             ExprKind::Path(p) if p.segs.len() == 1 => {
@@ -6003,7 +6147,14 @@ impl Ck<'_> {
         }
     }
 
+    // ============================================================================
+    //  OWNERSHIP & MODE CHECKING — move tracking, r/w loans, and branch merges
+    // ============================================================================
+
+    /// The heart of Korr's mode/borrow checker: validates a local access against `need`
+    /// (`Read`, `Own`, `R`, `W`), enforces r/w loan exclusivity, and marks non-Copy moves.
     fn touch(&mut self, name: &str, mut need: Need, span: Span) -> Ty {
+        // Inside a closure, outer-scope locals inherit the closure's capture mode (`Own` or `R`).
         if let Some(cap) = self.capture {
             if let Some(at) = self.scopes.iter().rposition(|s| s.contains_key(name)) {
                 if at + 1 < self.scopes.len() {
@@ -6159,6 +6310,10 @@ impl Ck<'_> {
         None
     }
 
+    // ============================================================================
+    //  UNIFICATION, SCOPES & DIAGNOSTICS — type matching, LSP facts, error helpers
+    // ============================================================================
+
     fn has_infer(ty: &Ty) -> bool {
         match ty {
             Ty::Infer => true,
@@ -6176,6 +6331,7 @@ impl Ck<'_> {
         }
     }
 
+    /// Structural type compatibility check (handles `Never`, `Infer`, and generic `Param`).
     fn ty_matches(want: &Ty, got: &Ty) -> bool {
         if *got == Ty::Never || *want == Ty::Never || want == got {
             return true;
@@ -6249,6 +6405,7 @@ impl Ck<'_> {
         self.seal_frame();
     }
 
+    /// Stamps `scope_end_line` on all definitions in the popped frame so LSP hover/completion knows their lifetime.
     fn seal_frame(&mut self) {
         let line = self.last_line;
         let Some(ids) = self.scope_facts.pop() else {
@@ -6588,6 +6745,7 @@ impl Ck<'_> {
         self.err_fix(span, code, message, None);
     }
 
+    /// Records a diagnostic, deduplicating identical `(line, col, code)` errors from cascading checks.
     fn err_fix(&mut self, span: Span, code: &'static str, message: String, fix: Option<String>) {
         if self
             .errors
@@ -6606,6 +6764,10 @@ impl Ck<'_> {
         });
     }
 }
+
+// ============================================================================
+//  TYPE & SUBSTITUTION HELPERS — small utilities and literal coercion
+// ============================================================================
 
 fn bare_none(e: &Expr) -> bool {
     let ExprKind::Path(p) = &e.kind else {

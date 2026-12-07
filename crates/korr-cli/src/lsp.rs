@@ -7,11 +7,18 @@ use std::path::{Path, PathBuf};
 
 use korr_compiler::{format_source, IdeSession};
 
+// ============================================================================
+//  LSP SERVER LOOP & CAPABILITIES — stdio JSON-RPC, zero external crates
+// ============================================================================
+
+// Hard caps so a runaway client or malformed header can't OOM the server.
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 65_536;
 const MAX_JSON_DEPTH: u32 = 64;
 const MAX_JSON_ITEMS: usize = 100_000;
 
+// Keep tokenTypes in sync with `editors/vscode/extension.js` (`tokenLegend`),
+// otherwise semantic highlighting turns into modern art.
 const INIT_RESULT: &str = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"function\",\"parameter\",\"variable\",\"type\",\"property\",\"enum\",\"enumMember\",\"method\"],\"tokenModifiers\":[]},\"full\":true}}}";
 
 pub fn serve() -> i32 {
@@ -30,6 +37,7 @@ pub fn serve() -> i32 {
         }
         match handle(&mut server, &raw, &mut output) {
             Ok(Step::Continue) => {}
+            // LSP spec: exit 0 only if `shutdown` was sent first, else 1.
             Ok(Step::Exit) => return if server.shutdown { 0 } else { 1 },
             Err(_) => return 0,
         }
@@ -89,8 +97,13 @@ enum Json {
     Object(Vec<(String, Json)>),
 }
 
+// ============================================================================
+//  JSON-RPC DISPATCH & FRAMING — routing requests to compiler IDE queries
+// ============================================================================
+
 fn handle(server: &mut Server, raw: &str, out: &mut impl Write) -> io::Result<Step> {
     let Some(msg) = parse_json(raw) else {
+        // Even on broken JSON, try to fish out `"id"` so the client gets an error instead of hanging.
         if let Some(id) = scrape_id(raw) {
             write_error(out, &id, -32700, "Parse error")?;
         }
@@ -200,6 +213,10 @@ fn write_frame(out: &mut impl Write, body: &str) -> io::Result<()> {
     out.flush()
 }
 
+// ============================================================================
+//  DOCUMENT LIFECYCLE & DIAGNOSTICS — open/change/save/close -> publish
+// ============================================================================
+
 impl Server {
     fn did_open(&mut self, params: Option<&Json>, out: &mut impl Write) -> io::Result<()> {
         let Some(params) = object_params(params) else {
@@ -270,6 +287,8 @@ impl Server {
         self.refresh(out)
     }
 
+    // Re-checks every open doc and also pushes diagnostics for sibling `.kr`
+    // files that aren't open in the editor yet (so cross-file errors still show up).
     fn refresh(&mut self, out: &mut impl Write) -> io::Result<()> {
         let uris: Vec<String> = self.docs.keys().cloned().collect();
         let mut extra: HashMap<String, Vec<Diag>> = HashMap::new();
@@ -303,6 +322,10 @@ impl Server {
         }
         Ok(())
     }
+
+    // ========================================================================
+    //  IDE REQUEST HANDLERS — hover, goto, refs, completions, rename, fmt...
+    // ========================================================================
 
     fn hover_json(&self, params: Option<&Json>) -> String {
         let Some((session, line, col, _)) = self.at(params) else {
@@ -628,6 +651,11 @@ impl Server {
         body
     }
 
+    // ========================================================================
+    //  POSITION RESOLUTION & CODE ACTIONS — 0-based LSP <-> 1-based compiler
+    // ========================================================================
+
+    // Converts LSP's 0-based (line, character) into Korr's 1-based coordinates.
     fn at(&self, params: Option<&Json>) -> Option<(IdeSession, u32, u32, String)> {
         let params = object_params(params)?;
         let uri = doc_uri(params)?;
@@ -775,6 +803,10 @@ fn diag_notification(uri: &str, diags: &[Diag]) -> String {
     body.push_str("]}}");
     body
 }
+
+// ============================================================================
+//  INCREMENTAL TEXT EDITS & JSON HELPERS — splicing & wire serialization
+// ============================================================================
 
 fn content_changes(params: &Json) -> Vec<Change> {
     let Some(items) = params.get("contentChanges").and_then(Json::as_array) else {
@@ -965,6 +997,10 @@ fn id_at(raw: &str, at: usize) -> Option<Id> {
     None
 }
 
+// ============================================================================
+//  HAND-ROLLED JSON PARSER — because pulling serde_json for 1 file felt silly
+// ============================================================================
+
 struct Parser<'a> {
     s: &'a str,
     i: usize,
@@ -1099,6 +1135,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // RFC 8259 surrogate-pair decoding so emoji in comments don't crash the parser.
     fn unicode_escape(&mut self) -> Option<char> {
         let unit = self.hex4()?;
         if (0xD800..=0xDBFF).contains(&unit) {
@@ -1198,6 +1235,7 @@ impl Json {
         let Json::Object(pairs) = self else {
             return None;
         };
+        // Last key wins, matching typical JSON object semantics.
         pairs
             .iter()
             .rev()
@@ -1230,6 +1268,10 @@ impl Json {
         }
     }
 }
+
+// ============================================================================
+//  STDIO FRAMING & UTF-16 OFFSETS — Content-Length & LSP column math
+// ============================================================================
 
 fn read_message(input: &mut impl BufRead) -> io::Result<Option<String>> {
     let Some(len) = read_headers(input)? else {
@@ -1360,6 +1402,8 @@ fn offset_at(text: &str, line: u32, character: u32) -> usize {
     }
 }
 
+// LSP insists on UTF-16 code units for column offsets; Rust strings are UTF-8.
+// Walk char-by-char so non-BMP characters don't shift every edit after them.
 fn utf16_byte(line: &str, character: u32) -> usize {
     let mut units = 0u32;
     for (byte, ch) in line.char_indices() {
@@ -1380,12 +1424,18 @@ fn hex_val(c: char) -> Option<u32> {
     }
 }
 
+// ============================================================================
+//  PROJECT SESSION & LSP WIRE SERIALIZATION — disk + unsaved buffer merge
+// ============================================================================
+
 fn root_uri(params: Option<&Json>) -> Option<PathBuf> {
     let params = object_params(params)?;
     let uri = params.get("rootUri").and_then(Json::as_str)?;
     uri_path(uri)
 }
 
+// Builds a project-wide `IdeSession` by reading sibling `.kr` files from disk
+// and then overlaying any unsaved editor buffers on top.
 fn session_for(docs: &HashMap<String, Doc>, root: Option<&Path>, uri: &str) -> Option<IdeSession> {
     let path = uri_path(uri)?;
     let text = docs.get(uri)?.text.clone();
@@ -1606,6 +1656,8 @@ fn text_end(text: &str) -> (u32, u32) {
     (last as u32, col)
 }
 
+// LSP semantic tokens are delta-encoded 5-tuples: (dLine, dCol, len, type, mods).
+// Sort first so edits or multi-pass emitters never produce negative deltas.
 fn encode_tokens(tokens: &[korr_compiler::IdeToken]) -> String {
     let mut sorted = tokens.to_vec();
     sorted.sort_by_key(|tok| (tok.line, tok.col));
