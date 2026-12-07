@@ -69,7 +69,7 @@ pub struct Type {
 pub enum TypeKind {
     Path(Path, Vec<Type>),
     Bang(Box<Type>, Box<Type>),
-    Tuple(Box<Type>, Box<Type>),
+    Tuple(Vec<Type>),
     Fn { params: Vec<Type>, ret: Box<Type> },
 }
 
@@ -247,7 +247,12 @@ pub enum ExprKind {
         params: Vec<(String, Option<Type>)>,
         body: Box<Expr>,
     },
-    Tuple(Box<Expr>, Box<Expr>),
+    Tuple(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
+    Coalesce {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
     List(Vec<Expr>),
     Repeat {
         value: Box<Expr>,
@@ -326,5 +331,5 @@ pub enum Pat {
         fields: Vec<Pat>,
         span: Span,
     },
-    Tuple(Box<Pat>, Box<Pat>, Span),
+    Tuple(Vec<Pat>, Span),
 }

@@ -240,6 +240,17 @@ pub fn korr_time_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+pub fn korr_exec(cmd: &str, args: &[String]) -> Result<String, String> {
+    let out = std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
 #[allow(dead_code)]
 pub fn korr_channel<T>() -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Receiver<T>) {
     std::sync::mpsc::channel()
@@ -961,10 +972,13 @@ fn last_path_seg(name: &str) -> &str {
 }
 
 fn channel_type_arg(ck: &Checked, call: &Expr) -> String {
-    let Some(Ty::Tuple(left, _)) = ck.exprs.get(&call.id) else {
+    let Some(Ty::Tuple(parts)) = ck.exprs.get(&call.id) else {
         return "_".into();
     };
-    match left.as_ref() {
+    let Some(left) = parts.first() else {
+        return "_".into();
+    };
+    match left {
         Ty::Named { args, .. } => args.first().map(Ty::rust).unwrap_or_else(|| "_".into()),
         _ => "_".into(),
     }
@@ -1260,11 +1274,41 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             let dots = if *inclusive { "..=" } else { ".." };
             format!("({a}{dots}{b})")
         }
-        ExprKind::Tuple(a, b) => format!(
-            "({}, {})",
-            emit_expr(ck, a, prefix),
-            emit_expr(ck, b, prefix)
-        ),
+        ExprKind::Tuple(xs) => {
+            let inner = xs
+                .iter()
+                .map(|x| emit_expr(ck, x, prefix))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
+        }
+        ExprKind::Map(entries) => {
+            let pairs = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "({}, {})",
+                        emit_expr(ck, k, prefix),
+                        emit_expr(ck, v, prefix)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("std::collections::HashMap::from([{pairs}])")
+        }
+        ExprKind::Coalesce { left, right } => {
+            let l = emit_expr(ck, left, prefix);
+            let r = emit_expr(ck, right, prefix);
+            let (recv, lazy) = match ck.exprs.get(&left.id) {
+                Some(Ty::Result(ok, err)) if **err == Ty::Infer && **ok != Ty::Infer => (
+                    format!("(({l}) as Result<{}, ()>)", ok.rust()),
+                    format!("|_| {r}"),
+                ),
+                Some(Ty::Result(_, _)) => (format!("({l})"), format!("|_| {r}")),
+                _ => (format!("({l})"), format!("|| {r}")),
+            };
+            format!("{recv}.unwrap_or_else({lazy})")
+        }
         ExprKind::Closure {
             movable,
             params,
@@ -1564,9 +1608,9 @@ fn emit_std_method(
             _ => format!("{r}.filter({a0})"),
         },
         (Ty::Iter(elem), "sum") => format!("{r}.sum::<{}>()", elem.rust()),
-        (Ty::Iter(_), "count") => format!("{r}.count() as i32"),
+        (Ty::Iter(_), "count") => format!("({r}.count() as i32)"),
         (Ty::Iter(_), "collect") => format!("{r}.collect::<Vec<_>>()"),
-        (Ty::Iter(_), "enumerate") => format!("{r}.enumerate().map(|(i, x)| (i as i32, x))"),
+        (Ty::Iter(_), "enumerate") => format!("{r}.enumerate().map(|(i, x)| ((i as i32), x))"),
         (Ty::Iter(_), "zip") => {
             let other = if args
                 .first()
@@ -1671,6 +1715,11 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
                     rendered.first().cloned().unwrap_or_default()
                 )),
                 "time_ms" => Some("korr_time_ms()".into()),
+                "exec" => Some(format!(
+                    "korr_exec(&{}, &{})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
                 "bit_and" => Some(format!(
                     "({} & {})",
                     rendered.first().cloned().unwrap_or_default(),
@@ -1738,10 +1787,10 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
         }
         if callee_s.ends_with(".len") {
             callee_s = match ty {
-                Ty::Long => format!("{callee_s}() as i64"),
-                Ty::Uint => format!("{callee_s}() as u32"),
-                Ty::Ulong => format!("{callee_s}() as u64"),
-                _ => format!("{callee_s}() as i32"),
+                Ty::Long => format!("({callee_s}() as i64)"),
+                Ty::Uint => format!("({callee_s}() as u32)"),
+                Ty::Ulong => format!("({callee_s}() as u64)"),
+                _ => format!("({callee_s}() as i32)"),
             };
             return callee_s;
         }
@@ -1888,11 +1937,14 @@ fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
     let m = if mutable { "mut " } else { "" };
     match pat {
         Pat::Bind(n) => format!("{m}{n}"),
-        Pat::Tuple(a, b, _) => format!(
-            "({}, {})",
-            emit_let_pat(a, mutable),
-            emit_let_pat(b, mutable)
-        ),
+        Pat::Tuple(xs, _) => {
+            let inner = xs
+                .iter()
+                .map(|p| emit_let_pat(p, mutable))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
+        }
         Pat::Wild => "_".into(),
         _ => "_".into(),
     }
@@ -1901,7 +1953,10 @@ fn emit_let_pat(pat: &Pat, mutable: bool) -> String {
 fn emit_for_pat(pat: &Pat) -> String {
     match pat {
         Pat::Bind(n) => n.clone(),
-        Pat::Tuple(a, b, _) => format!("({}, {})", emit_for_pat(a), emit_for_pat(b)),
+        Pat::Tuple(xs, _) => {
+            let inner = xs.iter().map(emit_for_pat).collect::<Vec<_>>().join(", ");
+            format!("({inner})")
+        }
         Pat::Wild => "_".into(),
         _ => "_".into(),
     }
@@ -1911,7 +1966,14 @@ fn emit_pat(pat: &Pat, scrut: Option<&Ty>) -> String {
     match pat {
         Pat::Wild => "_".into(),
         Pat::Bind(n) => n.clone(),
-        Pat::Tuple(a, b, _) => format!("({}, {})", emit_pat(a, None), emit_pat(b, None)),
+        Pat::Tuple(xs, _) => {
+            let inner = xs
+                .iter()
+                .map(|p| emit_pat(p, None))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({inner})")
+        }
         Pat::Lit(e) => match &e.kind {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Bool(b) => b.to_string(),
@@ -2110,7 +2172,18 @@ fn format_lit(s: &str) -> String {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 impl Checked {

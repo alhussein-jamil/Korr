@@ -59,7 +59,7 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
     if let Some(ty) = ck.exprs.get(&e.id) {
         if matches!(
             ty,
-            Ty::Tuple(_, _)
+            Ty::Tuple(_)
                 | Ty::Iter(_)
                 | Ty::Closure { .. }
                 | Ty::Fn { .. }
@@ -70,12 +70,13 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
             return false;
         }
         if let Ty::Named { path, .. } = ty {
-            if matches!(
-                path.last().map(String::as_str),
-                Some("HashMap" | "HashSet" | "Option")
-            ) && !vec_pop_or_get_call(ck, e)
-            {
-                return false;
+            match path.last().map(String::as_str) {
+                Some("HashSet") => return false,
+                Some("Option") if !vec_pop_or_get_call(ck, e) && !map_get_or_remove_call(ck, e) => {
+                    return false;
+                }
+                Some("HashMap") if !supported_map(ty) => return false,
+                _ => {}
             }
         }
     }
@@ -139,6 +140,7 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "json_stringify"
                             | "spawn"
                             | "channel"
+                            | "exec"
                     )
                 {
                     return false;
@@ -154,12 +156,51 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         }
         ExprKind::If(_)
         | ExprKind::Closure { .. }
-        | ExprKind::Tuple(_, _)
+        | ExprKind::Tuple(_)
+        | ExprKind::Map(_)
+        | ExprKind::Coalesce { .. }
         | ExprKind::List(_)
         | ExprKind::Repeat { .. }
         | ExprKind::Let { .. }
         | ExprKind::Range { .. } => false,
     }
+}
+
+fn hashmap_args(ty: &Ty) -> Option<&[Ty]> {
+    match ty {
+        Ty::Named { path, args }
+            if path.last().map(String::as_str) == Some("HashMap") && args.len() == 2 =>
+        {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+fn map_key_is_str(ty: &Ty) -> Option<bool> {
+    let args = hashmap_args(ty)?;
+    if !matches!(args[1], Ty::Int | Ty::Long) {
+        return None;
+    }
+    match &args[0] {
+        Ty::String => Some(true),
+        Ty::Int | Ty::Long => Some(false),
+        _ => None,
+    }
+}
+
+fn supported_map(ty: &Ty) -> bool {
+    map_key_is_str(ty).is_some()
+}
+
+fn map_get_or_remove_call(ck: &Checked, e: &Expr) -> bool {
+    let ExprKind::Call { callee, .. } = &e.kind else {
+        return false;
+    };
+    let ExprKind::Field { expr, name } = &callee.kind else {
+        return false;
+    };
+    matches!(name.as_str(), "get" | "remove") && ck.exprs.get(&expr.id).is_some_and(supported_map)
 }
 
 fn vec_pop_or_get_call(ck: &Checked, e: &Expr) -> bool {
@@ -190,11 +231,12 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
         ),
         Some(Ty::Vec(_)) => matches!(name, "push" | "pop" | "len" | "is_empty" | "get" | "set"),
         Some(Ty::Json) => false,
+        Some(ty @ Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("HashMap") => {
+            supported_map(ty)
+                && matches!(name, "insert" | "get" | "contains_key" | "remove" | "len")
+        }
         Some(Ty::Named { path, .. })
-            if matches!(
-                path.last().map(String::as_str),
-                Some("HashSet" | "HashMap" | "Option")
-            ) =>
+            if matches!(path.last().map(String::as_str), Some("HashSet" | "Option")) =>
         {
             false
         }
@@ -853,7 +895,9 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         ExprKind::Match { expr, arms } => gen_match(module, bcx, env, expr, arms),
         ExprKind::If(_)
         | ExprKind::Closure { .. }
-        | ExprKind::Tuple(_, _)
+        | ExprKind::Tuple(_)
+        | ExprKind::Map(_)
+        | ExprKind::Coalesce { .. }
         | ExprKind::List(_)
         | ExprKind::Repeat { .. }
         | ExprKind::Let { .. }
@@ -1126,6 +1170,13 @@ fn gen_call(
             let eight = bcx.ins().iconst(types::I64, 8);
             return call_import(module, bcx, env, "korr_vec_new", &[eight]);
         }
+        if p.segs.first().map(|s| s.name.as_str()) == Some("HashMap")
+            && p.segs.last().map(|s| s.name.as_str()) == Some("new")
+        {
+            let str_key = map_key_is_str(&expr_ty(env, _call)) == Some(true);
+            let kind = bcx.ins().iconst(types::I64, if str_key { 1 } else { 0 });
+            return call_import(module, bcx, env, "korr_map_new", &[kind]);
+        }
         let name = &p.segs[0].name;
         if let Some(func) = env.ck.index.funcs.iter().find(|f| {
             f.abi.as_deref() == Some("C")
@@ -1201,6 +1252,46 @@ fn gen_method(
                 "korr_vec_set_i64",
                 &[recv, index, value],
             ))
+        }
+        ("insert", Ty::Named { .. }) if supported_map(&ty) => {
+            let key = gen_expr(module, bcx, env, &args[0]);
+            let value = gen_expr(module, bcx, env, &args[1]);
+            let symbol = if map_key_is_str(&ty) == Some(true) {
+                "korr_map_insert_str"
+            } else {
+                "korr_map_insert_i64"
+            };
+            Some(call_import(module, bcx, env, symbol, &[recv, key, value]))
+        }
+        ("get", Ty::Named { .. }) if supported_map(&ty) => {
+            let key = gen_expr(module, bcx, env, &args[0]);
+            let symbol = if map_key_is_str(&ty) == Some(true) {
+                "korr_map_get_str"
+            } else {
+                "korr_map_get_i64"
+            };
+            Some(call_import(module, bcx, env, symbol, &[recv, key]))
+        }
+        ("remove", Ty::Named { .. }) if supported_map(&ty) => {
+            let key = gen_expr(module, bcx, env, &args[0]);
+            let symbol = if map_key_is_str(&ty) == Some(true) {
+                "korr_map_remove_str"
+            } else {
+                "korr_map_remove_i64"
+            };
+            Some(call_import(module, bcx, env, symbol, &[recv, key]))
+        }
+        ("contains_key", Ty::Named { .. }) if supported_map(&ty) => {
+            let key = gen_expr(module, bcx, env, &args[0]);
+            let symbol = if map_key_is_str(&ty) == Some(true) {
+                "korr_map_has_str"
+            } else {
+                "korr_map_has_i64"
+            };
+            Some(call_import(module, bcx, env, symbol, &[recv, key]))
+        }
+        ("len", Ty::Named { .. }) if supported_map(&ty) => {
+            Some(call_import(module, bcx, env, "korr_map_len", &[recv]))
         }
         ("len", Ty::String) => Some(call_import(module, bcx, env, "korr_str_len", &[recv])),
         ("len", _) => Some(call_import(module, bcx, env, "korr_vec_len", &[recv])),
@@ -1311,7 +1402,7 @@ fn gen_match(
 
 fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty: &Ty) -> Value {
     match pat {
-        Pat::Wild | Pat::Bind(_) | Pat::Tuple(_, _, _) => bcx.ins().iconst(types::I64, 1),
+        Pat::Wild | Pat::Bind(_) | Pat::Tuple(_, _) => bcx.ins().iconst(types::I64, 1),
         Pat::Lit(e) => {
             let lit = match &e.kind {
                 ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
@@ -1513,6 +1604,16 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     decl(module, imports, "korr_vec_len", 1, true);
     decl(module, imports, "korr_vec_get_i64", 2, true);
     decl(module, imports, "korr_vec_set_i64", 3, false);
+    decl(module, imports, "korr_map_new", 1, true);
+    decl(module, imports, "korr_map_insert_i64", 3, false);
+    decl(module, imports, "korr_map_insert_str", 3, false);
+    decl(module, imports, "korr_map_get_i64", 2, true);
+    decl(module, imports, "korr_map_get_str", 2, true);
+    decl(module, imports, "korr_map_has_i64", 2, true);
+    decl(module, imports, "korr_map_has_str", 2, true);
+    decl(module, imports, "korr_map_remove_i64", 2, true);
+    decl(module, imports, "korr_map_remove_str", 2, true);
+    decl(module, imports, "korr_map_len", 1, true);
     let mut frem = module.make_signature();
     frem.params.push(AbiParam::new(types::F64));
     frem.params.push(AbiParam::new(types::F64));
@@ -1609,6 +1710,40 @@ fn register_hosts(builder: &mut JITBuilder) {
         "korr_vec_set_i64",
         (korr_rt::korr_vec_set_i64 as *const ()).cast(),
     );
+    builder.symbol("korr_map_new", (korr_rt::korr_map_new as *const ()).cast());
+    builder.symbol(
+        "korr_map_insert_i64",
+        (korr_rt::korr_map_insert_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_insert_str",
+        (korr_rt::korr_map_insert_str as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_get_i64",
+        (korr_rt::korr_map_get_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_get_str",
+        (korr_rt::korr_map_get_str as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_has_i64",
+        (korr_rt::korr_map_has_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_has_str",
+        (korr_rt::korr_map_has_str as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_remove_i64",
+        (korr_rt::korr_map_remove_i64 as *const ()).cast(),
+    );
+    builder.symbol(
+        "korr_map_remove_str",
+        (korr_rt::korr_map_remove_str as *const ()).cast(),
+    );
+    builder.symbol("korr_map_len", (korr_rt::korr_map_len as *const ()).cast());
     builder.symbol("abs", (host_abs as *const ()).cast());
     builder.symbol("korr_frem", (host_frem as *const ()).cast());
     builder.symbol("korr_print_f64", (host_print_f64 as *const ()).cast());

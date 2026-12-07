@@ -125,9 +125,80 @@ fn t()
   let pair = channel<int>()
   assert(true)
 ",
+        "\
+@test
+fn t()
+  let mut m = HashMap<String, String>::new()
+  m.insert(\"a\", \"b\")
+  assert(m.contains_key(\"a\"))
+",
+        "\
+@test
+fn t()
+  let mut m = HashMap<int, float>::new()
+  m.insert(1, 1.5)
+  assert(m.len()==1)
+",
+        "\
+@test
+fn t()
+  let mut m = HashMap<String, int>::new()
+  m.insert(\"a\", 1)
+  match m.get(\"a\")
+    Some(n) => assert(n == 1)
+    None => assert(false)
+",
     ];
     for src in samples {
         let err = jit_tests(src).unwrap_err();
         assert_eq!(err, "JIT_FALLBACK", "{src}\n{err}");
     }
+}
+
+#[test]
+fn jit_hashmap_string_and_int_keys() {
+    jit_tests(
+        "\
+@test
+fn t()
+  let mut m = HashMap<String, int>::new()
+  assert(m.len() == 0)
+  m.insert(\"a\", 1)
+  m.insert(\"b\", 2)
+  m.get(\"a\")
+  m.get(\"missing\")
+  assert(m.len() == 2)
+  assert(m.contains_key(\"a\"))
+  assert(!m.contains_key(\"c\"))
+  m.insert(\"a\", 5)
+  assert(m.contains_key(\"a\"))
+  assert(m.len() == 2)
+  m.remove(\"b\")
+  assert(!m.contains_key(\"b\"))
+  assert(m.len() == 1)
+  let mut n = HashMap<int, int>::new()
+  assert(n.len() == 0)
+  n.insert(3, 9)
+  n.insert(0, 4)
+  n.get(3)
+  n.get(1)
+  assert(n.len() == 2)
+  assert(n.contains_key(3))
+  assert(n.contains_key(0))
+  assert(!n.contains_key(1))
+  n.remove(3)
+  assert(!n.contains_key(3))
+  assert(n.len() == 1)
+  let mut wide = HashMap<long, long>::new()
+  wide.insert(3 as long, 9 as long)
+  wide.get(3 as long)
+  wide.get(1 as long)
+  assert(wide.len() == 1)
+  assert(wide.contains_key(3 as long))
+  assert(!wide.contains_key(1 as long))
+  wide.remove(3 as long)
+  assert(wide.len() == 0)
+",
+    )
+    .expect("hashmap jit");
 }

@@ -33,6 +33,7 @@ pub(crate) enum Kind {
     LBracket,
     RBracket,
     Question,
+    QuestionQuestion,
     Plus,
     PlusEq,
     Minus,
@@ -443,7 +444,15 @@ fn lex_one(
             *depth -= 1;
             Kind::RBracket
         }
-        b'?' => Kind::Question,
+        b'?' => {
+            if *i < b.len() && b[*i] == b'?' {
+                *i += 1;
+                *col += 1;
+                Kind::QuestionQuestion
+            } else {
+                Kind::Question
+            }
+        }
         b'+' => {
             if *i < b.len() && b[*i] == b'=' {
                 *i += 1;
