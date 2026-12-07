@@ -1617,13 +1617,20 @@ fn rustc_json(stdout: &str, src: &Path) -> String {
         if !line.contains("\"compiler-message\"") || !line.contains("\"level\":\"error\"") {
             continue;
         }
-        let Some(file) = json_str(line, "file_name") else {
-            continue;
-        };
-        let Some(line_no) = json_num(line, "line_start") else {
-            continue;
-        };
         let msg = json_str(line, "message").unwrap_or_else(|| "rustc error".into());
+        let (Some(file), Some(line_no)) =
+            (json_str(line, "file_name"), json_num(line, "line_start"))
+        else {
+            if n > 0 {
+                body.push(',');
+            }
+            n += 1;
+            body.push_str(&format!(
+                "{{\"code\":\"E_RUST\",\"message\":\"{}\"}}",
+                escape_json(&msg)
+            ));
+            continue;
+        };
         let rs = fs::read_to_string(src.join(&file)).unwrap_or_default();
         let (kr_file, kl, kc) = map_rust_span(&rs, line_no);
         if n > 0 {
@@ -3600,5 +3607,15 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rustc_json_keeps_errors_without_source_spans() {
+        let cargo_out =
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"linker unavailable\",\"spans\":[]}}\n";
+        assert_eq!(
+            rustc_json(cargo_out, Path::new(".")),
+            "{\"errors\":[{\"code\":\"E_RUST\",\"message\":\"linker unavailable\"}]}"
+        );
     }
 }
