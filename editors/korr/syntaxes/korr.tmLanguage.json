@@ -30,11 +30,11 @@
       "name": "keyword.control.test.korr"
     },
     "keyword": {
-      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
+      "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|loop|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver)\\b",
       "name": "support.type.korr"
     },
     "number": {

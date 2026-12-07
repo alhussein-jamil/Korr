@@ -16,14 +16,18 @@
    There is no borrow syntax (& or &mut) at call sites: the callee mode decides.
    & is not an operator. bit_and, bit_or, and bit_not are calls. <<, >>, and ^ are operators.
    Prelude and stdlib: print/println/eprintln, to_string, arg, args, env, read_string,
-   write_string, read_line, read_bytes, write_bytes, exists, list_dir, mkdir, time_ms,
-   words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not, exec,
-   json_parse (Json!Error), json_stringify (String);
-   methods on String, Vec (sort_by takes fn(T, T) int), HashMap, HashSet
-   (insert, remove, contains, len, is_empty, iter), Option, T!E/Result, Json
-   (get, at, as_str, as_int, as_float, as_bool, is_null, len), iterators
-   (.iter, .map, .filter, .sum, .count, .collect, .any, .all, .enumerate, .zip,
-   .fold, .rev), and numerics (abs, min, max, pow).
+   write_string, read_line, read_bytes, write_bytes, exists, list_dir, mkdir, remove_file,
+   cwd, time_ms, sleep_ms, words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not,
+   exec, spawn, channel, json_parse (Json!Error), json_stringify (String);
+   methods on String (len, is_empty, is_digit, is_alpha, trim, split, lines, chars, bytes,
+   slice, index_of, repeat, contains, starts_with, ends_with, replace, to_upper, to_lower,
+   parse_int, parse_float, push_str), Vec (push, pop, len, is_empty, get, first, last, clear,
+   slice, insert, remove, contains, sort, sort_by taking fn(T, T) int, reverse, extend, join,
+   iter), HashMap, HashSet (insert, remove, contains, len, is_empty, iter), Option,
+   T!E/Result (unwrap_or, map_err, is_ok, is_err), Json (get, at, as_str, as_int, as_float,
+   as_bool, is_null, len), iterators (.iter, .map, .filter, .sum, .count, .collect, .any,
+   .all, .enumerate, .zip, .fold, .rev), and numerics (abs, min, max, pow; float: sqrt,
+   floor, ceil, round).
    exec(cmd, args) returns String!Error. args is Vec<String>. A non-zero exit is Err of stderr.
    The lowered prelude name is korr_exec.
 *)
@@ -69,6 +73,7 @@ seg           = ident , [ type_args ] ;
 block         = INDENT , stmt , { stmt } , DEDENT ;
 stmt          = let_stmt
               | return_stmt
+              | loop_stmt
               | while_stmt
               | for_stmt
               | break_stmt
@@ -78,6 +83,7 @@ stmt          = let_stmt
               | expr ;
 let_stmt      = "let" , [ "mut" ] , ( tuple_pat | ident , [ mode ] ) , "=" , expr ;
 return_stmt   = "return" , expr ;
+loop_stmt     = "loop" , block ;
 while_stmt    = "while" , cond , block ;
 for_stmt      = "for" , pattern , "in" , expr , block ;
 break_stmt    = "break" ;
