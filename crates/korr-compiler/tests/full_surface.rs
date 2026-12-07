@@ -1,7 +1,6 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use korr_compiler::{diagnostics_json, emit_rust, jit_tests};
 
@@ -13,7 +12,22 @@ fn repo_root() -> PathBuf {
 }
 
 fn korr_bin() -> PathBuf {
-    repo_root().join("target/release/korr")
+    let root = repo_root();
+    let rel = root.join("target/release/korr");
+    if rel.exists() {
+        return rel;
+    }
+    let dbg = root.join("target/debug/korr");
+    if dbg.exists() {
+        return dbg;
+    }
+    let st = Command::new("cargo")
+        .args(["build", "-p", "korr-cli"])
+        .current_dir(&root)
+        .status()
+        .expect("build korr-cli");
+    assert!(st.success(), "cargo build -p korr-cli failed");
+    dbg
 }
 
 fn run_emitted_tests(dir_name: &str, src: &str) {
