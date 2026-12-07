@@ -1,0 +1,724 @@
+const vscode = require("vscode");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+
+const collection = vscode.languages.createDiagnosticCollection("korr");
+const tokenLegend = new vscode.SemanticTokensLegend(
+  [
+    "keyword",
+    "string",
+    "number",
+    "comment",
+    "operator",
+    "function",
+    "parameter",
+    "variable",
+    "type",
+    "property",
+    "enum",
+    "enumMember",
+    "method",
+  ],
+  []
+);
+
+let lspProc = null;
+let lspReady = false;
+let lspBroken = false;
+let stopping = false;
+let lspBuf = Buffer.alloc(0);
+let readyTimer;
+let nextId = 1;
+let initId = 0;
+const opened = new Map();
+const waiters = new Map();
+let pending = [];
+
+function compilerPath() {
+  const configured = vscode.workspace.getConfiguration("korr").get("compiler");
+  if (configured && fs.existsSync(configured)) return configured;
+  const folders = vscode.workspace.workspaceFolders || [];
+  for (const folder of folders) {
+    for (const rel of ["target/release/korr", "target/debug/korr"]) {
+      const candidate = path.join(folder.uri.fsPath, rel);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return "korr";
+}
+
+function send(method, params, id) {
+  if (!lspProc || !lspProc.stdin || !lspProc.stdin.writable) return;
+  const msg = { jsonrpc: "2.0", method, params: params || {} };
+  if (id !== undefined) msg.id = id;
+  const body = JSON.stringify(msg);
+  lspProc.stdin.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+}
+
+function failLsp() {
+  if (stopping || lspBroken) return;
+  lspBroken = true;
+  lspReady = false;
+  clearTimeout(readyTimer);
+  const proc = lspProc;
+  lspProc = null;
+  opened.clear();
+  for (const [, resolve] of waiters) resolve(null);
+  waiters.clear();
+  pending = [];
+  if (proc) proc.kill();
+  for (const document of vscode.workspace.textDocuments) {
+    if (document.languageId === "korr") lintWithCheck(document);
+  }
+}
+
+function onLspMessage(msg) {
+  if (lspBroken || stopping || !msg || typeof msg !== "object") return;
+  if (msg.id !== undefined && waiters.has(msg.id)) {
+    const resolve = waiters.get(msg.id);
+    waiters.delete(msg.id);
+    resolve(msg.result === undefined ? null : msg.result);
+  }
+  if (msg.id === initId && msg.result && msg.result.capabilities) {
+    lspReady = true;
+    clearTimeout(readyTimer);
+    send("initialized", {});
+    const jobs = pending.splice(0, pending.length);
+    for (const job of jobs) job();
+  }
+  if (msg.method === "textDocument/publishDiagnostics" && msg.params) {
+    applyLspDiagnostics(msg.params);
+  }
+}
+
+function applyLspDiagnostics(params) {
+  let uri;
+  try {
+    uri = vscode.Uri.parse(params.uri);
+  } catch {
+    return;
+  }
+  const diagnostics = (params.diagnostics || []).map((d) => {
+    const item = new vscode.Diagnostic(toRange(d.range), d.message || "error", vscode.DiagnosticSeverity.Error);
+    item.source = "korr";
+    if (typeof d.code === "string") item.code = d.code;
+    else if (d.code && typeof d.code.value === "string") item.code = d.code.value;
+    return item;
+  });
+  collection.set(uri, diagnostics);
+}
+
+function drainLsp() {
+  while (true) {
+    const headerEnd = lspBuf.indexOf("\r\n\r\n");
+    if (headerEnd < 0) return;
+    const header = lspBuf.slice(0, headerEnd).toString("utf8");
+    const match = /Content-Length:\s*(\d+)/i.exec(header);
+    if (!match) {
+      lspBuf = lspBuf.slice(headerEnd + 4);
+      continue;
+    }
+    const len = Number(match[1]);
+    const start = headerEnd + 4;
+    if (lspBuf.length < start + len) return;
+    const body = lspBuf.slice(start, start + len).toString("utf8");
+    lspBuf = lspBuf.slice(start + len);
+    try {
+      onLspMessage(JSON.parse(body));
+    } catch {
+      /* skip a bad frame and keep the session */
+    }
+  }
+}
+
+function startLsp() {
+  if (lspBroken) return false;
+  if (lspProc) return true;
+  const bin = compilerPath();
+  if (bin !== "korr" && !fs.existsSync(bin)) return false;
+  let child;
+  try {
+    child = spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
+  } catch {
+    return false;
+  }
+  lspProc = child;
+  lspBuf = Buffer.alloc(0);
+  lspReady = false;
+  child.stderr.on("data", () => {});
+  child.stdout.on("data", (chunk) => {
+    lspBuf = Buffer.concat([lspBuf, chunk]);
+    drainLsp();
+  });
+  child.stdin.on("error", () => failLsp());
+  child.on("error", () => failLsp());
+  child.on("close", () => {
+    lspProc = null;
+    lspReady = false;
+    if (!stopping) failLsp();
+  });
+  const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+  initId = nextId++;
+  send(
+    "initialize",
+    {
+      processId: process.pid,
+      rootUri: folder ? folder.uri.toString() : null,
+      capabilities: {
+        textDocument: {
+          synchronization: { didSave: true },
+          completion: { completionItem: { snippetSupport: false } },
+        },
+      },
+    },
+    initId
+  );
+  clearTimeout(readyTimer);
+  readyTimer = setTimeout(() => {
+    if (!lspReady) failLsp();
+  }, 4000);
+  return true;
+}
+
+function request(method, params) {
+  return new Promise((resolve) => {
+    const run = () => {
+      if (!lspProc || !lspReady) {
+        resolve(null);
+        return;
+      }
+      const id = nextId++;
+      waiters.set(id, resolve);
+      send(method, params, id);
+      setTimeout(() => {
+        if (waiters.has(id)) {
+          waiters.delete(id);
+          resolve(null);
+        }
+      }, 8000);
+    };
+    if (!startLsp()) {
+      resolve(null);
+      return;
+    }
+    if (lspReady) run();
+    else pending.push(run);
+  });
+}
+
+function syncDocument(document) {
+  if (!lspProc || !lspReady || document.languageId !== "korr") return;
+  const uri = document.uri.toString();
+  const text = document.getText();
+  if (!opened.has(uri)) {
+    opened.set(uri, document.version);
+    send("textDocument/didOpen", {
+      textDocument: { uri, languageId: "korr", version: document.version, text },
+    });
+  } else if (opened.get(uri) !== document.version) {
+    opened.set(uri, document.version);
+    send("textDocument/didChange", {
+      textDocument: { uri, version: document.version },
+      contentChanges: [{ text }],
+    });
+  }
+}
+
+function ensureDoc(document) {
+  return new Promise((resolve) => {
+    const run = () => {
+      syncDocument(document);
+      resolve();
+    };
+    if (!startLsp()) {
+      resolve();
+      return;
+    }
+    if (lspReady) run();
+    else pending.push(run);
+  });
+}
+
+function toRange(range) {
+  const start = (range && range.start) || { line: 0, character: 0 };
+  const end = (range && range.end) || { line: start.line || 0, character: (start.character || 0) + 1 };
+  return new vscode.Range(start.line || 0, start.character || 0, end.line || 0, end.character || 0);
+}
+
+function toLocation(loc) {
+  if (!loc || !loc.uri) return null;
+  return new vscode.Location(vscode.Uri.parse(loc.uri), toRange(loc.range));
+}
+
+function docUri(document) {
+  return { textDocument: { uri: document.uri.toString() } };
+}
+
+function posParams(document, position) {
+  return {
+    textDocument: { uri: document.uri.toString() },
+    position: { line: position.line, character: position.character },
+  };
+}
+
+function wordEnd(text, col) {
+  let i = Math.max(0, col);
+  if (i >= text.length) return text.length;
+  while (i < text.length && /[A-Za-z0-9_]/.test(text[i])) i += 1;
+  return i === col ? Math.min(text.length, col + 1) : i;
+}
+
+function lintWithCheck(document) {
+  if (document.languageId !== "korr") return;
+  const bin = compilerPath();
+  const child = spawn(bin, ["check", "-"], { cwd: path.dirname(document.uri.fsPath || ".") });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  child.on("error", () => {
+    const item = new vscode.Diagnostic(
+      new vscode.Range(0, 0, 0, 1),
+      `Korr compiler not found (${bin}). Set korr.compiler.`,
+      vscode.DiagnosticSeverity.Warning
+    );
+    item.source = "korr";
+    collection.set(document.uri, [item]);
+  });
+  child.on("close", () => {
+    let payload;
+    try {
+      payload = JSON.parse(stdout);
+    } catch {
+      if (stderr.trim()) {
+        const item = new vscode.Diagnostic(new vscode.Range(0, 0, 0, 1), stderr.trim(), vscode.DiagnosticSeverity.Error);
+        item.source = "korr";
+        collection.set(document.uri, [item]);
+      }
+      return;
+    }
+    const diagnostics = (payload.errors || []).map((error) => {
+      const line = Math.max(0, (error.line || 1) - 1);
+      const col = Math.max(0, (error.col || 1) - 1);
+      const text = document.lineAt(Math.min(line, document.lineCount - 1)).text;
+      const end = wordEnd(text, col);
+      const item = new vscode.Diagnostic(new vscode.Range(line, col, line, end), error.message || "error", vscode.DiagnosticSeverity.Error);
+      item.source = "korr";
+      item.code = error.code;
+      return item;
+    });
+    collection.set(document.uri, diagnostics);
+  });
+  child.stdin.write(document.getText());
+  child.stdin.end();
+}
+
+let timer;
+function schedule(document) {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (!startLsp()) {
+      lintWithCheck(document);
+      return;
+    }
+    const job = () => syncDocument(document);
+    if (lspReady) job();
+    else pending.push(job);
+  }, 200);
+}
+
+function completionKind(kind) {
+  const map = {
+    2: vscode.CompletionItemKind.Method,
+    3: vscode.CompletionItemKind.Function,
+    5: vscode.CompletionItemKind.Field,
+    6: vscode.CompletionItemKind.Variable,
+    9: vscode.CompletionItemKind.Module,
+    13: vscode.CompletionItemKind.Enum,
+    14: vscode.CompletionItemKind.Keyword,
+    20: vscode.CompletionItemKind.EnumMember,
+    22: vscode.CompletionItemKind.Struct,
+  };
+  return map[kind] || vscode.CompletionItemKind.Text;
+}
+
+function symbolKind(kind) {
+  const map = {
+    2: vscode.SymbolKind.Module,
+    8: vscode.SymbolKind.Field,
+    10: vscode.SymbolKind.Enum,
+    12: vscode.SymbolKind.Function,
+    13: vscode.SymbolKind.Variable,
+    22: vscode.SymbolKind.EnumMember,
+    23: vscode.SymbolKind.Struct,
+  };
+  return map[kind] || vscode.SymbolKind.Variable;
+}
+
+function toDocumentSymbol(symbol) {
+  const item = new vscode.DocumentSymbol(
+    symbol.name || "",
+    "",
+    symbolKind(symbol.kind),
+    toRange(symbol.range),
+    toRange(symbol.selectionRange || symbol.range)
+  );
+  item.children = (symbol.children || []).map(toDocumentSymbol);
+  return item;
+}
+
+function runTool(args, cwd) {
+  return new Promise((resolve) => {
+    const bin = compilerPath();
+    const child = spawn(bin, args, { cwd: cwd || undefined });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", () => resolve({ code: 1, stdout, stderr: `Korr compiler not found (${bin})` }));
+    child.on("close", (code) => resolve({ code: code || 0, stdout, stderr }));
+  });
+}
+
+function activeKorr() {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.document.languageId !== "korr") return null;
+  return editor;
+}
+
+function registerProviders(context) {
+  const sel = { language: "korr" };
+  context.subscriptions.push(
+    vscode.languages.registerHoverProvider(sel, {
+      async provideHover(document, position) {
+        await ensureDoc(document);
+        const result = await request("textDocument/hover", posParams(document, position));
+        if (!result || !result.contents) return null;
+        const text = typeof result.contents === "string" ? result.contents : result.contents.value;
+        if (!text) return null;
+        return new vscode.Hover(text);
+      },
+    }),
+    vscode.languages.registerDefinitionProvider(sel, {
+      async provideDefinition(document, position) {
+        await ensureDoc(document);
+        const result = await request("textDocument/definition", posParams(document, position));
+        return toLocation(result);
+      },
+    }),
+    vscode.languages.registerReferenceProvider(sel, {
+      async provideReferences(document, position) {
+        await ensureDoc(document);
+        const result = await request("textDocument/references", {
+          ...posParams(document, position),
+          context: { includeDeclaration: true },
+        });
+        if (!Array.isArray(result)) return [];
+        return result.map(toLocation).filter(Boolean);
+      },
+    }),
+    vscode.languages.registerCompletionItemProvider(
+      sel,
+      {
+        async provideCompletionItems(document, position) {
+          await ensureDoc(document);
+          const result = await request("textDocument/completion", posParams(document, position));
+          const items = (result && result.items) || [];
+          return items.map((item) => {
+            const done = new vscode.CompletionItem(item.label || "", completionKind(item.kind));
+            done.detail = item.detail || "";
+            return done;
+          });
+        },
+      },
+      "."
+    ),
+    vscode.languages.registerSignatureHelpProvider(
+      sel,
+      {
+        async provideSignatureHelp(document, position) {
+          await ensureDoc(document);
+          const result = await request("textDocument/signatureHelp", posParams(document, position));
+          if (!result || !Array.isArray(result.signatures) || result.signatures.length === 0) return null;
+          const help = new vscode.SignatureHelp();
+          help.signatures = result.signatures.map((sig) => {
+            const item = new vscode.SignatureInformation(sig.label || "");
+            item.parameters = (sig.parameters || []).map((param) => new vscode.ParameterInformation(param.label || ""));
+            return item;
+          });
+          help.activeSignature = result.activeSignature || 0;
+          help.activeParameter = result.activeParameter || 0;
+          return help;
+        },
+      },
+      "(",
+      ","
+    ),
+    vscode.languages.registerDocumentSymbolProvider(sel, {
+      async provideDocumentSymbols(document) {
+        await ensureDoc(document);
+        const result = await request("textDocument/documentSymbol", docUri(document));
+        if (!Array.isArray(result)) return [];
+        return result.map(toDocumentSymbol);
+      },
+    }),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query) {
+        const result = await request("workspace/symbol", { query: query || "" });
+        if (!Array.isArray(result)) return [];
+        return result
+          .map((symbol) => {
+            const loc = toLocation(symbol.location);
+            if (!loc) return null;
+            return new vscode.SymbolInformation(symbol.name || "", symbolKind(symbol.kind), "", loc);
+          })
+          .filter(Boolean);
+      },
+    }),
+    vscode.languages.registerRenameProvider(sel, {
+      async prepareRename(document, position) {
+        await ensureDoc(document);
+        const result = await request("textDocument/prepareRename", posParams(document, position));
+        if (!result || !result.range) throw new Error("This symbol cannot be renamed");
+        return { range: toRange(result.range), placeholder: document.getText(toRange(result.range)) };
+      },
+      async provideRenameEdits(document, position, newName) {
+        await ensureDoc(document);
+        const result = await request("textDocument/rename", { ...posParams(document, position), newName });
+        if (!result) throw new Error("This symbol cannot be renamed");
+        const edit = new vscode.WorkspaceEdit();
+        const changes = result.changes || {};
+        for (const [uri, edits] of Object.entries(changes)) {
+          for (const change of edits) {
+            edit.replace(vscode.Uri.parse(uri), toRange(change.range), change.newText || "");
+          }
+        }
+        return edit;
+      },
+    }),
+    vscode.languages.registerDocumentFormattingEditProvider(sel, {
+      async provideDocumentFormattingEdits(document) {
+        await ensureDoc(document);
+        const result = await request("textDocument/formatting", docUri(document));
+        if (!Array.isArray(result)) return [];
+        return result.map((edit) => vscode.TextEdit.replace(toRange(edit.range), edit.newText || ""));
+      },
+    }),
+    vscode.languages.registerFoldingRangeProvider(sel, {
+      async provideFoldingRanges(document) {
+        await ensureDoc(document);
+        const result = await request("textDocument/foldingRange", docUri(document));
+        if (!Array.isArray(result)) return [];
+        return result.map(
+          (fold) => new vscode.FoldingRange(fold.startLine || 0, fold.endLine || 0, vscode.FoldingRangeKind.Region)
+        );
+      },
+    }),
+    vscode.languages.registerDocumentSemanticTokensProvider(
+      sel,
+      {
+        async provideDocumentSemanticTokens(document) {
+          await ensureDoc(document);
+          const result = await request("textDocument/semanticTokens/full", docUri(document));
+          const data = (result && result.data) || [];
+          const builder = new vscode.SemanticTokensBuilder(tokenLegend);
+          let line = 0;
+          let character = 0;
+          for (let i = 0; i + 4 < data.length; i += 5) {
+            const dline = data[i];
+            line += dline;
+            character = dline === 0 ? character + data[i + 1] : data[i + 1];
+            builder.push(line, character, data[i + 2], data[i + 3], data[i + 4] || 0);
+          }
+          return builder.build();
+        },
+      },
+      tokenLegend
+    ),
+    vscode.languages.registerInlayHintsProvider(sel, {
+      async provideInlayHints(document, range) {
+        await ensureDoc(document);
+        const result = await request("textDocument/inlayHint", {
+          ...docUri(document),
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          },
+        });
+        if (!Array.isArray(result)) return [];
+        return result.map((hint) => {
+          const pos = hint.position || { line: 0, character: 0 };
+          return new vscode.InlayHint(
+            new vscode.Position(pos.line || 0, pos.character || 0),
+            hint.label || "",
+            vscode.InlayHintKind.Parameter
+          );
+        });
+      },
+    }),
+    vscode.languages.registerCodeActionsProvider(sel, {
+      async provideCodeActions(document, range) {
+        await ensureDoc(document);
+        const result = await request("textDocument/codeAction", {
+          ...docUri(document),
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          },
+          context: { diagnostics: [] },
+        });
+        if (!Array.isArray(result)) return [];
+        return result.map((action) => {
+          const item = new vscode.CodeAction(action.title || "Fix", vscode.CodeActionKind.QuickFix);
+          if (action.edit && action.edit.changes) {
+            item.edit = new vscode.WorkspaceEdit();
+            for (const [uri, edits] of Object.entries(action.edit.changes)) {
+              for (const change of edits) {
+                item.edit.replace(vscode.Uri.parse(uri), toRange(change.range), change.newText || "");
+              }
+            }
+          }
+          return item;
+        });
+      },
+    }),
+    vscode.languages.registerCodeLensProvider(sel, {
+      async provideCodeLenses(document) {
+        await ensureDoc(document);
+        const result = await request("textDocument/codeLens", docUri(document));
+        if (!Array.isArray(result)) return [];
+        return result.map((lens) => {
+          const cmd = lens.command || {};
+          return new vscode.CodeLens(toRange(lens.range), {
+            title: cmd.title || "Run test",
+            command: cmd.command || "korr.runTest",
+            arguments: cmd.arguments || [],
+          });
+        });
+      },
+    })
+  );
+}
+
+function registerCommands(context) {
+  context.subscriptions.push(
+    vscode.commands.registerCommand("korr.restart", () => {
+      stopping = true;
+      clearTimeout(readyTimer);
+      const proc = lspProc;
+      lspProc = null;
+      lspReady = false;
+      opened.clear();
+      for (const [, resolve] of waiters) resolve(null);
+      waiters.clear();
+      pending = [];
+      if (proc) proc.kill();
+      stopping = false;
+      lspBroken = false;
+      for (const document of vscode.workspace.textDocuments) {
+        if (document.languageId === "korr") schedule(document);
+      }
+    }),
+    vscode.commands.registerCommand("korr.check", async () => {
+      const editor = activeKorr();
+      if (!editor) return;
+      await ensureDoc(editor.document);
+      if (!lspReady) lintWithCheck(editor.document);
+    }),
+    vscode.commands.registerCommand("korr.test", async () => {
+      const editor = activeKorr();
+      const folder = editor ? path.dirname(editor.document.uri.fsPath) : undefined;
+      const target = editor ? editor.document.uri.fsPath : ".";
+      const result = await runTool(["test", target], folder);
+      const text = (result.stderr || result.stdout || "ok").trim();
+      if (result.code === 0) vscode.window.showInformationMessage("Korr tests passed");
+      else vscode.window.showErrorMessage(text || "Korr tests failed");
+    }),
+    vscode.commands.registerCommand("korr.run", async () => {
+      const editor = activeKorr();
+      if (!editor) return;
+      const folder = path.dirname(editor.document.uri.fsPath);
+      const result = await runTool(["run", editor.document.uri.fsPath], folder);
+      const text = (result.stdout || result.stderr || "").trim();
+      if (result.code === 0) vscode.window.showInformationMessage(text || "Korr run finished");
+      else vscode.window.showErrorMessage(text || "Korr run failed");
+    }),
+    vscode.commands.registerCommand("korr.format", () => {
+      const editor = activeKorr();
+      if (!editor) return;
+      return vscode.commands.executeCommand("editor.action.formatDocument");
+    }),
+    vscode.commands.registerCommand("korr.runTest", async (uri, name) => {
+      const target = typeof uri === "string" ? vscode.Uri.parse(uri).fsPath : uri;
+      if (!target || !name) return;
+      const result = await runTool(["test", target, name], path.dirname(target));
+      const text = (result.stderr || result.stdout || "").trim();
+      if (result.code === 0) vscode.window.showInformationMessage(`${name} passed`);
+      else vscode.window.showErrorMessage(text || `${name} failed`);
+    })
+  );
+}
+
+function activate(context) {
+  context.subscriptions.push(collection);
+  const kick = (document) => {
+    if (document.languageId === "korr") schedule(document);
+  };
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(kick));
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => kick(event.document)));
+  context.subscriptions.push(
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      if (document.languageId !== "korr" || !lspReady) return;
+      send("textDocument/didSave", { textDocument: { uri: document.uri.toString() }, text: document.getText() });
+    })
+  );
+  context.subscriptions.push(
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      collection.delete(document.uri);
+      const uri = document.uri.toString();
+      opened.delete(uri);
+      if (lspReady && lspProc) send("textDocument/didClose", { textDocument: { uri } });
+    })
+  );
+  registerProviders(context);
+  registerCommands(context);
+  for (const document of vscode.workspace.textDocuments) kick(document);
+}
+
+function deactivate() {
+  stopping = true;
+  clearTimeout(timer);
+  clearTimeout(readyTimer);
+  const proc = lspProc;
+  lspProc = null;
+  for (const [, resolve] of waiters) resolve(null);
+  waiters.clear();
+  if (!proc) return;
+  try {
+    const shutdown = JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "shutdown" });
+    const exit = JSON.stringify({ jsonrpc: "2.0", method: "exit" });
+    const payload =
+      `Content-Length: ${Buffer.byteLength(shutdown)}\r\n\r\n${shutdown}` +
+      `Content-Length: ${Buffer.byteLength(exit)}\r\n\r\n${exit}`;
+    proc.stdin.write(payload, () => {
+      try {
+        proc.stdin.end();
+      } catch {
+        proc.kill();
+      }
+    });
+  } catch {
+    proc.kill();
+  }
+}
+
+module.exports = { activate, deactivate };

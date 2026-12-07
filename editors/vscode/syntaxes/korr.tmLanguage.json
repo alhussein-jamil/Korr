@@ -5,6 +5,7 @@
     { "include": "#comment" },
     { "include": "#string" },
     { "include": "#test" },
+    { "include": "#decl" },
     { "include": "#keyword" },
     { "include": "#type" },
     { "include": "#number" },
@@ -28,6 +29,24 @@
     "test": {
       "match": "@test\\b",
       "name": "keyword.control.test.korr"
+    },
+    "decl": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.korr" },
+            "2": { "name": "entity.name.function.korr" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.korr" },
+            "2": { "name": "entity.name.type.korr" }
+          }
+        }
+      ]
     },
     "keyword": {
       "match": "\\b(fn|struct|enum|impl|extern|mod|use|let|mut|if|else|loop|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",

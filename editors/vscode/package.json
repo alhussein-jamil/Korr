@@ -9,7 +9,15 @@
   },
   "categories": ["Programming Languages", "Linters"],
   "main": "./extension.js",
-  "activationEvents": ["onLanguage:korr"],
+  "activationEvents": [
+    "onLanguage:korr",
+    "onCommand:korr.restart",
+    "onCommand:korr.check",
+    "onCommand:korr.test",
+    "onCommand:korr.run",
+    "onCommand:korr.format",
+    "onCommand:korr.runTest"
+  ],
   "contributes": {
     "configuration": {
       "title": "Korr",
@@ -52,6 +60,34 @@
         "editor.tabSize": 2,
         "editor.insertSpaces": true
       }
+    },
+    "snippets": [
+      {
+        "language": "korr",
+        "path": "./snippets/korr.json"
+      }
+    ],
+    "commands": [
+      { "command": "korr.restart", "title": "Korr: Restart Language Server" },
+      { "command": "korr.check", "title": "Korr: Check" },
+      { "command": "korr.test", "title": "Korr: Test", "icon": "$(beaker)" },
+      { "command": "korr.run", "title": "Korr: Run", "icon": "$(play)" },
+      { "command": "korr.format", "title": "Korr: Format" },
+      { "command": "korr.runTest", "title": "Korr: Run Test" }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "korr.run",
+          "when": "editorLangId == korr",
+          "group": "navigation"
+        },
+        {
+          "command": "korr.test",
+          "when": "editorLangId == korr",
+          "group": "navigation"
+        }
+      ]
     }
   }
 }

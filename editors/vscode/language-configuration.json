@@ -22,5 +22,15 @@
   "indentationRules": {
     "increaseIndentPattern": "^\\s*(fn|struct|enum|impl|mod|extern|if|else|while|for|match)\\b.*$",
     "decreaseIndentPattern": "^\\s*else\\b"
-  }
+  },
+  "folding": {
+    "offSide": true
+  },
+  "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*(fn|struct|enum|impl|mod|extern|if|else|while|for|match)\\b.*$",
+      "action": { "indent": "indent" }
+    }
+  ]
 }

@@ -2,7 +2,7 @@
 # Install the Korr language extension into Cursor/Grok Build and VS Code.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-src=$root/editors/korr
+src=$root/editors/vscode
 seti_json=/usr/share/cursor/resources/app/extensions/theme-seti/icons/vs-seti-icon-theme.json
 seti_font=/usr/share/cursor/resources/app/extensions/theme-seti/icons/seti.woff
 if [ ! -f "$seti_json" ] && [ -n "${VSCODE_SETI:-}" ]; then
@@ -67,13 +67,5 @@ rows = [r for r in rows if r.get("identifier", {}).get("id") != "korr.korr"]
 rows.append(entry)
 ext.write_text(json.dumps(rows, indent=2) + "\n")
 
-def set_theme(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(path.read_text()) if path.is_file() else {}
-    data.setdefault("workbench.iconTheme", "korr-seti")
-    path.write_text(json.dumps(data, indent=4) + "\n")
-
-set_theme(Path.home() / ".config/Cursor/User/settings.json")
-set_theme(Path.home() / ".config/Code/User/settings.json")
 print("installed")
 PY

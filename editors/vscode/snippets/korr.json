@@ -1,0 +1,37 @@
+{
+  "fn": {
+    "prefix": "fn",
+    "body": ["fn ${1:name}(${2:x} r ${3:int}) ${4:int}", "  ${0}"],
+    "description": "Function"
+  },
+  "struct": {
+    "prefix": "struct",
+    "body": ["struct ${1:Name}", "  ${2:field} ${3:int}"],
+    "description": "Struct"
+  },
+  "enum": {
+    "prefix": "enum",
+    "body": ["enum ${1:Name}", "  ${2:Variant}"],
+    "description": "Enum"
+  },
+  "impl": {
+    "prefix": "impl",
+    "body": ["impl ${1:Name}", "  fn ${2:method}(self r ${1:Name}) ${3:int}", "    ${0}"],
+    "description": "Impl block"
+  },
+  "test": {
+    "prefix": "test",
+    "body": ["@test", "fn ${1:checks}()", "  assert(${0})"],
+    "description": "Test function"
+  },
+  "if": {
+    "prefix": "if",
+    "body": ["if ${1:cond}", "  ${0}"],
+    "description": "If"
+  },
+  "match": {
+    "prefix": "match",
+    "body": ["match ${1:value}", "  ${2:Pat} => ${0}"],
+    "description": "Match"
+  }
+}
