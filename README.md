@@ -28,9 +28,9 @@
 Modern coding agents burn tokens on syntactic noise and wait seconds per edit for compilation feedback. Korr keeps Rust's ownership safety and native performance while stripping ceremony to the bone:
 
 - **2-space indentation, zero braces or semicolons** — fewer tokens per program, fewer syntax errors.
-- **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites.
-- **Compact `T!E` errors and `?` / `??`** — `?` auto-coerces any `T!E` error into `T!Error`, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
-- **Batteries-included systems & net surface** — `trait` / `<T: Bound>`, `const`, `pub`, `defer`, default/named args, `korr.toml` Cargo deps, `@repr(C)` + `[T; N]` + `unsafe`, plus `TcpListener`, `TcpStream`, `http_get`, and channel timeouts.
+- **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` without lifetime annotations.
+- **Compact `T!E` & typed error unions `T!(E1 | E2 | ...)`** — `?` auto-lifts constituent errors or sub-unions into `T!(E1 | E2)` and auto-coerces into `T!Error`, `Err(val)` wraps into the union, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
+- **Batteries-included systems & net surface** — `trait` / `<T: Bound>`, `const`, `pub`, `defer`, default/named args, `korr.toml` Cargo deps, `@repr(C)` + `[T; N]` + `unsafe`, plus `TcpListener`, `TcpStream`, `http_get`, `http_post`, and colorless `select` over channels + timeouts.
 - **Two-tier compiler** — Tier 1 Cranelift JIT runs `@test` suites in milliseconds; Tier 2 lowers deterministically to Rust + LLVM/LTO for zero-overhead native binaries.
 - **Agent-native tooling** — `korr --spec` prints the entire language card in ~500 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints.
 
@@ -96,23 +96,40 @@ fn bump(p w Point)
   p.x += 1
 ```
 
-`r` is a shared loan, `w` is an exclusive mutable loan, and `own` moves ownership. Call sites pass values by name — never `&` or `&mut`.
+`r` is a shared loan, `w` is an exclusive mutable loan, and `own` moves ownership. Call sites pass values by name — never `&` or `&mut`. In Rust lowering, `r String` becomes `&str` and `r Vec<T>` becomes `&[T]` zero-copy with no lifetime annotations.
 
-### Error handling, `??`, maps, and interpolation
+### Error handling, unions, `??`, maps, and interpolation
 
 ```korr
+struct IoErr
+  msg String
+
+struct ParseErr
+  line int
+
 fn parse_port(s r String) int!Error
   let n = s.parse_int()?
   if n < 1 || n > 65535
     return Err("port out of range: {n}")
   Ok(n)
 
+fn load_port(s r String) int!(IoErr | ParseErr)
+  if s.is_empty()
+    return Err(IoErr{msg: "empty"})
+  let n = s.parse_int().map_err(|_| ParseErr{line: 1})?
+  Ok(n)
+
 fn main()
   let cfg = {"host": "127.0.0.1", "port": "8080"}
   let host = cfg.get("host") ?? "localhost"
   let port = parse_port(cfg.get("port") ?? "80") ?? 80
-  print("listening on {host}:{port}")
+  match load_port(cfg.get("port") ?? "")
+    Ok(p) => print("listening on {host}:{p}")
+    Err(IoErr(e)) => eprintln("io: {e.msg}")
+    Err(ParseErr(e)) => eprintln("parse line {e.line} (fallback {port})")
 ```
+
+Typed error unions `T!(E1 | E2 | ...)` auto-lift `?` from any constituent error or sub-union, wrap `Err(val)` directly, and match cleanly on variants.
 
 ### Pattern matching, loops, closures, and `@test`
 
@@ -175,6 +192,7 @@ struct Packet
 
 fn fetch_status(url r String) String!Error
   let body = http_get(url)?
+  let _ack = http_post(url, body)?
   Ok(body)
 
 fn ping_tcp(addr r String = "127.0.0.1:8080") String!Error
@@ -191,10 +209,14 @@ fn ping_tcp(addr r String = "127.0.0.1:8080") String!Error
   let msg = conn.read_line()?
   conn.write("pong:{msg}\n")?
   h.join()
-  Ok(rx.recv_timeout(500) ?? rx.try_recv() ?? "timeout")
+  let mut out = "timeout"
+  select
+    reply = rx.recv() => out = reply
+    timeout(500) => out = rx.try_recv() ?? "timeout"
+  Ok(out)
 ```
 
-Use `@repr(C)`, fixed-size stack arrays `[T; N]`, and `unsafe` blocks when interfacing with C ABI layouts or raw pointers via `extern "C"`.
+Use colorless `select` with indented channel arms (`msg = rx.recv() => ...`) and optional `timeout(ms) => ...` without async/await coloring, `http_get`/`http_post` for HTTP, and `@repr(C)`, fixed-size stack arrays `[T; N]`, and `unsafe` blocks when interfacing with C ABI layouts or raw pointers via `extern "C"`.
 
 ### `korr.toml` & Rust crate dependencies
 
@@ -207,7 +229,17 @@ version = "0.1.0"
 
 [deps]
 serde_json = "1.0"
-my_local = { path = "../my_local", features = ["fast"] }
+addlib = { path = "../addlib" }
+```
+
+In `extern "Rust"` blocks, both bare (`add_ten(32)`) and qualified (`addlib::add_ten(32)`) calls resolve cleanly:
+
+```korr
+extern "Rust"
+  fn addlib::add_ten(x r int) int
+
+fn main()
+  println("{addlib::add_ten(32)} == {add_ten(32)}")
 ```
 
 Full language surface also includes tuples, `HashSet<T>`, `Json`, iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), and OS prelude (`read_string`, `write_string`, `list_dir`, `mkdir`, `remove_file`, `cwd`, `exec`, `time_ms`, `sleep_ms`).

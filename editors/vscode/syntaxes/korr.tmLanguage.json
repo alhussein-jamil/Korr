@@ -49,7 +49,7 @@
       ]
     },
     "keyword": {
-      "match": "\\b(pub|const|fn|struct|enum|trait|impl|extern|mod|use|let|mut|defer|unsafe|if|else|loop|while|for|in|match|return|break|continue|as|self|true|false|move|r|w|own)\\b",
+      "match": "\\b(pub|const|fn|struct|enum|trait|impl|extern|mod|use|let|mut|defer|unsafe|if|else|loop|while|for|in|match|select|return|break|continue|as|self|true|false|move|r|w|own)\\b",
       "name": "keyword.control.korr"
     },
     "type": {

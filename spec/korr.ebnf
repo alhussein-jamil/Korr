@@ -5,18 +5,21 @@
    Primitive type names: bool, byte, int, long, uint, ulong, float, String.
    byte/int/long/uint/ulong/float lower to u8/i32/i64/u32/u64/f64.
    Built-in generic, concurrency, net, and error types: Vec<T>, HashMap<K, V>, HashSet<T>, Option<T>,
-   Result<T, E>, Json, T!E (lowers to Result<T, E>), Error (String), Handle<T>, Sender<T>, Receiver<T>,
+   Result<T, E>, Json, T!E (lowers to Result<T, E>), T!(E1 | E2 | ...) (typed error union),
+   Error (String), Handle<T>, Sender<T>, Receiver<T>,
    TcpListener, TcpStream, fixed-size stack arrays [T; N],
    tuple types (A, B, ...) with at least two elements ((A) is grouping, not a tuple),
    and function types fn(T, ...) R.
    Tuple expressions and patterns need at least two elements. (a) is grouping.
    ?? is lazy and binds looser than ||. Option<T> ?? b and T!E ?? b both yield T.
-   ? propagates errors and auto-coerces any T!E error into T!Error.
+   ? propagates errors, auto-lifts constituent errors or sub-unions into T!(E1 | E2 | ...),
+   and auto-coerces any T!E error into T!Error.
    defer expr schedules LIFO block-exit cleanup. unsafe introduces an unchecked block.
    pub grants module visibility on fn, struct, enum, const, trait, and mod.
    A bare {"k": v} literal is HashMap<String, V>. Keys are strings. Name{field: expr} is a struct literal.
    Recursive enum variant fields are auto-boxed during lowering. @repr(C) selects C struct layout.
-   r on a Copy type is pass-by-value. r on other types is a shared loan.
+   r on a Copy type is pass-by-value. r on other types is a shared loan
+   (zero-copy view lowering: r String -> &str, r Vec<T> -> &[T] in Rust without lifetime annotations).
    w is an exclusive loan. own is a move. Absence of a mode on let means own.
    There is no borrow syntax (& or &mut) at call sites: the callee mode decides.
    & is not an operator. bit_and, bit_or, and bit_not are calls. <<, >>, and ^ are operators.
@@ -24,7 +27,7 @@
    write_string, read_line, read_bytes, write_bytes, exists, list_dir, mkdir, remove_file,
    cwd, time_ms, sleep_ms, words, keys, exit, assert, assert_eq, bit_and, bit_or, bit_not,
    exec, spawn, channel, tcp_listen (TcpListener!Error), tcp_connect (TcpStream!Error),
-   http_get (String!Error), json_parse (Json!Error), json_stringify (String);
+   http_get (String!Error), http_post (String!Error), json_parse (Json!Error), json_stringify (String);
    methods on String (len, is_empty, is_digit, is_alpha, trim, split, lines, chars, bytes,
    slice, index_of, repeat, contains, starts_with, ends_with, replace, to_upper, to_lower,
    parse_int, parse_float, push_str), Vec (push, pop, len, is_empty, get, first, last, clear,
@@ -69,7 +72,7 @@ trait_item    = "trait" , ident , INDENT , fn_sig , { fn_sig } , DEDENT ;
 impl_item     = "impl" , [ ident , "for" ] , type , INDENT , [ "pub" ] , fn_item , { [ "pub" ] , fn_item } , DEDENT ;
 
 extern_item   = "extern" , string , INDENT , extern_fn , { extern_fn } , DEDENT ;
-extern_fn     = "fn" , ident , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
+extern_fn     = "fn" , ident , { "::" , ident } , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
 
 mod_item      = "mod" , ident , ( INDENT , item , { item } , DEDENT | (* file name.kr *) ) ;
 use_item      = "use" , path ;
@@ -79,8 +82,10 @@ type_param    = ident , [ ":" , ident , { "+" , ident } ] ;
 type          = primary_type , [ "!" , primary_type ] ;
 primary_type  = fn_type
               | "[" , type , ";" , int_lit , "]"
+              | union_type
               | "(" , type , "," , type , { "," , type } , [ "," ] , ")"
               | path ;
+union_type    = "(" , type , "|" , type , { "|" , type } , ")" ;
 fn_type       = "fn" , "(" , [ type , { "," , type } , [ "," ] ] , ")" , type ;
 type_args     = "<" , type , { "," , type } , ">" ;
 path          = seg , { "::" , seg } ;
@@ -98,6 +103,7 @@ stmt          = let_stmt
               | break_stmt
               | continue_stmt
               | if_stmt
+              | select_stmt
               | assign
               | expr ;
 let_stmt      = "let" , [ "mut" ] , ( tuple_pat | ident , [ mode ] ) , "=" , expr ;
@@ -110,6 +116,8 @@ for_stmt      = "for" , pattern , "in" , expr , block ;
 break_stmt    = "break" ;
 continue_stmt = "continue" ;
 if_stmt       = "if" , cond , block , [ "else" , ( if_stmt | block ) ] ;
+select_stmt   = "select" , INDENT , select_arm , { select_arm } , DEDENT ;
+select_arm    = ( ident , "=" , expr , "." , "recv" , "(" , ")" | "timeout" , "(" , expr , ")" ) , "=>" , ( block | stmt ) ;
 cond          = "let" , pattern , "=" , expr
               | expr ;
 assign        = place , assign_op , expr ;

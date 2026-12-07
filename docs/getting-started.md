@@ -19,13 +19,14 @@ A Korr project is a directory containing `main.kr` (and optional `korr.toml` plu
 
 1. **2-space offside blocks.** No `{}` braces for blocks, no `;` semicolons, and no tabs.
 2. **Ownership modes in function signatures only:**
-   - `r` — shared loan (passed by value for copy primitives like `int`, `bool`, `float`).
+   - `r` — shared loan (passed by value for copy primitives like `int`, `bool`, `float`; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` in Rust without lifetime annotations).
    - `w` — exclusive mutable loan.
    - `own` — moves ownership into the callee.
    - Never write `&` or `&mut` at call sites; the callee's signature determines the borrow.
-3. **Explicit error handling with `T!E`:**
+3. **Explicit error handling with `T!E` and typed unions `T!(E1 | E2 | ...)`:**
    - Return `Ok(val)` or `Err(msg)`.
-   - Propagate with `?` (auto-coerces any `U!E` error into `T!Error`) or provide a lazy fallback with `??`.
+   - Use typed error unions `T!(E1 | E2 | ...)` when callers need structured error variants: `?` auto-lifts any constituent error or sub-union, `Err(val)` wraps directly into the union, and `match` destructures union variants (`Err(IoErr(e)) => ...`).
+   - Propagate with `?` (also auto-coerces any `U!E` into `T!Error`) or provide a lazy fallback with `??`.
    - Ignoring a `T!E` return value is a compile error.
 4. **Visibility, constants, and `defer`:**
    - `pub` marks items public across modules (`fn`, `struct`, `enum`, `const`, `trait`, `mod`).
@@ -78,7 +79,7 @@ fn main()
 
 ## 4. Networking, Concurrency, and Systems
 
-The prelude includes TCP sockets (`TcpListener`, `TcpStream`, `tcp_listen`, `tcp_connect`), `http_get`, non-blocking/timed channel receives (`try_recv`, `recv_timeout`), plus `@repr(C)` structs, fixed-size stack arrays `[T; N]`, and `unsafe` blocks:
+The prelude includes TCP sockets (`TcpListener`, `TcpStream`, `tcp_listen`, `tcp_connect`), `http_get`, `http_post`, colorless `select` over channels (`msg = rx.recv() => ...`) with optional `timeout(ms) => ...`, non-blocking/timed channel receives (`try_recv`, `recv_timeout`), plus `@repr(C)` structs, fixed-size stack arrays `[T; N]`, and `unsafe` blocks:
 
 ```korr
 @repr(C)
@@ -88,6 +89,7 @@ struct Header
 
 fn fetch_and_check(url r String) String!Error
   let body = http_get(url)?
+  let _posted = http_post(url, body)?
   let (tx, rx) = channel()
   let listener = tcp_listen("127.0.0.1:0")?
   let addr = listener.local_addr()?
@@ -101,7 +103,10 @@ fn fetch_and_check(url r String) String!Error
   let line = conn.read_line()?
   conn.write("ok:{line}")?
   h.join()
-  let reply = rx.recv_timeout(250) ?? rx.try_recv() ?? ""
+  let mut reply = ""
+  select
+    msg = rx.recv() => reply = msg
+    timeout(250) => reply = rx.try_recv() ?? ""
   unsafe
     let _hdr = Header{magic: [75, 79, 82, 82], size: 4}
   Ok("{body.len()}:{reply}")
@@ -117,18 +122,17 @@ name = "hello"
 version = "0.1.0"
 
 [deps]
-my_crate = { path = "../my_crate" }
+addlib = { path = "../addlib" }
 ```
 
-Use `extern "Rust"` or `extern "C"` blocks to call directly into existing crates or C symbols:
+Use `extern "Rust"` or `extern "C"` blocks to call directly into existing crates or C symbols. For `extern "Rust"`, both bare (`add_ten(32)`) and qualified (`addlib::add_ten(32)`) calls resolve cleanly:
 
 ```korr
 extern "Rust"
-  fn std::env::var(k r String) String!Error
+  fn addlib::add_ten(x r int) int
 
 fn main()
-  let home = std::env::var("HOME") ?? "unknown"
-  print("HOME={home}")
+  println("{addlib::add_ten(32)} == {add_ten(32)}")
 ```
 
 ## 6. Editor
