@@ -82,6 +82,9 @@ pub(crate) enum Kind {
     KwFalse,
     KwSelf,
     KwMove,
+    KwPub,
+    KwConst,
+    KwDefer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -839,6 +842,9 @@ fn keyword(name: &str) -> Option<Kind> {
         "false" => Kind::KwFalse,
         "self" => Kind::KwSelf,
         "move" => Kind::KwMove,
+        "pub" => Kind::KwPub,
+        "const" => Kind::KwConst,
+        "defer" => Kind::KwDefer,
         _ => return None,
     })
 }

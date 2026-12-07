@@ -649,7 +649,23 @@ fn korr_json_escape(out: &mut String, s: &str) {
     out.push('"');
 }
 
+#[allow(dead_code)]
+pub struct KorrDefer<F: FnOnce()>(pub Option<F>);
+impl<F: FnOnce()> Drop for KorrDefer<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 "#;
+
+fn join_path(prefix: &[String], name: &str) -> Vec<String> {
+    let mut p = prefix.to_vec();
+    p.push(name.to_string());
+    p
+}
 
 fn emit_items(
     out: &mut Out,
@@ -662,14 +678,16 @@ fn emit_items(
 ) {
     for item in items {
         match item {
-            Item::Struct(s) => emit_struct(out, ck, s),
-            Item::Enum(e) => emit_enum(out, ck, e),
-            Item::Fn(f) => emit_fn(out, ck, f, prefix, !prefix.is_empty(), None),
+            Item::Struct(s) => emit_struct(out, ck, s, prefix),
+            Item::Enum(e) => emit_enum(out, ck, e, prefix),
+            Item::Const(c) => emit_const_item(out, ck, c, prefix),
+            Item::Fn(f) => emit_fn(out, ck, f, prefix, f.is_pub || !prefix.is_empty(), None),
             Item::Impl(im) => emit_impl(out, ck, im, prefix),
             Item::Extern(ex) => emit_extern(out, ck, ex, prefix),
             Item::Mod(m) => {
+                let pub_prefix = if m.is_pub { "pub " } else { "" };
                 if split {
-                    out.line(&format!("mod {};", m.name));
+                    out.line(&format!("{pub_prefix}mod {};", m.name));
                     if let Some(items) = &m.items {
                         let child = child_rs(parent, &m.name);
                         let mut nested = Out {
@@ -686,7 +704,7 @@ fn emit_items(
                         files.push((child, nested.buf));
                     }
                 } else {
-                    out.line(&format!("mod {} {{", m.name));
+                    out.line(&format!("{pub_prefix}mod {} {{", m.name));
                     out.level += 1;
                     if let Some(items) = &m.items {
                         let mut p = prefix.to_vec();
@@ -698,16 +716,44 @@ fn emit_items(
                 }
             }
             Item::Use(u) => {
-                let path = u
-                    .path
-                    .segs
-                    .iter()
-                    .map(|s| s.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("::");
+                let segs: Vec<String> = u.path.segs.iter().map(|s| s.name.clone()).collect();
+                let path = if ck.import_const_fns.contains(&segs) && !segs.is_empty() {
+                    let mut p = segs;
+                    let last = p.pop().unwrap();
+                    p.push(format!("__korr_const_{last}"));
+                    p.join("::")
+                } else {
+                    segs.join("::")
+                };
                 out.line(&format!("use {path};"));
             }
         }
+    }
+}
+
+fn emit_const_item(out: &mut Out, ck: &Checked, c: &ConstItem, prefix: &[String]) {
+    let vis = if c.is_pub || !prefix.is_empty() {
+        "pub "
+    } else {
+        ""
+    };
+    let path = join_path(prefix, &c.name);
+    let ty = ck
+        .const_types
+        .get(&path)
+        .cloned()
+        .or_else(|| c.ty.as_ref().map(|t| ty_of(t, &[])))
+        .or_else(|| ck.exprs.get(&c.expr.id).cloned())
+        .unwrap_or(Ty::Unit);
+    let val = emit_expr(ck, &c.expr, prefix);
+    if ck.const_is_fn.contains(&c.expr.id) {
+        out.line(&format!(
+            "#[allow(dead_code, non_snake_case)] {vis}fn __korr_const_{}() -> {} {{ {val} }}",
+            c.name,
+            ty.rust()
+        ));
+    } else {
+        out.line(&format!("{vis}const {}: {} = {val};", c.name, ty.rust()));
     }
 }
 
@@ -719,17 +765,21 @@ fn child_rs(parent: &str, name: &str) -> String {
     }
 }
 
-fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem) {
+fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
     let ty = Ty::Named {
         path: vec![s.name.clone()],
         args: s.generics.iter().map(|g| Ty::Param(g.clone())).collect(),
     };
-    if ck.index.is_copy(&ty)
+    let is_copy = ck.index.is_copy(&ty)
         || s.fields
             .iter()
-            .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics)))
-    {
-        out.line("#[derive(Clone, Copy)]");
+            .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics)));
+    let need_debug = ck.debug_types.contains(&join_path(prefix, &s.name));
+    match (is_copy, need_debug) {
+        (true, true) => out.line("#[derive(Clone, Copy, Debug)]"),
+        (true, false) => out.line("#[derive(Clone, Copy)]"),
+        (false, true) => out.line("#[derive(Debug)]"),
+        (false, false) => {}
     }
     let gens = gen_list(&s.generics);
     out.line(&format!("pub struct {}{gens} {{", s.name));
@@ -749,17 +799,19 @@ fn ty_mentions(ty: &Ty, name: &str) -> bool {
     matches!(ty, Ty::Named { path, .. } if path.last().map(String::as_str) == Some(name))
 }
 
-fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem) {
+fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
     let all_copy = e.variants.iter().all(|v| {
         v.fields.iter().all(|t| {
             let fty = ty_of(t, &e.generics);
             !ty_mentions(&fty, &e.name) && (matches!(fty, Ty::Param(_)) || ck.index.is_copy(&fty))
         })
     });
-    if all_copy {
-        out.line("#[derive(Clone, Copy)]");
-    } else {
-        out.line("#[derive(Clone)]");
+    let need_debug = ck.debug_types.contains(&join_path(prefix, &e.name));
+    match (all_copy, need_debug) {
+        (true, true) => out.line("#[derive(Clone, Copy, Debug)]"),
+        (true, false) => out.line("#[derive(Clone, Copy)]"),
+        (false, true) => out.line("#[derive(Clone, Debug)]"),
+        (false, false) => out.line("#[derive(Clone)]"),
     }
     let gens = gen_list(&e.generics);
     out.line(&format!("pub enum {}{gens} {{", e.name));
@@ -893,7 +945,7 @@ fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
     out.line(&format!("impl {ty} {{"));
     out.level += 1;
     for f in &im.fns {
-        emit_fn(out, ck, f, prefix, !prefix.is_empty(), None);
+        emit_fn(out, ck, f, prefix, f.is_pub || !prefix.is_empty(), None);
     }
     out.level -= 1;
     out.line("}");
@@ -1017,6 +1069,30 @@ fn emit_stmt(out: &mut Out, ck: &Checked, s: &Stmt, prefix: &[String], tail: boo
             let lhs = emit_let_pat(pat, *mutable);
             let init = emit_expr(ck, init, prefix);
             out.line(&format!("let {lhs} = {init};"));
+        }
+        StmtKind::Const { name, ty, expr, .. } => {
+            let resolved_ty = ty
+                .as_ref()
+                .map(|t| ty_of(t, &[]))
+                .or_else(|| ck.exprs.get(&expr.id).cloned())
+                .unwrap_or(Ty::Unit);
+            let val = emit_expr(ck, expr, prefix);
+            if ck.const_is_fn.contains(&expr.id) {
+                out.line(&format!(
+                    "#[allow(dead_code, non_snake_case)] fn __korr_const_{name}_{}() -> {} {{ {val} }}",
+                    expr.id,
+                    resolved_ty.rust()
+                ));
+            } else {
+                out.line(&format!("const {name}: {} = {val};", resolved_ty.rust()));
+            }
+        }
+        StmtKind::Defer(expr) => {
+            let val = emit_expr(ck, expr, prefix);
+            out.line(&format!(
+                "let _korr_defer_{} = KorrDefer(Some(|| {{ let _ = {val}; }}));",
+                expr.id
+            ));
         }
         StmtKind::Return(e) => {
             let e = emit_expr(ck, e, prefix);
@@ -1185,6 +1261,20 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
         ExprKind::Interp(parts) => emit_interp(ck, parts, prefix),
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Path(p) => {
+            if let Some(cref) = ck.resolved_consts.get(&e.id) {
+                if cref.is_fn {
+                    if let Some(lid) = cref.local_id {
+                        let last = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
+                        return format!("__korr_const_{last}_{lid}()");
+                    }
+                    let mut segs: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
+                    if let Some(last) = segs.pop() {
+                        segs.push(format!("__korr_const_{last}"));
+                    }
+                    return format!("{}()", segs.join("::"));
+                }
+                return emit_path(p);
+            }
             if p.segs.len() == 1 {
                 if let Some(q) = qualify_variant(ck, e, &p.segs[0].name) {
                     return q;
@@ -1262,7 +1352,14 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
                 format!("{l} {} {r}", bin(*op))
             }
         }
-        ExprKind::Call { callee, args } => emit_call(ck, callee, args, e, prefix),
+        ExprKind::Call { callee, args, .. } => {
+            let resolved = ck
+                .resolved_calls
+                .get(&e.id)
+                .map(Vec::as_slice)
+                .unwrap_or(args);
+            emit_call(ck, callee, resolved, e, prefix)
+        }
         ExprKind::Field { expr, name, .. } => format!("{}.{}", emit_place(ck, expr, prefix), name),
         ExprKind::Index { .. } => {
             let place = emit_place(ck, e, prefix);
@@ -1278,7 +1375,22 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
                 ty_of(ty, &[]).rust()
             )
         }
-        ExprKind::Try(inner) => format!("{}?", emit_expr(ck, inner, prefix)),
+        ExprKind::Try(inner) => {
+            let s = emit_expr(ck, inner, prefix);
+            if ck.try_coerce.contains(&e.id) {
+                let wrapped = if matches!(
+                    inner.kind,
+                    ExprKind::If(_) | ExprKind::Match { .. } | ExprKind::Coalesce { .. }
+                ) {
+                    format!("({s})")
+                } else {
+                    s
+                };
+                format!("{wrapped}.map_err(|e| format!(\"{{e:?}}\"))?")
+            } else {
+                format!("{s}?")
+            }
+        }
         ExprKind::Struct { path, fields } => {
             let name = emit_path(path);
             let fs = fields
@@ -1364,7 +1476,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
         ExprKind::Let { pat, expr } => {
             format!(
                 "let {} = {}",
-                emit_pat(pat, ck.exprs.get(&expr.id)),
+                emit_pat(pat, ck.exprs.get(&expr.id), prefix),
                 emit_expr(ck, expr, prefix)
             )
         }
@@ -1381,7 +1493,7 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             let mut s = format!("match {} {{\n", emit_expr(ck, expr, prefix));
             for arm in arms {
                 s.push_str("        ");
-                s.push_str(&emit_pat(&arm.pat, scrut_ty));
+                s.push_str(&emit_pat(&arm.pat, scrut_ty, prefix));
                 if let Some(guard) = &arm.guard {
                     s.push_str(" if ");
                     s.push_str(&emit_expr(ck, guard, prefix));
@@ -1936,6 +2048,18 @@ fn emit_arg(ck: &Checked, callee: &Expr, index: usize, arg: &Expr, prefix: &[Str
 }
 
 fn arg_mode(ck: &Checked, callee: &Expr, index: usize, _prefix: &[String]) -> Option<Mode> {
+    if let ExprKind::Field { expr, name, .. } = &callee.kind {
+        if let Some(Ty::Named { path, .. }) = ck.exprs.get(&expr.id) {
+            let tname = path.last().map(String::as_str)?;
+            let func = ck.index.funcs.iter().find(|f| {
+                f.path.len() >= 2
+                    && f.path[f.path.len() - 2] == tname
+                    && f.path.last().map(String::as_str) == Some(name.as_str())
+            })?;
+            return func.params.get(index + 1).map(|p| p.mode);
+        }
+        return None;
+    }
     let ExprKind::Path(p) = &callee.kind else {
         return None;
     };
@@ -2010,14 +2134,14 @@ fn emit_for_pat(pat: &Pat) -> String {
     }
 }
 
-fn emit_pat(pat: &Pat, scrut: Option<&Ty>) -> String {
+fn emit_pat(pat: &Pat, scrut: Option<&Ty>, prefix: &[String]) -> String {
     match pat {
         Pat::Wild => "_".into(),
         Pat::Bind(n, _) => n.clone(),
         Pat::Tuple(xs, _) => {
             let inner = xs
                 .iter()
-                .map(|p| emit_pat(p, None))
+                .map(|p| emit_pat(p, None, prefix))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({inner})")
@@ -2029,21 +2153,30 @@ fn emit_pat(pat: &Pat, scrut: Option<&Ty>) -> String {
             _ => "_".into(),
         },
         Pat::Variant { name, fields, .. } => {
-            let prefix = match scrut {
+            let enum_prefix = match scrut {
                 Some(Ty::Named { path, .. }) => {
-                    format!("{}::", path.last().cloned().unwrap_or_default())
+                    let rel = if !prefix.is_empty() && path.starts_with(prefix) {
+                        &path[prefix.len()..]
+                    } else {
+                        path.as_slice()
+                    };
+                    if rel.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}::", rel.join("::"))
+                    }
                 }
                 _ => String::new(),
             };
             if fields.is_empty() {
-                format!("{prefix}{name}")
+                format!("{enum_prefix}{name}")
             } else {
                 let fs = fields
                     .iter()
-                    .map(|p| emit_pat(p, None))
+                    .map(|p| emit_pat(p, None, prefix))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{prefix}{name}({fs})")
+                format!("{enum_prefix}{name}({fs})")
             }
         }
     }

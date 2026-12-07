@@ -146,6 +146,7 @@ pub(crate) struct ParamInfo {
     pub name: String,
     pub mode: Mode,
     pub ty: Ty,
+    pub default: Option<Expr>,
     pub span: Span,
     pub fact: u32,
 }
@@ -158,6 +159,7 @@ pub(crate) struct FuncInfo {
     pub ret: Ty,
     pub abi: Option<String>,
     pub test: bool,
+    pub is_pub: bool,
     pub body: Option<Block>,
     pub fact: u32,
 }
@@ -167,6 +169,7 @@ pub(crate) struct StructInfo {
     pub path: Vec<String>,
     pub generics: Vec<String>,
     pub fields: Vec<(String, Ty)>,
+    pub is_pub: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +177,22 @@ pub(crate) struct EnumInfo {
     pub path: Vec<String>,
     pub generics: Vec<String>,
     pub variants: Vec<(String, Vec<Ty>)>,
+    pub is_pub: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConstInfo {
+    pub path: Vec<String>,
+    pub ty: Ty,
+    pub expr_id: u32,
+    pub is_pub: bool,
+    pub fact: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConstRef {
+    pub is_fn: bool,
+    pub local_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -181,8 +200,11 @@ struct ModScope {
     funcs: Vec<usize>,
     structs: Vec<usize>,
     enums: Vec<usize>,
+    consts: Vec<usize>,
     children: HashMap<String, ModScope>,
-    imports: Vec<(String, Vec<String>)>,
+    imports: Vec<(String, Vec<String>, Span)>,
+    is_pub: bool,
+    has_pub: bool,
 }
 
 impl ModScope {
@@ -191,8 +213,11 @@ impl ModScope {
             funcs: vec![],
             structs: vec![],
             enums: vec![],
+            consts: vec![],
             children: HashMap::new(),
             imports: vec![],
+            is_pub: false,
+            has_pub: false,
         }
     }
 }
@@ -202,6 +227,7 @@ pub(crate) struct Index {
     pub funcs: Vec<FuncInfo>,
     pub structs: Vec<StructInfo>,
     pub enums: Vec<EnumInfo>,
+    pub consts: Vec<ConstInfo>,
     root: ModScope,
 }
 
@@ -214,6 +240,7 @@ pub(crate) const F_ENUM: u8 = 6;
 pub(crate) const F_VARIANT: u8 = 7;
 pub(crate) const F_MODULE: u8 = 8;
 pub(crate) const F_BUILTIN: u8 = 9;
+pub(crate) const F_CONST: u8 = 10;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Fact {
@@ -240,6 +267,13 @@ pub(crate) struct Checked {
     pub exprs: HashMap<u32, Ty>,
     pub place_mode: HashMap<u32, Mode>,
     pub dropped: std::collections::HashSet<u32>,
+    pub resolved_consts: HashMap<u32, ConstRef>,
+    pub const_types: HashMap<Vec<String>, Ty>,
+    pub const_is_fn: std::collections::HashSet<u32>,
+    pub import_const_fns: std::collections::HashSet<Vec<String>>,
+    pub resolved_calls: HashMap<u32, Vec<Expr>>,
+    pub try_coerce: std::collections::HashSet<u32>,
+    pub debug_types: std::collections::HashSet<Vec<String>>,
     pub index: Index,
     pub facts: Vec<Fact>,
 }
@@ -253,10 +287,18 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             exprs: HashMap::new(),
             place_mode: HashMap::new(),
             dropped: std::collections::HashSet::new(),
+            resolved_consts: HashMap::new(),
+            const_types: HashMap::new(),
+            const_is_fn: std::collections::HashSet::new(),
+            import_const_fns: std::collections::HashSet::new(),
+            resolved_calls: HashMap::new(),
+            try_coerce: std::collections::HashSet::new(),
+            debug_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
                 structs: vec![],
                 enums: vec![],
+                consts: vec![],
                 root: ModScope::new(),
             },
             facts: Vec::new(),
@@ -273,10 +315,18 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             exprs: HashMap::new(),
             place_mode: HashMap::new(),
             dropped: std::collections::HashSet::new(),
+            resolved_consts: HashMap::new(),
+            const_types: HashMap::new(),
+            const_is_fn: std::collections::HashSet::new(),
+            import_const_fns: std::collections::HashSet::new(),
+            resolved_calls: HashMap::new(),
+            try_coerce: std::collections::HashSet::new(),
+            debug_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
                 structs: vec![],
                 enums: vec![],
+                consts: vec![],
                 root: ModScope::new(),
             },
             facts: Vec::new(),
@@ -286,6 +336,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         funcs: vec![],
         structs: vec![],
         enums: vec![],
+        consts: vec![],
         root: ModScope::new(),
     };
     index_items(&program.items, &[], None, &mut index);
@@ -296,6 +347,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             ("None".into(), vec![]),
             ("Some".into(), vec![Ty::Param("T".into())]),
         ],
+        is_pub: true,
     });
     index.canonicalize();
     resolve_imports(&index.root, &index, &mut errors);
@@ -303,10 +355,19 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     stamp_items(&program.items, "", &[], &mut index, &mut facts);
     let mut ck = Ck {
         index: &index,
+        root_items: &program.items,
         errors,
         exprs: HashMap::new(),
         place_mode: HashMap::new(),
         dropped: std::collections::HashSet::new(),
+        resolved_consts: HashMap::new(),
+        const_types: HashMap::new(),
+        const_is_fn: std::collections::HashSet::new(),
+        import_const_fns: std::collections::HashSet::new(),
+        checking_consts: std::collections::HashSet::new(),
+        resolved_calls: HashMap::new(),
+        try_coerce: std::collections::HashSet::new(),
+        debug_types: std::collections::HashSet::new(),
         scopes: vec![HashMap::new()],
         loans_r: vec![],
         loans_w: vec![],
@@ -322,14 +383,38 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         last_col: 1,
         builtins: HashMap::new(),
     };
+    ck.check_consts(&program.items, &[]);
+    ck.check_defaults(&program.items, &[]);
+    ck.record_import_const_fns(&program.items);
     ck.check_items(&program.items, &[]);
-    let facts = ck.facts;
+    let Ck {
+        errors,
+        exprs,
+        place_mode,
+        dropped,
+        resolved_consts,
+        const_types,
+        const_is_fn,
+        import_const_fns,
+        resolved_calls,
+        try_coerce,
+        debug_types,
+        facts,
+        ..
+    } = ck;
     Checked {
         program,
-        errors: ck.errors,
-        exprs: ck.exprs,
-        place_mode: ck.place_mode,
-        dropped: ck.dropped,
+        errors,
+        exprs,
+        place_mode,
+        dropped,
+        resolved_consts,
+        const_types,
+        const_is_fn,
+        import_const_fns,
+        resolved_calls,
+        try_coerce,
+        debug_types,
         index,
         facts,
     }
@@ -398,8 +483,13 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     path: path.clone(),
                     generics: s.generics.clone(),
                     fields,
+                    is_pub: s.is_pub,
                 });
-                scope_mut(&mut index.root, prefix).structs.push(id);
+                let sc = scope_mut(&mut index.root, prefix);
+                sc.structs.push(id);
+                if s.is_pub {
+                    sc.has_pub = true;
+                }
             }
             Item::Enum(e) => {
                 let path = join(prefix, &e.name);
@@ -418,8 +508,30 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     path: path.clone(),
                     generics: e.generics.clone(),
                     variants,
+                    is_pub: e.is_pub,
                 });
-                scope_mut(&mut index.root, prefix).enums.push(id);
+                let sc = scope_mut(&mut index.root, prefix);
+                sc.enums.push(id);
+                if e.is_pub {
+                    sc.has_pub = true;
+                }
+            }
+            Item::Const(c) => {
+                let path = join(prefix, &c.name);
+                let ty = c.ty.as_ref().map(|t| ty_of(t, &[])).unwrap_or(Ty::Infer);
+                let id = index.consts.len();
+                index.consts.push(ConstInfo {
+                    path,
+                    ty,
+                    expr_id: c.expr.id,
+                    is_pub: c.is_pub,
+                    fact: u32::MAX,
+                });
+                let sc = scope_mut(&mut index.root, prefix);
+                sc.consts.push(id);
+                if c.is_pub {
+                    sc.has_pub = true;
+                }
             }
             Item::Impl(im) => {
                 let ty = ty_of(&im.ty, &[]);
@@ -441,10 +553,19 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
             Item::Mod(m) => {
                 let mut p = prefix.to_vec();
                 p.push(m.name.clone());
-                scope_mut(&mut index.root, prefix)
-                    .children
-                    .entry(m.name.clone())
-                    .or_insert_with(ModScope::new);
+                {
+                    let sc = scope_mut(&mut index.root, prefix);
+                    if m.is_pub {
+                        sc.has_pub = true;
+                    }
+                    let child = sc
+                        .children
+                        .entry(m.name.clone())
+                        .or_insert_with(ModScope::new);
+                    if m.is_pub {
+                        child.is_pub = true;
+                    }
+                }
                 if let Some(items) = &m.items {
                     index_items(items, &p, None, index);
                 }
@@ -452,9 +573,11 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
             Item::Use(u) => {
                 let path: Vec<String> = u.path.segs.iter().map(|s| s.name.clone()).collect();
                 if let Some(last) = path.last() {
-                    scope_mut(&mut index.root, prefix)
-                        .imports
-                        .push((last.clone(), path));
+                    scope_mut(&mut index.root, prefix).imports.push((
+                        last.clone(),
+                        path,
+                        u.path.span,
+                    ));
                 }
             }
         }
@@ -485,6 +608,7 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
                 name: p.name.clone(),
                 mode: p.mode,
                 ty,
+                default: p.default.clone(),
                 span: p.span,
                 fact: u32::MAX,
             }
@@ -503,10 +627,15 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
         ret,
         abi,
         test: f.test,
+        is_pub: f.is_pub,
         body: f.body.clone(),
         fact: u32::MAX,
     });
-    scope_mut(&mut index.root, prefix).funcs.push(id);
+    let sc = scope_mut(&mut index.root, prefix);
+    sc.funcs.push(id);
+    if f.is_pub {
+        sc.has_pub = true;
+    }
 }
 
 fn self_ty(prefix: &[String]) -> Ty {
@@ -781,6 +910,26 @@ fn stamp_items(
                     }
                 }
             }
+            Item::Const(c) => {
+                let path = join(prefix, &c.name);
+                if let Some(pos) = index.consts.iter().position(|ci| ci.path == path) {
+                    let ty_text = index.consts[pos].ty.korr();
+                    let owner = path.join("::");
+                    let id = push_fact(
+                        facts,
+                        &c.name,
+                        file,
+                        c.name_span,
+                        &ty_text,
+                        None,
+                        F_CONST,
+                        format!("const {}: {ty_text}", c.name),
+                        &owner,
+                        false,
+                    );
+                    index.consts[pos].fact = id;
+                }
+            }
             Item::Impl(im) => {
                 let tname = type_label(&im.ty);
                 let mut next = prefix.to_vec();
@@ -1012,16 +1161,25 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
 }
 
 fn resolve_imports(scope: &ModScope, index: &Index, errors: &mut Vec<Diag>) {
-    for (alias, path) in &scope.imports {
-        if lookup_any(index, &index.root, &[], path).is_none() {
-            errors.push(Diag {
+    for (alias, path, span) in &scope.imports {
+        match lookup_any(index, &index.root, &[], path) {
+            None => errors.push(Diag {
                 code: "E_UNDEF",
-                line: 1,
-                col: 1,
+                line: span.line,
+                col: span.col,
                 message: format!("undefined import {alias}"),
                 fix: None,
                 file: String::new(),
-            });
+            }),
+            Some(Found::Private(what)) => errors.push(Diag {
+                code: "E_MODE",
+                line: span.line,
+                col: span.col,
+                message: format!("{what} is private"),
+                fix: Some("pub".into()),
+                file: String::new(),
+            }),
+            Some(_) => {}
         }
     }
     for child in scope.children.values() {
@@ -1033,6 +1191,8 @@ enum Found {
     Fn(usize),
     Struct(usize),
     Enum(usize),
+    Const(usize),
+    Private(String),
 }
 
 fn lookup_any(
@@ -1047,7 +1207,7 @@ fn lookup_any(
     if path.len() == 1 {
         let name = &path[0];
         let here = scope_ref(scope, mod_path).unwrap_or(scope);
-        for (alias, full) in &here.imports {
+        for (alias, full, _) in &here.imports {
             if alias == name {
                 return lookup_any(index, scope, &[], full);
             }
@@ -1075,6 +1235,14 @@ fn lookup_any(
         {
             return Some(Found::Enum(id));
         }
+        if let Some(id) = here
+            .consts
+            .iter()
+            .copied()
+            .find(|id| index.consts[*id].path.last().map(String::as_str) == Some(name.as_str()))
+        {
+            return Some(Found::Const(id));
+        }
         if !mod_path.is_empty() {
             return lookup_any(index, scope, &mod_path[..mod_path.len() - 1], path);
         }
@@ -1082,7 +1250,7 @@ fn lookup_any(
     }
     let here = scope_ref(scope, mod_path).unwrap_or(scope);
     if let Some(child) = here.children.get(&path[0]) {
-        return lookup_in_child(index, child, &path[1..]);
+        return lookup_in_child(index, child, &path[1..], path);
     }
     if !mod_path.is_empty() {
         return lookup_any(index, scope, &mod_path[..mod_path.len() - 1], path);
@@ -1090,7 +1258,12 @@ fn lookup_any(
     None
 }
 
-fn lookup_in_child(index: &Index, scope: &ModScope, path: &[String]) -> Option<Found> {
+fn lookup_in_child(
+    index: &Index,
+    scope: &ModScope,
+    path: &[String],
+    full_path: &[String],
+) -> Option<Found> {
     if path.len() == 1 {
         let name = &path[0];
         if let Some(id) = scope
@@ -1099,6 +1272,9 @@ fn lookup_in_child(index: &Index, scope: &ModScope, path: &[String]) -> Option<F
             .copied()
             .find(|id| index.funcs[*id].path.last().map(String::as_str) == Some(name))
         {
+            if scope.has_pub && !index.funcs[id].is_pub {
+                return Some(Found::Private(full_path.join("::")));
+            }
             return Some(Found::Fn(id));
         }
         if let Some(id) = scope
@@ -1107,6 +1283,9 @@ fn lookup_in_child(index: &Index, scope: &ModScope, path: &[String]) -> Option<F
             .copied()
             .find(|id| index.structs[*id].path.last().map(String::as_str) == Some(name))
         {
+            if scope.has_pub && !index.structs[id].is_pub {
+                return Some(Found::Private(full_path.join("::")));
+            }
             return Some(Found::Struct(id));
         }
         if let Some(id) = scope
@@ -1115,12 +1294,29 @@ fn lookup_in_child(index: &Index, scope: &ModScope, path: &[String]) -> Option<F
             .copied()
             .find(|id| index.enums[*id].path.last().map(String::as_str) == Some(name))
         {
+            if scope.has_pub && !index.enums[id].is_pub {
+                return Some(Found::Private(full_path.join("::")));
+            }
             return Some(Found::Enum(id));
+        }
+        if let Some(id) = scope
+            .consts
+            .iter()
+            .copied()
+            .find(|id| index.consts[*id].path.last().map(String::as_str) == Some(name))
+        {
+            if scope.has_pub && !index.consts[id].is_pub {
+                return Some(Found::Private(full_path.join("::")));
+            }
+            return Some(Found::Const(id));
         }
         return None;
     }
     let child = scope.children.get(&path[0])?;
-    lookup_in_child(index, child, &path[1..])
+    if scope.has_pub && !child.is_pub {
+        return Some(Found::Private(full_path.join("::")));
+    }
+    lookup_in_child(index, child, &path[1..], full_path)
 }
 
 impl Index {
@@ -1379,15 +1575,26 @@ struct Local {
     mode: Mode,
     mutbl: bool,
     moved: bool,
+    is_const: bool,
+    const_ref: Option<ConstRef>,
     fact: u32,
 }
 
 struct Ck<'a> {
     index: &'a Index,
+    root_items: &'a [Item],
     errors: Vec<Diag>,
     exprs: HashMap<u32, Ty>,
     place_mode: HashMap<u32, Mode>,
     dropped: std::collections::HashSet<u32>,
+    resolved_consts: HashMap<u32, ConstRef>,
+    const_types: HashMap<Vec<String>, Ty>,
+    const_is_fn: std::collections::HashSet<u32>,
+    import_const_fns: std::collections::HashSet<Vec<String>>,
+    checking_consts: std::collections::HashSet<Vec<String>>,
+    resolved_calls: HashMap<u32, Vec<Expr>>,
+    try_coerce: std::collections::HashSet<u32>,
+    debug_types: std::collections::HashSet<Vec<String>>,
     scopes: Vec<HashMap<String, Local>>,
     loans_r: Vec<String>,
     loans_w: Vec<String>,
@@ -1460,7 +1667,205 @@ fn const_int(e: &Expr) -> Option<i64> {
     }
 }
 
+pub(crate) fn is_const_primitive(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Bool | Ty::Byte | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float
+    )
+}
+
 impl Ck<'_> {
+    fn is_rust_const_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+                self.is_rust_const_expr(expr)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.is_rust_const_expr(left) && self.is_rust_const_expr(right)
+            }
+            ExprKind::Path(_) => self.resolved_consts.get(&e.id).is_some_and(|c| !c.is_fn),
+            _ => false,
+        }
+    }
+
+    fn find_const_item<'a>(
+        items: &'a [Item],
+        prefix: &[String],
+        target: &[String],
+    ) -> Option<&'a ConstItem> {
+        for item in items {
+            match item {
+                Item::Const(c) => {
+                    if join(prefix, &c.name) == target {
+                        return Some(c);
+                    }
+                }
+                Item::Mod(m) => {
+                    let mut p = prefix.to_vec();
+                    p.push(m.name.clone());
+                    if target.starts_with(&p) {
+                        if let Some(nested) = &m.items {
+                            if let Some(found) = Self::find_const_item(nested, &p, target) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn ensure_const_checked(&mut self, path: &[String]) -> Ty {
+        if let Some(ty) = self.const_types.get(path) {
+            return ty.clone();
+        }
+        let path_vec = path.to_vec();
+        let Some(c) = Self::find_const_item(self.root_items, &[], &path_vec) else {
+            return Ty::Unit;
+        };
+        if !self.checking_consts.insert(path_vec.clone()) {
+            self.err(c.span, "E_TYPE", format!("cyclic constant {}", c.name));
+            return Ty::Unit;
+        }
+        let saved_mod = self.mod_path.clone();
+        let saved_gen = self.generics.clone();
+        self.mod_path = path[..path.len().saturating_sub(1)].to_vec();
+        self.generics = vec![];
+        let want = c.ty.as_ref().map(|t| ty_of(t, &[]));
+        let got = self.check_expr(&c.expr, want.as_ref(), Need::Own);
+        if let Some(w) = &want {
+            self.unify(w, &got, c.expr.span, "const");
+        }
+        let final_ty = want.unwrap_or(got);
+        let is_fn = !(is_const_primitive(&final_ty) && self.is_rust_const_expr(&c.expr));
+        if is_fn {
+            self.const_is_fn.insert(c.expr.id);
+        }
+        self.const_types.insert(path_vec.clone(), final_ty.clone());
+        self.checking_consts.remove(&path_vec);
+        if let Some(info) = self.index.consts.iter().find(|ci| ci.path == path_vec) {
+            if info.fact != u32::MAX && (info.fact as usize) < self.facts.len() {
+                let ty_text = final_ty.korr();
+                self.facts[info.fact as usize].ty_text = ty_text.clone();
+                self.facts[info.fact as usize].hover = format!("const {}: {ty_text}", c.name);
+            }
+        }
+        self.mod_path = saved_mod;
+        self.generics = saved_gen;
+        final_ty
+    }
+
+    fn check_consts(&mut self, items: &[Item], prefix: &[String]) {
+        for item in items {
+            match item {
+                Item::Const(c) => {
+                    let path = join(prefix, &c.name);
+                    self.ensure_const_checked(&path);
+                }
+                Item::Mod(m) => {
+                    let saved = self.file.clone();
+                    if !m.origin.is_empty() {
+                        self.file = m.origin.clone();
+                    }
+                    let mut p = prefix.to_vec();
+                    p.push(m.name.clone());
+                    if let Some(nested) = &m.items {
+                        self.check_consts(nested, &p);
+                    }
+                    self.file = saved;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_defaults(&mut self, items: &[Item], prefix: &[String]) {
+        for item in items {
+            match item {
+                Item::Fn(f) => self.check_fn_defaults(f, prefix),
+                Item::Impl(im) => {
+                    let ty = ty_of(&im.ty, &[]);
+                    let tname = match &ty {
+                        Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    let mut p = prefix.to_vec();
+                    p.push(tname);
+                    for f in &im.fns {
+                        self.check_fn_defaults(f, &p);
+                    }
+                }
+                Item::Mod(m) => {
+                    let saved = self.file.clone();
+                    if !m.origin.is_empty() {
+                        self.file = m.origin.clone();
+                    }
+                    let mut p = prefix.to_vec();
+                    p.push(m.name.clone());
+                    if let Some(nested) = &m.items {
+                        self.check_defaults(nested, &p);
+                    }
+                    self.file = saved;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_fn_defaults(&mut self, f: &FnItem, prefix: &[String]) {
+        let path = join(prefix, &f.name);
+        let Some(info) = self.index.funcs.iter().find(|fn_| fn_.path == path) else {
+            return;
+        };
+        let generics = info.generics.clone();
+        let params = info.params.clone();
+        self.generics = generics;
+        self.mod_path = prefix.to_vec();
+        self.scopes = vec![HashMap::new()];
+        self.loans_r.clear();
+        self.loans_w.clear();
+        for (p_ast, p_info) in f.params.iter().zip(params.iter()) {
+            if let Some(def) = &p_ast.default {
+                if p_info.mode == Mode::W {
+                    self.err(
+                        p_ast.span,
+                        "E_MODE",
+                        "mutable borrow parameter cannot have a default value".into(),
+                    );
+                }
+                let got = self.check_expr(def, Some(&p_info.ty), Need::Own);
+                self.unify(&p_info.ty, &got, def.span, "default argument");
+            }
+        }
+    }
+
+    fn record_import_const_fns(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Use(u) => {
+                    let path: Vec<String> = u.path.segs.iter().map(|s| s.name.clone()).collect();
+                    if let Some(Found::Const(id)) =
+                        lookup_any(self.index, &self.index.root, &[], &path)
+                    {
+                        let eid = self.index.consts[id].expr_id;
+                        if self.const_is_fn.contains(&eid) {
+                            self.import_const_fns.insert(path);
+                        }
+                    }
+                }
+                Item::Mod(m) => {
+                    if let Some(nested) = &m.items {
+                        self.record_import_const_fns(nested);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn check_items(&mut self, items: &[Item], prefix: &[String]) {
         for item in items {
             match item {
@@ -1490,7 +1895,7 @@ impl Ck<'_> {
                     self.file = saved;
                 }
                 Item::Struct(s) => self.check_struct_finite(s, prefix),
-                Item::Extern(_) | Item::Enum(_) | Item::Use(_) => {}
+                Item::Const(_) | Item::Extern(_) | Item::Enum(_) | Item::Use(_) => {}
             }
         }
     }
@@ -1598,6 +2003,37 @@ impl Ck<'_> {
                 }
                 let ty = self.check_expr(init, None, Need::Own);
                 self.bind_pat_mut(pat, &ty, *mutable);
+                Ty::Unit
+            }
+            StmtKind::Const {
+                name,
+                ty,
+                expr,
+                name_span,
+            } => {
+                let want = ty.as_ref().map(|t| ty_of(t, &self.generics));
+                let got = self.check_expr(expr, want.as_ref(), Need::Own);
+                if let Some(w) = &want {
+                    self.unify(w, &got, expr.span, "const");
+                }
+                let final_ty = want.unwrap_or(got);
+                let is_fn = !(is_const_primitive(&final_ty) && self.is_rust_const_expr(expr));
+                if is_fn {
+                    self.const_is_fn.insert(expr.id);
+                }
+                self.bind_const_local(
+                    name,
+                    final_ty,
+                    *name_span,
+                    ConstRef {
+                        is_fn,
+                        local_id: Some(expr.id),
+                    },
+                );
+                Ty::Unit
+            }
+            StmtKind::Defer(expr) => {
+                self.check_expr(expr, None, Need::Own);
                 Ty::Unit
             }
             StmtKind::Return(e) => {
@@ -1824,7 +2260,7 @@ impl Ck<'_> {
                 Ty::String
             }
             ExprKind::Path(path) => {
-                let ty = self.check_path(path, expected, need, e.span);
+                let ty = self.check_path(path, expected, need, e.span, e.id);
                 if path.segs.len() == 1 {
                     if let Some(loc) = self.lookup_local(&path.segs[0].name) {
                         self.place_mode.insert(e.id, loc.mode);
@@ -1862,7 +2298,11 @@ impl Ck<'_> {
                 }
             }
             ExprKind::Binary { op, left, right } => self.check_bin(*op, left, right),
-            ExprKind::Call { callee, args } => self.check_call(callee, args, expected, e.span),
+            ExprKind::Call {
+                callee,
+                args,
+                arg_names,
+            } => self.check_call(callee, args, arg_names, expected, e.span, e.id),
             ExprKind::Field { expr, name, at } => {
                 let base = self.check_expr(expr, None, Need::R);
                 let ty = self.field_ty(&base, name, *at);
@@ -1912,8 +2352,12 @@ impl Ck<'_> {
                 let t = self.check_expr(inner, None, Need::Own);
                 match t {
                     Ty::Result(ok, err) => {
-                        match &self.ret {
+                        match &self.ret.clone() {
                             Ty::Result(_, want) if *want == err => {}
+                            Ty::Result(_, want) if **want == Ty::String => {
+                                self.try_coerce.insert(e.id);
+                                self.mark_debug_ty(&err);
+                            }
                             _ => self.err(
                                 e.span,
                                 "E_TYPE",
@@ -2041,9 +2485,19 @@ impl Ck<'_> {
         }
     }
 
-    fn check_path(&mut self, path: &Path, expected: Option<&Ty>, need: Need, span: Span) -> Ty {
+    fn check_path(
+        &mut self,
+        path: &Path,
+        expected: Option<&Ty>,
+        need: Need,
+        span: Span,
+        expr_id: u32,
+    ) -> Ty {
         if path.segs.len() == 1 && path.segs[0].tys.is_empty() {
             let name = &path.segs[0].name;
+            if let Some(cref) = self.lookup_local(name).and_then(|l| l.const_ref.clone()) {
+                self.resolved_consts.insert(expr_id, cref);
+            }
             if self.lookup_local(name).is_some() {
                 return self.touch(name, need, span);
             }
@@ -2052,34 +2506,44 @@ impl Ck<'_> {
             }
         }
         let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
-        if names.len() == 2 {
-            if let Some(en) = self
-                .index
-                .enums
-                .iter()
-                .find(|e| e.path.last().map(String::as_str) == Some(names[0].as_str()))
-            {
-                if en
-                    .variants
-                    .iter()
-                    .any(|v| v.0 == names[1] && v.1.is_empty())
-                {
-                    let enum_path = en.path.clone();
-                    let owner = enum_path.join("::");
-                    let variant = names[1].clone();
-                    let at = path.segs.last().map(|s| s.span).unwrap_or(span);
-                    let ty = Ty::Named {
-                        path: enum_path,
-                        args: vec![],
-                    };
-                    let fact = self.facts.iter().position(|f| {
-                        f.is_def && f.kind == F_VARIANT && f.name == variant && f.owner == owner
-                    });
-                    if let Some(id) = fact {
-                        self.note_use(at, id as u32, &ty, None);
+        if names.len() >= 2 {
+            let vname = names.last().unwrap();
+            match lookup_any(
+                self.index,
+                &self.index.root,
+                &self.mod_path,
+                &names[..names.len() - 1],
+            ) {
+                Some(Found::Enum(id)) => {
+                    let en = &self.index.enums[id];
+                    if en.variants.iter().any(|v| v.0 == *vname && v.1.is_empty()) {
+                        let enum_path = en.path.clone();
+                        let owner = enum_path.join("::");
+                        let variant = vname.clone();
+                        let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                        let ty = Ty::Named {
+                            path: enum_path,
+                            args: vec![],
+                        };
+                        let fact = self.facts.iter().position(|f| {
+                            f.is_def && f.kind == F_VARIANT && f.name == variant && f.owner == owner
+                        });
+                        if let Some(id) = fact {
+                            self.note_use(at, id as u32, &ty, None);
+                        }
+                        return ty;
                     }
-                    return ty;
                 }
+                Some(Found::Private(what)) => {
+                    self.err_fix(
+                        span,
+                        "E_MODE",
+                        format!("{what} is private"),
+                        Some("pub".into()),
+                    );
+                    return Ty::Unit;
+                }
+                _ => {}
             }
         }
         match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
@@ -2141,6 +2605,32 @@ impl Ck<'_> {
                     self.note_use(at, id as u32, &ty, None);
                 }
                 ty
+            }
+            Some(Found::Const(id)) => {
+                let const_path = self.index.consts[id].path.clone();
+                let const_expr_id = self.index.consts[id].expr_id;
+                let fact = self.index.consts[id].fact;
+                let ty = self.ensure_const_checked(&const_path);
+                let is_fn = self.const_is_fn.contains(&const_expr_id);
+                self.resolved_consts.insert(
+                    expr_id,
+                    ConstRef {
+                        is_fn,
+                        local_id: None,
+                    },
+                );
+                let at = path.segs.last().map(|s| s.span).unwrap_or(span);
+                self.note_use(at, fact, &ty, None);
+                ty
+            }
+            Some(Found::Private(what)) => {
+                self.err_fix(
+                    span,
+                    "E_MODE",
+                    format!("{what} is private"),
+                    Some("pub".into()),
+                );
+                Ty::Unit
             }
             None => {
                 let guess = if names.len() == 1 {
@@ -2213,11 +2703,14 @@ impl Ck<'_> {
         &mut self,
         callee: &Expr,
         args: &[Expr],
+        arg_names: &[Option<String>],
         expected: Option<&Ty>,
         span: Span,
+        call_id: u32,
     ) -> Ty {
         if let ExprKind::Path(path) = &callee.kind {
             if path.segs.len() == 1 && path.segs[0].name == "assert_eq" {
+                self.reject_named_args(arg_names, span);
                 self.note_builtin("assert_eq", path.segs[0].span);
                 if args.len() != 2 {
                     self.err(span, "E_TYPE", "assert_eq takes two arguments".into());
@@ -2230,10 +2723,12 @@ impl Ck<'_> {
                 return Ty::Unit;
             }
             if path.segs.len() == 1 && path.segs[0].name == "spawn" {
+                self.reject_named_args(arg_names, span);
                 self.note_builtin("spawn", path.segs[0].span);
                 return self.builtin_spawn(args, callee.id, span);
             }
             if path.segs.len() == 1 && path.segs[0].name == "channel" {
+                self.reject_named_args(arg_names, span);
                 self.note_builtin("channel", path.segs[0].span);
                 return self.builtin_channel(&path.segs[0], args, expected, callee.id, span);
             }
@@ -2270,10 +2765,12 @@ impl Ck<'_> {
                         | "json_stringify"
                 )
             {
+                self.reject_named_args(arg_names, span);
                 self.note_builtin(&path.segs[0].name, path.segs[0].span);
                 return self.builtin_call(&path.segs[0].name, args, callee.id, span);
             }
             if path.segs.len() == 1 && path.segs[0].name == "assert" {
+                self.reject_named_args(arg_names, span);
                 self.note_builtin("assert", path.segs[0].span);
                 if args.len() != 1 {
                     self.err(span, "E_TYPE", "assert takes one argument".into());
@@ -2288,24 +2785,56 @@ impl Ck<'_> {
             if path.segs.len() == 1 {
                 let name = &path.segs[0].name;
                 if let Some(ty) = self.ctor(None, name, args, expected, span) {
+                    self.reject_named_args(arg_names, span);
                     self.exprs.insert(callee.id, ty.clone());
                     return ty;
                 }
-            } else if path.segs.len() == 2 {
-                if let Some(ty) = self.ctor(
-                    Some(&path.segs[0].name),
-                    &path.segs[1].name,
-                    args,
-                    expected,
-                    span,
+            } else if path.segs.len() >= 2 {
+                let seg_names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
+                match lookup_any(
+                    self.index,
+                    &self.index.root,
+                    &self.mod_path,
+                    &seg_names[..seg_names.len() - 1],
                 ) {
-                    self.exprs.insert(callee.id, ty.clone());
-                    return ty;
+                    Some(Found::Enum(id)) => {
+                        let epath = self.index.enums[id].path.clone();
+                        let vname = seg_names.last().unwrap();
+                        if let Some(ty) = self.ctor_on_path(&epath, vname, args, span) {
+                            self.reject_named_args(arg_names, span);
+                            self.exprs.insert(callee.id, ty.clone());
+                            return ty;
+                        }
+                    }
+                    Some(Found::Private(what)) => {
+                        self.err_fix(
+                            span,
+                            "E_MODE",
+                            format!("{what} is private"),
+                            Some("pub".into()),
+                        );
+                        return Ty::Unit;
+                    }
+                    _ => {}
+                }
+                if path.segs.len() == 2 {
+                    if let Some(ty) = self.ctor(
+                        Some(&path.segs[0].name),
+                        &path.segs[1].name,
+                        args,
+                        expected,
+                        span,
+                    ) {
+                        self.reject_named_args(arg_names, span);
+                        self.exprs.insert(callee.id, ty.clone());
+                        return ty;
+                    }
                 }
             }
             if path.segs.first().map(|s| s.name.as_str()) == Some("Vec")
                 && path.segs.last().map(|s| s.name.as_str()) == Some("new")
             {
+                self.reject_named_args(arg_names, span);
                 let inner = path.segs[0]
                     .tys
                     .first()
@@ -2325,6 +2854,7 @@ impl Ck<'_> {
             if path.segs.first().map(|s| s.name.as_str()) == Some("HashMap")
                 && path.segs.last().map(|s| s.name.as_str()) == Some("new")
             {
+                self.reject_named_args(arg_names, span);
                 let mut tys: Vec<Ty> = path.segs[0]
                     .tys
                     .iter()
@@ -2356,6 +2886,7 @@ impl Ck<'_> {
             if path.segs.first().map(|s| s.name.as_str()) == Some("HashSet")
                 && path.segs.last().map(|s| s.name.as_str()) == Some("new")
             {
+                self.reject_named_args(arg_names, span);
                 let mut tys: Vec<Ty> = path.segs[0]
                     .tys
                     .iter()
@@ -2385,20 +2916,39 @@ impl Ck<'_> {
                 return ty;
             }
             if path.segs.len() == 1 && self.lookup_local(&path.segs[0].name).is_some() {
+                self.reject_named_args(arg_names, span);
                 return self.call_value(callee, args, span);
             }
             let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
-            if let Some(Found::Fn(id)) =
-                lookup_any(self.index, &self.index.root, &self.mod_path, &names)
-            {
-                let fact = self.index.funcs[id].fact;
-                let at = path.segs.last().map(|seg| seg.span).unwrap_or(span);
-                let func = &self.index.funcs[id];
-                let subst = self.infer_call(func, args, span);
-                let ret = apply(&func.ret, &subst);
-                self.note_use(at, fact, &ret, None);
-                self.exprs.insert(callee.id, ret.clone());
-                return ret;
+            match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
+                Some(Found::Fn(id)) => {
+                    let fact = self.index.funcs[id].fact;
+                    let at = path.segs.last().map(|seg| seg.span).unwrap_or(span);
+                    let func = self.index.funcs[id].clone();
+                    let ret = if let Some(resolved) =
+                        self.resolve_call_args(&func, args, arg_names, span)
+                    {
+                        let subst = self.infer_call_resolved(&func, &resolved, span);
+                        self.resolved_calls
+                            .insert(call_id, resolved.into_iter().map(|(e, _)| e).collect());
+                        apply(&func.ret, &subst)
+                    } else {
+                        func.ret.clone()
+                    };
+                    self.note_use(at, fact, &ret, None);
+                    self.exprs.insert(callee.id, ret.clone());
+                    return ret;
+                }
+                Some(Found::Private(what)) => {
+                    self.err_fix(
+                        span,
+                        "E_MODE",
+                        format!("{what} is private"),
+                        Some("pub".into()),
+                    );
+                    return Ty::Unit;
+                }
+                _ => {}
             }
             let guess = if names.len() == 1 {
                 let builtins = [
@@ -2465,9 +3015,141 @@ impl Ck<'_> {
                 }
             }
             self.note_method(&base, name, *at);
-            return self.check_method(&base, expr, name, args, span, callee.id);
+            return self.check_method(&base, expr, name, args, arg_names, span, callee.id, call_id);
         }
+        self.reject_named_args(arg_names, span);
         self.call_value(callee, args, span)
+    }
+
+    fn reject_named_args(&mut self, arg_names: &[Option<String>], span: Span) {
+        if arg_names.iter().any(Option::is_some) {
+            self.err(
+                span,
+                "E_TYPE",
+                "named arguments are not supported for this call".into(),
+            );
+        }
+    }
+
+    fn resolve_call_args(
+        &mut self,
+        func: &FuncInfo,
+        args: &[Expr],
+        arg_names: &[Option<String>],
+        span: Span,
+    ) -> Option<Vec<(Expr, bool)>> {
+        let mut seen_named = false;
+        for (i, name_opt) in arg_names.iter().enumerate() {
+            if name_opt.is_some() {
+                seen_named = true;
+            } else if seen_named {
+                self.err(
+                    args[i].span,
+                    "E_TYPE",
+                    "positional argument after named argument".into(),
+                );
+                return None;
+            }
+        }
+        let params = &func.params;
+        let mut slots: Vec<Option<(Expr, bool)>> = vec![None; params.len()];
+        for (i, arg) in args.iter().enumerate() {
+            match arg_names.get(i).and_then(Option::as_deref) {
+                None => {
+                    if i >= params.len() {
+                        self.err(
+                            arg.span,
+                            "E_TYPE",
+                            format!(
+                                "expected at most {} arguments, found {}",
+                                params.len(),
+                                args.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    slots[i] = Some((arg.clone(), false));
+                }
+                Some(name) => {
+                    let Some(idx) = params.iter().position(|p| p.name == name) else {
+                        self.err(arg.span, "E_TYPE", format!("unknown argument {name}"));
+                        return None;
+                    };
+                    if slots[idx].is_some() {
+                        self.err(arg.span, "E_TYPE", format!("duplicate argument {name}"));
+                        return None;
+                    }
+                    slots[idx] = Some((arg.clone(), false));
+                }
+            }
+        }
+        for (idx, p) in params.iter().enumerate() {
+            if slots[idx].is_none() {
+                if let Some(def) = &p.default {
+                    slots[idx] = Some((def.clone(), true));
+                } else {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("missing required argument {}", p.name),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(slots.into_iter().map(Option::unwrap).collect())
+    }
+
+    fn infer_call_resolved(
+        &mut self,
+        func: &FuncInfo,
+        args: &[(Expr, bool)],
+        span: Span,
+    ) -> HashMap<String, Ty> {
+        if func.params.len() != args.len() {
+            self.err(
+                span,
+                "E_TYPE",
+                format!(
+                    "expected {} arguments, found {}",
+                    func.params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut subst = HashMap::new();
+        for (p, (a, is_default)) in func.params.iter().zip(args.iter()) {
+            let need = match p.mode {
+                Mode::R => Need::R,
+                Mode::W => Need::W,
+                Mode::Own => Need::Own,
+            };
+            let want = apply(&p.ty, &subst);
+            let got = if *is_default {
+                let saved_scopes = std::mem::take(&mut self.scopes);
+                self.scopes.push(HashMap::new());
+                let t = self.check_expr(a, Some(&want), need);
+                self.scopes = saved_scopes;
+                t
+            } else {
+                self.check_expr(a, Some(&want), need)
+            };
+            bind_subst(&p.ty, &got, &mut subst);
+            if !Self::ty_matches(&want, &got) {
+                self.err(
+                    a.span,
+                    "E_TYPE",
+                    format!("expected {}, found {}", want.korr(), got.korr()),
+                );
+            } else if !*is_default
+                && got != want
+                && Self::has_infer(&got)
+                && !Self::has_infer(&want)
+            {
+                self.refine_local(a, want);
+            }
+        }
+        subst
     }
 
     fn call_value(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
@@ -2497,39 +3179,30 @@ impl Ck<'_> {
         ret
     }
 
-    fn infer_call(&mut self, func: &FuncInfo, args: &[Expr], span: Span) -> HashMap<String, Ty> {
-        if func.params.len() != args.len() {
+    fn ctor_on_path(
+        &mut self,
+        path: &[String],
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        let en = self.index.enums.iter().find(|e| e.path == path)?.clone();
+        let var = en.variants.iter().find(|v| v.0 == name)?;
+        if var.1.len() != args.len() {
             self.err(
                 span,
                 "E_TYPE",
-                format!(
-                    "expected {} arguments, found {}",
-                    func.params.len(),
-                    args.len()
-                ),
+                format!("{name} takes {} arguments", var.1.len()),
             );
         }
-        let mut subst = HashMap::new();
-        for (p, a) in func.params.iter().zip(args.iter()) {
-            let need = match p.mode {
-                Mode::R => Need::R,
-                Mode::W => Need::W,
-                Mode::Own => Need::Own,
-            };
-            let want = apply(&p.ty, &subst);
-            let got = self.check_expr(a, Some(&want), need);
-            bind_subst(&p.ty, &got, &mut subst);
-            if !Self::ty_matches(&want, &got) {
-                self.err(
-                    a.span,
-                    "E_TYPE",
-                    format!("expected {}, found {}", want.korr(), got.korr()),
-                );
-            } else if got != want && Self::has_infer(&got) && !Self::has_infer(&want) {
-                self.refine_local(a, want);
-            }
+        for (ft, a) in var.1.iter().zip(args.iter()) {
+            let got = self.check_expr(a, Some(ft), Need::Own);
+            self.unify(ft, &got, a.span, name);
         }
-        subst
+        Some(Ty::Named {
+            path: path.to_vec(),
+            args: vec![],
+        })
     }
 
     fn ctor(
@@ -4069,26 +4742,36 @@ impl Ck<'_> {
         Some(self.option_of(elem.clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_method(
         &mut self,
         base: &Ty,
         recv: &Expr,
         name: &str,
         args: &[Expr],
+        arg_names: &[Option<String>],
         span: Span,
         callee_id: u32,
+        call_id: u32,
     ) -> Ty {
         if let Some(ty) = self.std_method(base, recv, name, args, span) {
+            self.reject_named_args(arg_names, span);
             self.exprs.insert(callee_id, ty.clone());
             return ty;
         }
         if let Ty::Named { path, .. } = base {
             let tname = path.last().map(String::as_str).unwrap_or("");
-            if let Some(func) = self.index.funcs.iter().find(|f| {
-                f.path.len() >= 2
-                    && f.path[f.path.len() - 2] == tname
-                    && f.path.last().map(String::as_str) == Some(name)
-            }) {
+            if let Some(func) = self
+                .index
+                .funcs
+                .iter()
+                .find(|f| {
+                    f.path.len() >= 2
+                        && f.path[f.path.len() - 2] == tname
+                        && f.path.last().map(String::as_str) == Some(name)
+                })
+                .cloned()
+            {
                 let self_mode = func.params.first().map(|p| p.mode).unwrap_or(Mode::R);
                 let need = match self_mode {
                     Mode::W => Need::W,
@@ -4104,11 +4787,19 @@ impl Ck<'_> {
                     ret: func.ret.clone(),
                     abi: None,
                     test: false,
+                    is_pub: func.is_pub,
                     body: None,
                     fact: func.fact,
                 };
-                let subst = self.infer_call(&dummy, args, span);
-                let ret = apply(&func.ret, &subst);
+                let ret =
+                    if let Some(resolved) = self.resolve_call_args(&dummy, args, arg_names, span) {
+                        let subst = self.infer_call_resolved(&dummy, &resolved, span);
+                        self.resolved_calls
+                            .insert(call_id, resolved.into_iter().map(|(e, _)| e).collect());
+                        apply(&func.ret, &subst)
+                    } else {
+                        func.ret.clone()
+                    };
                 self.exprs.insert(callee_id, ret.clone());
                 return ret;
             }
@@ -4147,15 +4838,25 @@ impl Ck<'_> {
 
     fn check_struct(&mut self, path: &Path, fields: &[(String, Expr)], span: Span) -> Ty {
         let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
-        let Some(Found::Struct(id)) =
-            lookup_any(self.index, &self.index.root, &self.mod_path, &names)
-        else {
-            self.err(
-                span,
-                "E_UNDEF",
-                format!("undefined struct {}", names.join("::")),
-            );
-            return Ty::Unit;
+        let id = match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
+            Some(Found::Struct(id)) => id,
+            Some(Found::Private(what)) => {
+                self.err_fix(
+                    span,
+                    "E_MODE",
+                    format!("{what} is private"),
+                    Some("pub".into()),
+                );
+                return Ty::Unit;
+            }
+            _ => {
+                self.err(
+                    span,
+                    "E_UNDEF",
+                    format!("undefined struct {}", names.join("::")),
+                );
+                return Ty::Unit;
+            }
         };
         let info = &self.index.structs[id];
         let ty = Ty::Named {
@@ -4350,6 +5051,20 @@ impl Ck<'_> {
         match &place.kind {
             ExprKind::Path(p) if p.segs.len() == 1 => {
                 let name = &p.segs[0].name;
+                if self.lookup_local(name).is_none() {
+                    let names = vec![name.clone()];
+                    if matches!(
+                        lookup_any(self.index, &self.index.root, &self.mod_path, &names),
+                        Some(Found::Const(_))
+                    ) {
+                        self.err(
+                            place.span,
+                            "E_MODE",
+                            format!("cannot assign to constant {name}"),
+                        );
+                        return Ty::Unit;
+                    }
+                }
                 self.ensure_mut(name, place.span);
                 self.touch(name, Need::W, place.span)
             }
@@ -4379,6 +5094,10 @@ impl Ck<'_> {
         let Some(loc) = self.lookup_local(name) else {
             return;
         };
+        if loc.is_const {
+            self.err(span, "E_MODE", format!("cannot assign to constant {name}"));
+            return;
+        }
         if loc.mode != Mode::W && !loc.mutbl {
             self.err_fix(
                 span,
@@ -4407,9 +5126,9 @@ impl Ck<'_> {
                 }
             }
         }
-        let Some((moved, ty, mode, fact)) = self
+        let Some((moved, ty, mode, fact, is_const)) = self
             .lookup_local(name)
-            .map(|loc| (loc.moved, loc.ty.clone(), loc.mode, loc.fact))
+            .map(|loc| (loc.moved, loc.ty.clone(), loc.mode, loc.fact, loc.is_const))
         else {
             self.err_fix(
                 span,
@@ -4420,6 +5139,12 @@ impl Ck<'_> {
             return Ty::Unit;
         };
         self.note_use(span, fact, &ty, Some(mode));
+        if is_const {
+            if matches!(need, Need::W) {
+                self.err(span, "E_MODE", format!("cannot assign to constant {name}"));
+            }
+            return ty;
+        }
         if moved {
             self.err(span, "E_MOVED", format!("use of moved value {name}"));
             return ty;
@@ -4702,6 +5427,29 @@ impl Ck<'_> {
                     mode,
                     mutbl,
                     moved: false,
+                    is_const: false,
+                    const_ref: None,
+                    fact,
+                },
+            );
+        }
+    }
+
+    fn bind_const_local(&mut self, name: &str, ty: Ty, span: Span, const_ref: ConstRef) {
+        let ty_text = ty.korr();
+        let hover = format!("const {name}: {ty_text}");
+        let fact = self.push_def(name, span, &ty_text, None, F_CONST, hover);
+        self.track(fact);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name.to_string(),
+                Local {
+                    ty,
+                    mode: Mode::Own,
+                    mutbl: false,
+                    moved: false,
+                    is_const: true,
+                    const_ref: Some(const_ref),
                     fact,
                 },
             );
@@ -4718,9 +5466,64 @@ impl Ck<'_> {
                     mode,
                     mutbl,
                     moved: false,
+                    is_const: false,
+                    const_ref: None,
                     fact,
                 },
             );
+        }
+    }
+
+    fn mark_debug_ty(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Named { path, args } => {
+                let canon_path = self
+                    .index
+                    .structs
+                    .iter()
+                    .find(|s| &s.path == path || s.path.last() == path.last())
+                    .map(|s| s.path.clone())
+                    .or_else(|| {
+                        self.index
+                            .enums
+                            .iter()
+                            .find(|e| &e.path == path || e.path.last() == path.last())
+                            .map(|e| e.path.clone())
+                    })
+                    .unwrap_or_else(|| path.clone());
+                if self.debug_types.insert(canon_path.clone()) {
+                    if let Some(st) = self.index.structs.iter().find(|s| s.path == canon_path) {
+                        let fields: Vec<Ty> = st.fields.iter().map(|(_, t)| t.clone()).collect();
+                        for ft in fields {
+                            self.mark_debug_ty(&ft);
+                        }
+                    } else if let Some(en) = self.index.enums.iter().find(|e| e.path == canon_path)
+                    {
+                        let variants: Vec<Ty> = en
+                            .variants
+                            .iter()
+                            .flat_map(|(_, ts)| ts.iter().cloned())
+                            .collect();
+                        for vt in variants {
+                            self.mark_debug_ty(&vt);
+                        }
+                    }
+                }
+                for a in args {
+                    self.mark_debug_ty(a);
+                }
+            }
+            Ty::Vec(t) | Ty::Iter(t) => self.mark_debug_ty(t),
+            Ty::Result(a, b) => {
+                self.mark_debug_ty(a);
+                self.mark_debug_ty(b);
+            }
+            Ty::Tuple(xs) => {
+                for x in xs {
+                    self.mark_debug_ty(x);
+                }
+            }
+            _ => {}
         }
     }
 

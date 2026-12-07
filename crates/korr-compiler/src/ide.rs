@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use crate::ast::*;
 use crate::check::{
-    self, builtin_hover, Fact, F_BUILTIN, F_ENUM, F_FIELD, F_FUNC, F_LOCAL, F_MODULE, F_PARAM,
-    F_STRUCT, F_VARIANT,
+    self, builtin_hover, Fact, F_BUILTIN, F_CONST, F_ENUM, F_FIELD, F_FUNC, F_LOCAL, F_MODULE,
+    F_PARAM, F_STRUCT, F_VARIANT,
 };
 use crate::lex::{self, Kind};
 
@@ -290,7 +290,7 @@ impl IdeSession {
     pub fn signature(&self, line: u32, col: u32) -> Option<IdeSig> {
         let mut found: Option<IdeSig> = None;
         walk_exprs(&self.checked.program.items, &mut |expr| {
-            let ExprKind::Call { callee, args } = &expr.kind else {
+            let ExprKind::Call { callee, args, .. } = &expr.kind else {
                 return;
             };
             let Some((label, params)) = self.call_sig(callee) else {
@@ -351,14 +351,19 @@ impl IdeSession {
             }
         });
         walk_exprs(&self.checked.program.items, &mut |expr| {
-            let ExprKind::Call { callee, args } = &expr.kind else {
+            let ExprKind::Call {
+                callee,
+                args,
+                arg_names,
+            } = &expr.kind
+            else {
                 return;
             };
             let Some(params) = self.call_params(callee) else {
                 return;
             };
-            for (arg, param) in args.iter().zip(params.iter()) {
-                if param == "self" {
+            for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
+                if param == "self" || arg_names.get(i).and_then(Option::as_ref).is_some() {
                     continue;
                 }
                 out.push(IdeHint {
@@ -597,6 +602,7 @@ fn kind_name(kind: u8) -> &'static str {
         F_ENUM => "enum",
         F_VARIANT => "enumMember",
         F_MODULE => "module",
+        F_CONST => "constant",
         _ => "text",
     }
 }
@@ -735,7 +741,7 @@ fn expr_end(expr: &Expr) -> (u32, u32) {
                 )
             })
             .unwrap_or((expr.span.line, expr.span.col)),
-        ExprKind::Call { args, callee } => args
+        ExprKind::Call { args, callee, .. } => args
             .last()
             .map(expr_end)
             .unwrap_or_else(|| expr_end(callee)),
@@ -758,12 +764,23 @@ fn walk_exprs<'a>(items: &'a [Item], visit: &mut dyn FnMut(&'a Expr)) {
     for item in items {
         match item {
             Item::Fn(f) => {
+                for p in &f.params {
+                    if let Some(def) = &p.default {
+                        walk_expr(def, visit);
+                    }
+                }
                 if let Some(body) = &f.body {
                     walk_block(body, visit);
                 }
             }
+            Item::Const(c) => walk_expr(&c.expr, visit),
             Item::Impl(im) => {
                 for f in &im.fns {
+                    for p in &f.params {
+                        if let Some(def) = &p.default {
+                            walk_expr(def, visit);
+                        }
+                    }
                     if let Some(body) = &f.body {
                         walk_block(body, visit);
                     }
@@ -788,6 +805,7 @@ fn walk_block<'a>(block: &'a Block, visit: &mut dyn FnMut(&'a Expr)) {
 fn walk_stmt<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
     match &stmt.kind {
         StmtKind::Let { init, .. } => walk_expr(init, visit),
+        StmtKind::Const { expr, .. } | StmtKind::Defer(expr) => walk_expr(expr, visit),
         StmtKind::Return(e) | StmtKind::Expr(e) => walk_expr(e, visit),
         StmtKind::While { cond, body } => {
             walk_expr(cond, visit);
@@ -830,7 +848,7 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
             walk_expr(left, visit);
             walk_expr(right, visit);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             walk_expr(callee, visit);
             for arg in args {
                 walk_expr(arg, visit);
@@ -1041,6 +1059,16 @@ fn outline_items(items: &[Item], file: &str) -> Vec<IdeSymbol> {
                     out.push(fn_symbol(f, file));
                 }
             }
+            Item::Const(c) => out.push(IdeSymbol {
+                name: c.name.clone(),
+                kind: "constant".into(),
+                file: file.to_string(),
+                line: c.name_span.line,
+                col: c.name_span.col,
+                end_line: c.span.line,
+                end_col: c.name_span.col + c.name.chars().count() as u32,
+                children: Vec::new(),
+            }),
             Item::Use(_) => {}
         }
     }
@@ -1209,7 +1237,7 @@ fn fact_token(fact: &Fact) -> u32 {
         F_FIELD => PROP,
         F_ENUM => ENUM_TY,
         F_VARIANT => ENUM_MEM,
-        F_LOCAL => VAR,
+        F_LOCAL | F_CONST => VAR,
         _ => VAR,
     }
 }
@@ -1243,6 +1271,9 @@ fn token_ty(kind: &Kind) -> Option<u32> {
         | Kind::KwFalse
         | Kind::KwSelf
         | Kind::KwMove
+        | Kind::KwPub
+        | Kind::KwConst
+        | Kind::KwDefer
         | Kind::AtTest => Some(KW),
         Kind::Indent | Kind::Dedent | Kind::Newline | Kind::Eof => None,
         _ => Some(OP),

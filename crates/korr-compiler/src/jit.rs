@@ -35,6 +35,7 @@ fn block_jit_ok(ck: &Checked, b: &AstBlock) -> bool {
 fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_, _)) && expr_jit_ok(ck, init),
+        StmtKind::Const { .. } | StmtKind::Defer(_) => false,
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
         StmtKind::Loop { body } => block_jit_ok(ck, body),
@@ -82,14 +83,10 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         }
     }
     match &e.kind {
-        ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::Str(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Path(_) => true,
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr) => {
-            expr_jit_ok(ck, expr)
-        }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => true,
+        ExprKind::Path(_) => !ck.resolved_consts.contains_key(&e.id),
+        ExprKind::Try(expr) => !ck.try_coerce.contains(&e.id) && expr_jit_ok(ck, expr),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => expr_jit_ok(ck, expr),
         ExprKind::Binary { left, right, .. } => expr_jit_ok(ck, left) && expr_jit_ok(ck, right),
         ExprKind::Field { expr, .. } => expr_jit_ok(ck, expr),
         ExprKind::Index { expr, index } => expr_jit_ok(ck, expr) && expr_jit_ok(ck, index),
@@ -110,7 +107,12 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                 })
         }
         ExprKind::Interp(_) => false,
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
+            let args = ck
+                .resolved_calls
+                .get(&e.id)
+                .map(Vec::as_slice)
+                .unwrap_or(args);
             if let ExprKind::Path(p) = &callee.kind {
                 if p.segs.len() == 1
                     && matches!(
@@ -395,6 +397,7 @@ fn walk_stmt(
 ) {
     match &s.kind {
         StmtKind::Let { init, .. } => walk_expr(ck, init, subst, out),
+        StmtKind::Const { expr, .. } | StmtKind::Defer(expr) => walk_expr(ck, expr, subst, out),
         StmtKind::Return(e) | StmtKind::Expr(e) => walk_expr(ck, e, subst, out),
         StmtKind::While { cond, body } => {
             walk_expr(ck, cond, subst, out);
@@ -436,7 +439,12 @@ fn walk_expr(
     out: &mut Vec<(usize, HashMap<String, Ty>)>,
 ) {
     match &e.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
+            let args = ck
+                .resolved_calls
+                .get(&e.id)
+                .map(Vec::as_slice)
+                .unwrap_or(args);
             if let Some((id, sub)) = call_target(ck, callee, args, subst) {
                 out.push((id, sub));
             }
@@ -686,7 +694,7 @@ fn gen_stmt(
             gen_store(module, bcx, env, place, v);
             None
         }
-        StmtKind::ForIn { .. } => None,
+        StmtKind::ForIn { .. } | StmtKind::Const { .. } | StmtKind::Defer(_) => None,
         StmtKind::Break => {
             if let Some((_, exit_bb)) = env.loops.last().copied() {
                 bcx.ins().jump(exit_bb, &[]);
@@ -888,7 +896,15 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let r = gen_expr(module, bcx, env, right);
             gen_bin(module, bcx, env, *op, l, r, (&lty, &rty))
         }
-        ExprKind::Call { callee, args } => gen_call(module, bcx, env, callee, args, e),
+        ExprKind::Call { callee, args, .. } => {
+            let resolved = env
+                .ck
+                .resolved_calls
+                .get(&e.id)
+                .map(Vec::as_slice)
+                .unwrap_or(args);
+            gen_call(module, bcx, env, callee, resolved, e)
+        }
         ExprKind::Index { expr, index } => {
             let base = gen_expr(module, bcx, env, expr);
             let i = gen_expr(module, bcx, env, index);

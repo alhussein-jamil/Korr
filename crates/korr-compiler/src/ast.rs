@@ -16,6 +16,7 @@ pub enum Item {
     Fn(FnItem),
     Struct(StructItem),
     Enum(EnumItem),
+    Const(ConstItem),
     Impl(ImplItem),
     Extern(ExternItem),
     Mod(ModItem),
@@ -23,7 +24,18 @@ pub enum Item {
 }
 
 #[derive(Clone, Debug)]
+pub struct ConstItem {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Option<Type>,
+    pub expr: Expr,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct FnItem {
+    pub is_pub: bool,
     pub test: bool,
     pub name: String,
     pub generics: Vec<String>,
@@ -57,6 +69,7 @@ pub struct Param {
     pub name: String,
     pub mode: Mode,
     pub ty: Option<Type>,
+    pub default: Option<Expr>,
     pub is_self: bool,
     pub span: Span,
 }
@@ -90,6 +103,7 @@ pub struct Seg {
 
 #[derive(Clone, Debug)]
 pub struct StructItem {
+    pub is_pub: bool,
     pub name: String,
     pub generics: Vec<String>,
     pub fields: Vec<Field>,
@@ -106,6 +120,7 @@ pub struct Field {
 
 #[derive(Clone, Debug)]
 pub struct EnumItem {
+    pub is_pub: bool,
     pub name: String,
     pub generics: Vec<String>,
     pub variants: Vec<Variant>,
@@ -134,6 +149,7 @@ pub struct ExternItem {
 
 #[derive(Clone, Debug)]
 pub struct ModItem {
+    pub is_pub: bool,
     pub name: String,
     pub items: Option<Vec<Item>>,
     pub span: Span,
@@ -166,6 +182,13 @@ pub enum StmtKind {
         mode: Option<Mode>,
         init: Expr,
     },
+    Const {
+        name: String,
+        ty: Option<Type>,
+        expr: Expr,
+        name_span: Span,
+    },
+    Defer(Expr),
     Return(Expr),
     While {
         cond: Expr,
@@ -234,6 +257,7 @@ pub enum ExprKind {
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
+        arg_names: Vec<Option<String>>,
     },
     Field {
         expr: Box<Expr>,

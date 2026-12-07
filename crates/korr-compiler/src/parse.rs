@@ -159,30 +159,50 @@ impl P {
                 self.bump();
             }
         }
+        let is_pub = if matches!(self.kind(), Kind::KwPub) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        if !test && matches!(self.kind(), Kind::AtTest) {
+            test = true;
+            self.bump();
+            if matches!(self.kind(), Kind::Newline) {
+                self.bump();
+            }
+        }
         match self.kind() {
-            Kind::KwFn => Item::Fn(self.parse_fn(test, true, false)),
+            Kind::KwFn => Item::Fn(self.parse_fn(is_pub, test, true, false)),
             Kind::KwStruct => {
                 self.reject_test(test);
-                Item::Struct(self.parse_struct())
+                Item::Struct(self.parse_struct(is_pub))
             }
             Kind::KwEnum => {
                 self.reject_test(test);
-                Item::Enum(self.parse_enum())
+                Item::Enum(self.parse_enum(is_pub))
+            }
+            Kind::KwConst => {
+                self.reject_test(test);
+                Item::Const(self.parse_const_item(is_pub))
             }
             Kind::KwImpl => {
                 self.reject_test(test);
+                self.reject_pub(is_pub);
                 Item::Impl(self.parse_impl())
             }
             Kind::KwExtern => {
                 self.reject_test(test);
+                self.reject_pub(is_pub);
                 Item::Extern(self.parse_extern())
             }
             Kind::KwMod => {
                 self.reject_test(test);
-                Item::Mod(self.parse_mod())
+                Item::Mod(self.parse_mod(is_pub))
             }
             Kind::KwUse => {
                 self.reject_test(test);
+                self.reject_pub(is_pub);
                 Item::Use(self.parse_use())
             }
             _ => {
@@ -204,7 +224,53 @@ impl P {
         }
     }
 
-    fn parse_fn(&mut self, test: bool, require_body: bool, extern_item: bool) -> FnItem {
+    fn reject_pub(&mut self, is_pub: bool) {
+        if is_pub {
+            self.err_here("pub is only allowed on fn, struct, enum, const, or mod");
+        }
+    }
+
+    fn parse_const_parts(&mut self) -> (String, Span, Option<Type>, Expr) {
+        self.bump();
+        let name_span = self.span();
+        let name = self.expect_ident("expected constant name");
+        let ty = if matches!(self.kind(), Kind::Eq) {
+            None
+        } else {
+            Some(self.parse_type())
+        };
+        if matches!(self.kind(), Kind::Eq) {
+            self.bump();
+        } else {
+            self.err_here("expected =");
+        }
+        let expr = self.parse_expr();
+        if !matches!(expr.kind, ExprKind::If(_) | ExprKind::Match { .. }) {
+            self.expect_nl();
+        }
+        (name, name_span, ty, expr)
+    }
+
+    fn parse_const_item(&mut self, is_pub: bool) -> ConstItem {
+        let span = self.span();
+        let (name, name_span, ty, expr) = self.parse_const_parts();
+        ConstItem {
+            is_pub,
+            name,
+            ty,
+            expr,
+            span,
+            name_span,
+        }
+    }
+
+    fn parse_fn(
+        &mut self,
+        is_pub: bool,
+        test: bool,
+        require_body: bool,
+        extern_item: bool,
+    ) -> FnItem {
         let span = self.span();
         self.bump();
         let name_span = self.span();
@@ -286,6 +352,7 @@ impl P {
             None
         };
         FnItem {
+            is_pub,
             test,
             name,
             generics,
@@ -306,6 +373,7 @@ impl P {
                 name: "self".into(),
                 mode,
                 ty: None,
+                default: None,
                 is_self: true,
                 span,
             };
@@ -323,10 +391,17 @@ impl P {
             self.err_here("expected type");
             None
         };
+        let default = if matches!(self.kind(), Kind::Eq) {
+            self.bump();
+            Some(self.parse_expr())
+        } else {
+            None
+        };
         Param {
             name,
             mode,
             ty,
+            default,
             is_self: false,
             span,
         }
@@ -535,7 +610,7 @@ impl P {
         tys
     }
 
-    fn parse_struct(&mut self) -> StructItem {
+    fn parse_struct(&mut self, is_pub: bool) -> StructItem {
         let span = self.span();
         self.bump();
         let name_span = self.span();
@@ -557,6 +632,7 @@ impl P {
         }
         self.expect_dedent();
         StructItem {
+            is_pub,
             name,
             generics,
             fields,
@@ -565,7 +641,7 @@ impl P {
         }
     }
 
-    fn parse_enum(&mut self) -> EnumItem {
+    fn parse_enum(&mut self, is_pub: bool) -> EnumItem {
         let span = self.span();
         self.bump();
         let name_span = self.span();
@@ -605,6 +681,7 @@ impl P {
         }
         self.expect_dedent();
         EnumItem {
+            is_pub,
             name,
             generics,
             variants,
@@ -620,8 +697,14 @@ impl P {
         self.expect_indent();
         let mut fns = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
+            let is_pub = if matches!(self.kind(), Kind::KwPub) {
+                self.bump();
+                true
+            } else {
+                false
+            };
             if matches!(self.kind(), Kind::KwFn) {
-                fns.push(self.parse_fn(false, true, false));
+                fns.push(self.parse_fn(is_pub, false, true, false));
             } else {
                 self.err_here("expected fn");
                 break;
@@ -659,7 +742,7 @@ impl P {
         let mut fns = Vec::new();
         while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
             if matches!(self.kind(), Kind::KwFn) {
-                fns.push(self.parse_fn(false, false, true));
+                fns.push(self.parse_fn(false, false, false, true));
             } else {
                 self.err_here("expected fn");
                 break;
@@ -669,7 +752,7 @@ impl P {
         ExternItem { abi, fns }
     }
 
-    fn parse_mod(&mut self) -> ModItem {
+    fn parse_mod(&mut self, is_pub: bool) -> ModItem {
         let span = self.span();
         self.bump();
         let name_span = self.span();
@@ -688,6 +771,7 @@ impl P {
             None
         };
         ModItem {
+            is_pub,
             name,
             items,
             span,
@@ -721,6 +805,29 @@ impl P {
         let span = self.span();
         match self.kind() {
             Kind::KwLet => self.parse_let(span),
+            Kind::KwConst => {
+                let (name, name_span, ty, expr) = self.parse_const_parts();
+                Stmt {
+                    span,
+                    kind: StmtKind::Const {
+                        name,
+                        ty,
+                        expr,
+                        name_span,
+                    },
+                }
+            }
+            Kind::KwDefer => {
+                self.bump();
+                let expr = self.parse_expr();
+                if !matches!(expr.kind, ExprKind::If(_) | ExprKind::Match { .. }) {
+                    self.expect_nl();
+                }
+                Stmt {
+                    span,
+                    kind: StmtKind::Defer(expr),
+                }
+            }
             Kind::KwReturn => {
                 self.bump();
                 let expr = self.parse_expr();
@@ -1357,14 +1464,19 @@ impl P {
                     let span = expr.span;
                     self.bump();
                     let mut args = Vec::new();
+                    let mut arg_names = Vec::new();
                     if !matches!(self.kind(), Kind::RParen) {
-                        args.push(self.parse_expr());
+                        let (name, val) = self.parse_call_arg();
+                        arg_names.push(name);
+                        args.push(val);
                         while matches!(self.kind(), Kind::Comma) {
                             self.bump();
                             if matches!(self.kind(), Kind::RParen) {
                                 break;
                             }
-                            args.push(self.parse_expr());
+                            let (name, val) = self.parse_call_arg();
+                            arg_names.push(name);
+                            args.push(val);
                         }
                     }
                     if matches!(self.kind(), Kind::RParen) {
@@ -1377,6 +1489,7 @@ impl P {
                         ExprKind::Call {
                             callee: Box::new(expr),
                             args,
+                            arg_names,
                         },
                     );
                     self.pop_nest();
@@ -1437,6 +1550,17 @@ impl P {
             }
         }
         expr
+    }
+
+    fn parse_call_arg(&mut self) -> (Option<String>, Expr) {
+        if let Kind::Ident(name) = self.kind() {
+            if matches!(self.next_kind(), Kind::Colon) {
+                self.bump();
+                self.bump();
+                return (Some(name), self.parse_expr());
+            }
+        }
+        (None, self.parse_expr())
     }
 
     fn parse_primary(&mut self) -> Expr {
@@ -1828,7 +1952,7 @@ fn renumber_expr(e: &mut Expr, ids: &mut u32) {
             renumber_expr(left, ids);
             renumber_expr(right, ids);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             renumber_expr(callee, ids);
             for a in args {
                 renumber_expr(a, ids);
@@ -1910,23 +2034,16 @@ pub(crate) fn renumber_items(items: &mut [Item]) {
 fn renumber_item_list(items: &mut [Item], ids: &mut u32) {
     for item in items {
         match item {
-            Item::Fn(f) => {
-                if let Some(body) = f.body.as_mut() {
-                    renumber_block(body, ids);
-                }
-            }
+            Item::Fn(f) => renumber_fn(f, ids),
+            Item::Const(c) => renumber_expr(&mut c.expr, ids),
             Item::Impl(im) => {
                 for f in &mut im.fns {
-                    if let Some(body) = f.body.as_mut() {
-                        renumber_block(body, ids);
-                    }
+                    renumber_fn(f, ids);
                 }
             }
             Item::Extern(ex) => {
                 for f in &mut ex.fns {
-                    if let Some(body) = f.body.as_mut() {
-                        renumber_block(body, ids);
-                    }
+                    renumber_fn(f, ids);
                 }
             }
             Item::Mod(m) => {
@@ -1936,6 +2053,17 @@ fn renumber_item_list(items: &mut [Item], ids: &mut u32) {
             }
             Item::Struct(_) | Item::Enum(_) | Item::Use(_) => {}
         }
+    }
+}
+
+fn renumber_fn(f: &mut FnItem, ids: &mut u32) {
+    for p in &mut f.params {
+        if let Some(def) = p.default.as_mut() {
+            renumber_expr(def, ids);
+        }
+    }
+    if let Some(body) = f.body.as_mut() {
+        renumber_block(body, ids);
     }
 }
 
@@ -1951,6 +2079,7 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
             renumber_pat(pat, ids);
             renumber_expr(init, ids);
         }
+        StmtKind::Const { expr, .. } | StmtKind::Defer(expr) => renumber_expr(expr, ids),
         StmtKind::Return(e) | StmtKind::Expr(e) => renumber_expr(e, ids),
         StmtKind::While { cond, body } => {
             renumber_expr(cond, ids);
