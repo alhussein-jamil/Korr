@@ -2710,7 +2710,27 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
             } else if let Some(text) = emit_int_binop(ck.exprs.get(&e.id), *op, &l, &r) {
                 text
             } else {
-                format!("{l} {} {r}", bin(*op))
+                let p = bin_prec(*op);
+                let l_wrap = match &left.kind {
+                    ExprKind::Binary { op: lop, .. } if bin_prec(*lop) < p => format!("({l})"),
+                    ExprKind::Coalesce { .. } => format!("({l})"),
+                    _ => l,
+                };
+                let r_wrap = match &right.kind {
+                    ExprKind::Binary { op: rop, .. }
+                        if bin_prec(*rop) < p
+                            || (bin_prec(*rop) == p
+                                && matches!(
+                                    op,
+                                    BinOp::Sub | BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr
+                                )) =>
+                    {
+                        format!("({r})")
+                    }
+                    ExprKind::Coalesce { .. } => format!("({r})"),
+                    _ => r,
+                };
+                format!("{l_wrap} {} {r_wrap}", bin(*op))
             }
         }
         ExprKind::Call { callee, args, .. } => {
@@ -2734,11 +2754,16 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
             }
         }
         ExprKind::Cast { expr, ty } => {
-            format!(
-                "{} as {}",
-                emit_expr(ck, expr, prefix, views),
-                ty_of(ty, &[]).rust()
-            )
+            let inner = emit_expr(ck, expr, prefix, views);
+            let wrapped = if matches!(
+                expr.kind,
+                ExprKind::Binary { .. } | ExprKind::Unary { .. } | ExprKind::Coalesce { .. }
+            ) {
+                format!("({inner})")
+            } else {
+                inner
+            };
+            format!("{wrapped} as {}", ty_of(ty, &[]).rust())
         }
         ExprKind::Try(inner) => {
             let s = emit_expr(ck, inner, prefix, views);
@@ -4258,6 +4283,18 @@ fn assign_bin(op: &AssignOp) -> Option<BinOp> {
 fn emit_int_update(place: &str, rhs: &str, op: &AssignOp, ty: Option<&Ty>) -> Option<String> {
     let text = emit_int_binop(ty, assign_bin(op)?, place, rhs)?;
     Some(format!("{place} = {text};"))
+}
+
+fn bin_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
+        BinOp::BitXor => 4,
+        BinOp::Shl | BinOp::Shr => 5,
+        BinOp::Add | BinOp::Sub => 6,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 7,
+    }
 }
 
 fn bin(op: BinOp) -> &'static str {
