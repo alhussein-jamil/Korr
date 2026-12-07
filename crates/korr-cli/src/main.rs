@@ -3516,7 +3516,8 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         );
         assert!(cargo.contains("version = \"0.2.3\""));
         assert!(cargo.contains("serde = \"1.0\""));
-        assert!(cargo.contains("mylib = { path = \"/tmp/korr_test_proj/mylib\" }"));
+        let expected_line = format!("mylib = {}", parsed.deps[1].spec);
+        assert!(cargo.contains(&expected_line));
         assert!(cargo.contains("tokio = { version = \"1.0\", features = [\"full\", \"rt#1\"] }"));
         assert!(cargo.contains("# korr-manifest:"));
     }
