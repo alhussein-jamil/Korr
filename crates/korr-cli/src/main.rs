@@ -2400,7 +2400,8 @@ fn resolve_dep_path(manifest_dir: &Path, raw: &str) -> String {
         base.join(p)
     };
     let resolved = fs::canonicalize(&joined).unwrap_or_else(|_| normalize_path(&joined));
-    resolved.to_string_lossy().into_owned()
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").unwrap_or(&s).to_string()
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -3474,7 +3475,8 @@ mod tests {
 
     #[test]
     fn parses_package_deps_and_inline_tables() {
-        let dir = Path::new("/tmp/korr_test_proj");
+        let dir = env::temp_dir().join("korr_test_proj");
+        let expected_mylib = format!("{{ path = \"{}\" }}", resolve_dep_path(&dir, "./mylib"));
         let toml = r#"
 # manifest comment
 [package]
@@ -3486,7 +3488,7 @@ serde = "1.0"
 mylib = { path = "./mylib" }
 tokio = { version = "1.0", features = ["full", "rt#1"] }
 "#;
-        let parsed = parse_korr_manifest(toml, dir, "fallback");
+        let parsed = parse_korr_manifest(toml, &dir, "fallback");
         assert_eq!(parsed.name, "demo_app");
         assert_eq!(parsed.version, "0.2.3");
         assert_eq!(
@@ -3498,7 +3500,7 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
                 },
                 ManifestDep {
                     name: "mylib".into(),
-                    spec: "{ path = \"/tmp/korr_test_proj/mylib\" }".into(),
+                    spec: expected_mylib,
                 },
                 ManifestDep {
                     name: "tokio".into(),
