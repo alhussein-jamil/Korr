@@ -445,6 +445,163 @@ pub extern "C" fn korr_alloc(size: i64) -> *mut u8 {
     ptr
 }
 
+enum KMapKind {
+    I64(std::collections::HashMap<i64, i64>),
+    Str(std::collections::HashMap<String, i64>),
+}
+
+pub struct KMap {
+    kind: KMapKind,
+}
+
+fn kstr_key(s: *const KStr) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { kstr_bytes(s) }).into_owned()
+}
+
+/// # Safety
+/// `kind` selects the map. `1` is `String → i64`. Any other value is `i64 → i64`.
+/// The returned pointer is process-owned and must not be freed.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_new(kind: i64) -> *mut KMap {
+    let kind = if kind == 1 {
+        KMapKind::Str(std::collections::HashMap::new())
+    } else {
+        KMapKind::I64(std::collections::HashMap::new())
+    };
+    Box::into_raw(Box::new(KMap { kind }))
+}
+
+/// # Safety
+/// `m` must be null or point to a live `i64 → i64` map from `korr_map_new`.
+/// A null pointer or a string map does not insert.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_insert_i64(m: *mut KMap, k: i64, v: i64) {
+    if m.is_null() {
+        return;
+    }
+    if let KMapKind::I64(map) = &mut unsafe { &mut *m }.kind {
+        map.insert(k, v);
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `String → i64` map from `korr_map_new`.
+/// `k` must be null or point to a live `KStr`. A null key is the empty string.
+/// A null map or an `i64` map does not insert.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_insert_str(m: *mut KMap, k: *const KStr, v: i64) {
+    if m.is_null() {
+        return;
+    }
+    if let KMapKind::Str(map) = &mut unsafe { &mut *m }.kind {
+        map.insert(kstr_key(k), v);
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `i64 → i64` map. A miss, a null map, or a
+/// string map yields 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_get_i64(m: *const KMap, k: i64) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &unsafe { &*m }.kind {
+        KMapKind::I64(map) => map.get(&k).copied().unwrap_or(0),
+        KMapKind::Str(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `String → i64` map.
+/// `k` must be null or point to a live `KStr`. A miss, a null map, or an `i64`
+/// map yields 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_get_str(m: *const KMap, k: *const KStr) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &unsafe { &*m }.kind {
+        KMapKind::Str(map) => map.get(&kstr_key(k)).copied().unwrap_or(0),
+        KMapKind::I64(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `i64 → i64` map. A null map or a string
+/// map yields 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_has_i64(m: *const KMap, k: i64) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &unsafe { &*m }.kind {
+        KMapKind::I64(map) => i64::from(map.contains_key(&k)),
+        KMapKind::Str(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `String → i64` map.
+/// `k` must be null or point to a live `KStr`. A null map or an `i64` map yields 0.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_has_str(m: *const KMap, k: *const KStr) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &unsafe { &*m }.kind {
+        KMapKind::Str(map) => i64::from(map.contains_key(&kstr_key(k))),
+        KMapKind::I64(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `i64 → i64` map. A miss, a null map, or a
+/// string map yields 0 and does not remove.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_remove_i64(m: *mut KMap, k: i64) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &mut unsafe { &mut *m }.kind {
+        KMapKind::I64(map) => map.remove(&k).unwrap_or(0),
+        KMapKind::Str(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `String → i64` map.
+/// `k` must be null or point to a live `KStr`. A miss, a null map, or an `i64`
+/// map yields 0 and does not remove.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_remove_str(m: *mut KMap, k: *const KStr) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    match &mut unsafe { &mut *m }.kind {
+        KMapKind::Str(map) => map.remove(&kstr_key(k)).unwrap_or(0),
+        KMapKind::I64(_) => 0,
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live map from `korr_map_new`. A null map yields 0.
+/// Length saturates at `i64::MAX`.
+#[no_mangle]
+pub unsafe extern "C" fn korr_map_len(m: *const KMap) -> i64 {
+    if m.is_null() {
+        return 0;
+    }
+    let n = match &unsafe { &*m }.kind {
+        KMapKind::I64(map) => map.len(),
+        KMapKind::Str(map) => map.len(),
+    };
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1156,46 @@ mod tests {
             }));
             assert_eq!(korr_vec_pop_i64(wide), 0);
             assert_eq!((*wide).len, usize::MAX);
+        }
+    }
+
+    #[test]
+    fn map_i64_and_string_keys() {
+        unsafe {
+            assert!(korr_map_get_i64(std::ptr::null(), 1) == 0);
+            assert!(korr_map_len(std::ptr::null()) == 0);
+            korr_map_insert_i64(std::ptr::null_mut(), 1, 2);
+
+            let m = korr_map_new(0);
+            assert!(!m.is_null());
+            assert_eq!(korr_map_len(m), 0);
+            korr_map_insert_i64(m, 3, 9);
+            korr_map_insert_i64(m, 0, 4);
+            assert_eq!(korr_map_get_i64(m, 3), 9);
+            assert_eq!(korr_map_get_i64(m, 1), 0);
+            assert_eq!(korr_map_has_i64(m, 0), 1);
+            assert_eq!(korr_map_has_i64(m, 8), 0);
+            assert_eq!(korr_map_remove_i64(m, 3), 9);
+            assert_eq!(korr_map_get_i64(m, 3), 0);
+            assert_eq!(korr_map_len(m), 1);
+            assert_eq!(korr_map_get_str(m, std::ptr::null()), 0);
+
+            let s = korr_map_new(1);
+            let key = korr_str_new(b"a".as_ptr(), 1);
+            let missing = korr_str_new(b"z".as_ptr(), 1);
+            korr_map_insert_str(s, key, 5);
+            korr_map_insert_str(s, std::ptr::null(), 7);
+            assert_eq!(korr_map_get_str(s, key), 5);
+            assert_eq!(korr_map_get_str(s, std::ptr::null()), 7);
+            assert_eq!(korr_map_get_str(s, missing), 0);
+            assert_eq!(korr_map_has_str(s, key), 1);
+            assert_eq!(korr_map_has_str(s, missing), 0);
+            assert_eq!(korr_map_len(s), 2);
+            assert_eq!(korr_map_remove_str(s, key), 5);
+            assert_eq!(korr_map_get_str(s, key), 0);
+            assert_eq!(korr_map_len(s), 1);
+            korr_map_insert_i64(s, 1, 2);
+            assert_eq!(korr_map_get_i64(s, 1), 0);
         }
     }
 }
