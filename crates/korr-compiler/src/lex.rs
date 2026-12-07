@@ -126,6 +126,13 @@ struct Logical {
 // ============================================================================
 
 pub(crate) fn lex(src: &str) -> Result<Vec<Tok>, Diag> {
+    let normalized;
+    let src = if src.contains('\r') {
+        normalized = src.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        src
+    };
     let b = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1u32;

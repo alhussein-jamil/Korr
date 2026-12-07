@@ -1528,7 +1528,10 @@ fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
     let profile = if release { "release" } else { "debug" };
     match cmd.output() {
         Ok(out) if out.status.success() => {
-            let bin = crate_dir.join("target").join(profile).join(&name);
+            let bin = crate_dir
+                .join("target")
+                .join(profile)
+                .join(format!("{name}{}", env::consts::EXE_SUFFIX));
             match Command::new(&bin).args(run_args).status() {
                 Ok(st) => st.code().unwrap_or(1),
                 Err(e) => {
@@ -1539,7 +1542,14 @@ fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
         }
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
-            println!("{}", rustc_json(&text, &crate_dir));
+            let json = rustc_json(&text, &crate_dir);
+            println!("{json}");
+            if json == r#"{"errors":[]}"# {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if !err.trim().is_empty() {
+                    eprint!("{err}");
+                }
+            }
             out.status.code().unwrap_or(1)
         }
         Err(e) => {
@@ -1561,7 +1571,10 @@ fn build(path: &Path, release: bool) -> i32 {
         cmd.arg("--release");
     }
     let profile = if release { "release" } else { "debug" };
-    let bin = crate_dir.join("target").join(profile).join(&name);
+    let bin = crate_dir
+        .join("target")
+        .join(profile)
+        .join(format!("{name}{}", env::consts::EXE_SUFFIX));
     cargo_finish(cmd, &crate_dir, Some(bin))
 }
 

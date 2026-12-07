@@ -306,6 +306,8 @@ fn standalone_run_default_cache_is_tmpdir() {
     let out = korr()
         .current_dir(&dir)
         .env("TMPDIR", &tmp)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
         .env_remove("XDG_CACHE_HOME")
         .env_remove("CARGO_TARGET_DIR")
         .arg("run")
@@ -344,6 +346,8 @@ fn standalone_run_bare_relative_filename() {
     let out = korr()
         .current_dir(&dir)
         .env("TMPDIR", &tmp)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
         .env_remove("XDG_CACHE_HOME")
         .env_remove("CARGO_TARGET_DIR")
         .arg("run")
@@ -426,7 +430,7 @@ fn completions_support_bash_zsh_fish_and_reject_invalid() {
         String::from_utf8_lossy(&zsh_out.stderr)
     );
     let zsh_script = String::from_utf8(zsh_out.stdout).expect("UTF-8 zsh completion script");
-    assert!(zsh_script.starts_with("#compdef korr\n"));
+    assert_eq!(zsh_script.lines().next(), Some("#compdef korr"));
     for token in [
         "new",
         "init",
