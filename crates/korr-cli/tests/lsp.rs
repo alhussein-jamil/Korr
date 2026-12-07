@@ -351,3 +351,49 @@ fn spec_and_usage_mention_lsp() {
     let help_text = String::from_utf8(help.stdout).expect("help utf8");
     assert!(help_text.contains("lsp"), "{help_text}");
 }
+
+#[test]
+fn lsp_lint_warnings_quick_fix_and_snippet_completion() {
+    let mut session = Session::spawn();
+    session.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#);
+    let init = session.recv();
+    assert!(init.contains("\":\""), "{init}");
+    session.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+
+    let src = "fn demo(flag r bool) int\n  let mut x = 1\n  if flag == true\n    return x\n    println(\"dead\")\n  0\n";
+    session.send(&did_open("file:///tmp/lint.kr", src));
+    let diag = session.recv();
+    assert!(diag.contains("publishDiagnostics"), "{diag}");
+    assert!(diag.contains("\"severity\":2"), "{diag}");
+    assert!(diag.contains("W_UNUSED_MUT"), "{diag}");
+    assert!(diag.contains("W_REDUNDANT_BOOL"), "{diag}");
+    assert!(diag.contains("W_UNREACHABLE"), "{diag}");
+
+    session.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///tmp/lint.kr"},"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":15}},"context":{"diagnostics":[]}}}"#,
+    );
+    let action = session.recv_response();
+    assert!(action.contains("\"id\":2"), "{action}");
+    assert!(action.contains("Remove mut"), "{action}");
+    assert!(action.contains("\"newText\":\"\""), "{action}");
+
+    let comp_src = "fn main()\n  let s = \"hello\"\n  s.\n";
+    session.send(&did_open("file:///tmp/comp.kr", comp_src));
+    let _ = session.recv();
+    session.send(
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///tmp/comp.kr"},"position":{"line":2,"character":4}}}"#,
+    );
+    let comp = session.recv_response();
+    assert!(comp.contains("\"id\":3"), "{comp}");
+    assert!(comp.contains("\"label\":\"split\""), "{comp}");
+    assert!(comp.contains("\"insertText\":\"split($1)\""), "{comp}");
+    assert!(comp.contains("\"insertTextFormat\":2"), "{comp}");
+    assert!(comp.contains("\"sortText\":\"1_split\""), "{comp}");
+    assert!(comp.contains("\"documentation\":"), "{comp}");
+
+    session.send(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#);
+    let shut = session.recv_response();
+    assert!(shut.contains("\"id\":4"), "{shut}");
+    session.send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    session.expect_exit();
+}

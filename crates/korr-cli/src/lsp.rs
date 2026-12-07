@@ -19,7 +19,7 @@ const MAX_JSON_ITEMS: usize = 100_000;
 
 // Keep tokenTypes in sync with `editors/vscode/extension.js` (`tokenLegend`),
 // otherwise semantic highlighting turns into modern art.
-const INIT_RESULT: &str = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"function\",\"parameter\",\"variable\",\"type\",\"property\",\"enum\",\"enumMember\",\"method\"],\"tokenModifiers\":[]},\"full\":true}}}";
+const INIT_RESULT: &str = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true,\"foldingRangeProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"codeLensProvider\":{\"resolveProvider\":false},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"function\",\"parameter\",\"variable\",\"type\",\"property\",\"enum\",\"enumMember\",\"method\"],\"tokenModifiers\":[]},\"full\":true}}}";
 
 pub fn serve() -> i32 {
     let stdin = io::stdin();
@@ -61,9 +61,12 @@ struct Diag {
     start_char: u32,
     end_line: u32,
     end_char: u32,
+    severity: u32,
     code: String,
     message: String,
     fix: Option<String>,
+    fix_title: Option<String>,
+    fix_range: Option<Range>,
 }
 
 struct Range {
@@ -312,6 +315,33 @@ impl Server {
                 }
                 extra.entry(other).or_default().push(diag);
             }
+            for lint in session.lint() {
+                let fix_range = if lint.fix_line > 0 {
+                    Some(Range {
+                        start_line: lint.fix_line.saturating_sub(1),
+                        start_char: lint.fix_col.saturating_sub(1),
+                        end_line: lint.fix_line.saturating_sub(1),
+                        end_char: lint.fix_end_col.saturating_sub(1),
+                    })
+                } else {
+                    None
+                };
+                let diag = Diag {
+                    start_line: lint.line.saturating_sub(1),
+                    start_char: lint.col.saturating_sub(1),
+                    end_line: lint.line.saturating_sub(1),
+                    end_char: lint.end_col.saturating_sub(1),
+                    severity: 2,
+                    code: lint.code,
+                    message: lint.message,
+                    fix: lint.fix,
+                    fix_title: lint.fix_title,
+                    fix_range,
+                };
+                if lint.file.is_empty() {
+                    entry.push(diag);
+                }
+            }
             write_frame(out, &diag_notification(uri, &entry))?;
             if let Some(doc) = self.docs.get_mut(uri) {
                 doc.diags = entry;
@@ -384,7 +414,26 @@ impl Server {
             body.push_str(&completion_kind(&item.kind).to_string());
             body.push_str(",\"detail\":\"");
             push_escaped(&mut body, &item.detail);
-            body.push_str("\"}");
+            body.push('"');
+            if !item.documentation.is_empty() {
+                body.push_str(",\"documentation\":\"");
+                push_escaped(&mut body, &item.documentation);
+                body.push('"');
+            }
+            if !item.sort_text.is_empty() {
+                body.push_str(",\"sortText\":\"");
+                push_escaped(&mut body, &item.sort_text);
+                body.push('"');
+            }
+            if let Some(insert) = &item.insert_text {
+                body.push_str(",\"insertText\":\"");
+                push_escaped(&mut body, insert);
+                body.push('"');
+                if item.is_snippet {
+                    body.push_str(",\"insertTextFormat\":2");
+                }
+            }
+            body.push('}');
         }
         body.push_str("]}");
         body
@@ -732,18 +781,22 @@ fn object_params(params: Option<&Json>) -> Option<&Json> {
 }
 
 fn push_quickfix(body: &mut String, uri: &str, diag: &Diag, fix: &str) {
+    let title = diag.fix_title.as_deref().unwrap_or(fix);
+    let (sl, sc, el, ec) = match &diag.fix_range {
+        Some(r) => (r.start_line, r.start_char, r.end_line, r.end_char),
+        None => (
+            diag.start_line,
+            diag.start_char,
+            diag.end_line,
+            diag.end_char,
+        ),
+    };
     body.push_str("{\"title\":\"");
-    push_escaped(body, fix);
+    push_escaped(body, title);
     body.push_str("\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\"");
     push_escaped(body, uri);
     body.push_str("\":[{\"range\":");
-    push_range(
-        body,
-        diag.start_line,
-        diag.start_char,
-        diag.end_line,
-        diag.end_char,
-    );
+    push_range(body, sl, sc, el, ec);
     body.push_str(",\"newText\":\"");
     push_escaped(body, fix);
     body.push_str("\"}]}}}");
@@ -788,7 +841,9 @@ fn diag_notification(uri: &str, diags: &[Diag]) -> String {
             diag.end_line,
             diag.end_char,
         );
-        body.push_str(",\"severity\":1,\"code\":\"");
+        body.push_str(",\"severity\":");
+        body.push_str(&diag.severity.to_string());
+        body.push_str(",\"code\":\"");
         push_escaped(&mut body, &diag.code);
         body.push_str("\",\"source\":\"korr\",\"message\":\"");
         push_escaped(&mut body, &diag.message);
@@ -1549,9 +1604,12 @@ fn diag_from_ide(err: &korr_compiler::IdeError) -> Diag {
         start_char: err.col.saturating_sub(1),
         end_line: err.line.saturating_sub(1),
         end_char: err.end_col.saturating_sub(1),
+        severity: 1,
         code: err.code.clone(),
         message: err.message.clone(),
         fix: err.fix.clone(),
+        fix_title: None,
+        fix_range: None,
     }
 }
 
@@ -1625,11 +1683,13 @@ fn completion_kind(kind: &str) -> u32 {
         "function" => 3,
         "field" => 5,
         "variable" | "parameter" => 6,
+        "interface" => 8,
+        "module" => 9,
         "enum" => 13,
         "keyword" => 14,
         "enumMember" => 20,
+        "constant" => 21,
         "struct" => 22,
-        "module" => 9,
         _ => 1,
     }
 }

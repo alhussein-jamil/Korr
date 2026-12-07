@@ -1,8 +1,8 @@
 {
   "name": "korr",
   "displayName": "Korr",
-  "description": "Language support for Korr (.kr): syntax highlighting, diagnostics, completion, formatting, and test runner.",
-  "version": "0.1.3",
+  "description": "Language support for Korr (.kr): syntax highlighting, diagnostics, completion, formatting, debugging, and test runner.",
+  "version": "0.2.0",
   "publisher": "alhusseinjamil",
   "license": "MIT",
   "icon": "icon.png",
@@ -34,7 +34,8 @@
     "Programming Languages",
     "Linters",
     "Formatters",
-    "Snippets"
+    "Snippets",
+    "Debuggers"
   ],
   "main": "./extension.js",
   "activationEvents": [
@@ -43,9 +44,12 @@
     "onCommand:korr.check",
     "onCommand:korr.test",
     "onCommand:korr.run",
+    "onCommand:korr.debug",
     "onCommand:korr.format",
     "onCommand:korr.runTest",
-    "onCommand:korr.showOutput"
+    "onCommand:korr.showOutput",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:korr"
   ],
   "contributes": {
     "configuration": {
@@ -106,14 +110,57 @@
       { "command": "korr.check", "title": "Korr: Check" },
       { "command": "korr.test", "title": "Korr: Test", "icon": "$(beaker)" },
       { "command": "korr.run", "title": "Korr: Run", "icon": "$(play)" },
+      { "command": "korr.debug", "title": "Korr: Debug", "icon": "$(debug-alt)" },
       { "command": "korr.format", "title": "Korr: Format" },
       { "command": "korr.runTest", "title": "Korr: Run Test" },
       { "command": "korr.showOutput", "title": "Korr: Show Output" }
+    ],
+    "debuggers": [
+      {
+        "type": "korr",
+        "label": "Korr Debug",
+        "languages": ["korr"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .kr file or project directory to build and debug.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Command line arguments passed to the debugged binary.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the debugged program.",
+                "default": "${workspaceFolder}"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "korr",
+            "request": "launch",
+            "name": "Debug Korr file",
+            "program": "${file}"
+          }
+        ]
+      }
     ],
     "menus": {
       "editor/title": [
         {
           "command": "korr.run",
+          "when": "editorLangId == korr",
+          "group": "navigation"
+        },
+        {
+          "command": "korr.debug",
           "when": "editorLangId == korr",
           "group": "navigation"
         },

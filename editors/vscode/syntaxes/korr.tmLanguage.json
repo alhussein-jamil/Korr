@@ -17,13 +17,32 @@
       "name": "comment.line.double-slash.korr"
     },
     "string": {
-      "name": "string.quoted.double.korr",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
-        { "match": "\\\\.", "name": "constant.character.escape.korr" },
-        { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.korr" },
-        { "match": "\\{[^{}\"]*\\}", "name": "meta.interpolation.korr" }
+        {
+          "name": "string.quoted.raw.korr",
+          "begin": "r\"",
+          "end": "\""
+        },
+        {
+          "name": "string.quoted.triple.korr",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "match": "\\\\.", "name": "constant.character.escape.korr" },
+            { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.korr" },
+            { "match": "\\{[^{}\"]*\\}", "name": "meta.interpolation.korr" }
+          ]
+        },
+        {
+          "name": "string.quoted.double.korr",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "match": "\\\\.", "name": "constant.character.escape.korr" },
+            { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.korr" },
+            { "match": "\\{[^{}\"]*\\}", "name": "meta.interpolation.korr" }
+          ]
+        }
       ]
     },
     "test": {
@@ -49,11 +68,11 @@
       ]
     },
     "keyword": {
-      "match": "\\b(pub|const|fn|struct|enum|trait|impl|extern|mod|use|let|mut|defer|unsafe|if|elif|else|loop|while|for|in|match|select|return|break|continue|as|self|true|false|move|r|w|own)\\b",
+      "match": "\\b(pub|const|static|fn|struct|enum|trait|impl|dyn|extern|mod|use|let|mut|defer|unsafe|if|elif|else|loop|while|for|in|match|select|return|break|continue|as|self|true|false|move|r|w|own)\\b",
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream|HttpResponse)\\b",
       "name": "support.type.korr"
     },
     "number": {

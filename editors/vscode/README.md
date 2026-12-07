@@ -7,10 +7,10 @@ Language support for [Korr](https://github.com/alhussein-jamil/Korr) (`.kr`) pow
 ## Features
 
 - **Syntax highlighting & semantic tokens** — TextMate grammar plus compiler-backed semantic tokens and `.kr` file icons (`Seti (Korr)` icon theme).
-- **Live diagnostics & quick fixes** — Instant type, ownership mode (`r` / `w` / `own`), and syntax checks as you type, with one-click quick-fix code actions.
+- **Live diagnostics & quick fixes** — Instant type, ownership mode (`r` / `w` / `own`), syntax checks, and smart lint warnings (`W_UNUSED_VAR`, `W_UNUSED_MUT`, `W_UNREACHABLE`, `W_REDUNDANT_BOOL`, `W_UNUSED_IMPORT`) with one-click quick-fix code actions.
 - **Navigation & refactoring** — Hover signatures, go to definition, find all references, workspace/document symbols, and rename.
-- **Authoring ergonomics** — Prefix completions while typing, dot-completion, signature help, toggleable inlay hints, offside folding, formatting (`korr fmt`), and snippets.
-- **Built-in Run & Test** — Editor title **Run** and **Test** buttons, `@test` CodeLens actions, and a dedicated **Korr** Output channel.
+- **Pylance-grade autocompletion** — Ranked prefix completions, snippet insertion (`$1`, `$2`), documentation tooltips, complete dot-completion for all stdlib/user/trait types, and `::` completion (`Json::`, `Vec::`, `Enum::`, `mod::`).
+- **Built-in Run, Debug & Test** — Editor title **Run**, **Debug** (`korr build` + CodeLLDB / C/C++ DAP), and **Test** buttons, `@test` CodeLens actions, and a dedicated **Korr** Output channel.
 
 ### Live Diagnostics & Quick Fixes
 
@@ -49,6 +49,7 @@ The extension automatically looks for `korr` in:
 ## Commands
 
 - **Korr: Run** — Save and run the active `.kr` file
+- **Korr: Debug** — Build a debug binary with DWARF symbols and start a debug session (CodeLLDB or C/C++)
 - **Korr: Test** — Run `@test` functions via Tier 1 Cranelift JIT
 - **Korr: Check** — Run diagnostics on the active file
 - **Korr: Format** — Format the active `.kr` file

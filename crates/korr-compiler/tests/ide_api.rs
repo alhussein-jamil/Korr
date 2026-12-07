@@ -104,3 +104,202 @@ fn signature_and_format() {
         "fn f() int\n\n  1\n"
     );
 }
+
+#[test]
+fn lint_unused_var_and_mut_respects_mutations_and_underscore() {
+    let src = "\
+struct Boxed
+  val int
+
+fn bump(b w Boxed)
+  b.val += 1
+
+fn check() int
+  let _ignored = 1
+  let unused = 2
+  let mut unmut = 3
+  let mut reassigned = 4
+  reassigned = 5
+  let mut vec_mut = [1]
+  vec_mut.push(2)
+  let mut boxed = Boxed{val: 0}
+  bump(boxed)
+  let mut arr = [1, 2]
+  arr[0] = 9
+  let mut field_mut = Boxed{val: 1}
+  field_mut.val = 2
+  unmut + reassigned + vec_mut.len() + boxed.val + arr[0] + field_mut.val
+";
+    let session = IdeSession::from_source(src);
+    let lints = session.lint();
+    let unused_vars: Vec<_> = lints.iter().filter(|d| d.code == "W_UNUSED_VAR").collect();
+    assert_eq!(unused_vars.len(), 1, "{unused_vars:?}");
+    assert!(unused_vars[0].message.contains("unused"));
+    assert_eq!(unused_vars[0].fix.as_deref(), Some("_unused"));
+    assert_eq!(unused_vars[0].fix_title.as_deref(), Some("Prefix with _"));
+
+    let unused_muts: Vec<_> = lints.iter().filter(|d| d.code == "W_UNUSED_MUT").collect();
+    assert_eq!(unused_muts.len(), 1, "{unused_muts:?}");
+    assert!(unused_muts[0].message.contains("unmut"));
+    assert_eq!(unused_muts[0].fix.as_deref(), Some(""));
+    assert_eq!(unused_muts[0].fix_title.as_deref(), Some("Remove mut"));
+}
+
+#[test]
+fn lint_unreachable_redundant_bool_and_unused_import() {
+    let src = "\
+mod helpers
+  pub fn used() int
+    1
+  pub fn unused_imp() int
+    2
+
+use helpers::used
+use helpers::unused_imp
+
+fn logic(flag r bool) int
+  if flag == true
+    return used()
+    let dead = 99
+    println(\"{dead}\")
+  if flag == false
+    return 0
+  loop
+    break
+    println(\"never\")
+  1
+";
+    let session = IdeSession::from_source(src);
+    let lints = session.lint();
+    assert!(
+        lints
+            .iter()
+            .any(|d| d.code == "W_UNUSED_IMPORT" && d.message.contains("unused_imp")),
+        "{lints:?}"
+    );
+    assert!(
+        !lints
+            .iter()
+            .any(|d| d.code == "W_UNUSED_IMPORT" && d.message.contains("`used`")),
+        "{lints:?}"
+    );
+    let unreachable: Vec<_> = lints.iter().filter(|d| d.code == "W_UNREACHABLE").collect();
+    assert_eq!(unreachable.len(), 2, "{unreachable:?}");
+
+    let bools: Vec<_> = lints
+        .iter()
+        .filter(|d| d.code == "W_REDUNDANT_BOOL")
+        .collect();
+    assert_eq!(bools.len(), 2, "{bools:?}");
+    assert_eq!(bools[0].fix.as_deref(), Some("flag"));
+    assert_eq!(
+        bools[0].fix_title.as_deref(),
+        Some("Simplify boolean comparison")
+    );
+    assert_eq!(bools[1].fix.as_deref(), Some("!flag"));
+}
+
+#[test]
+fn completion_dot_colon_builtins_and_sort_order() {
+    // Dot completion on String, Vec, Json, HttpResponse (including incomplete `s.`)
+    let s_src = "fn main()\n  let s = \"hi\"\n  s.\n";
+    let s_items = IdeSession::from_source(s_src).complete(3, 5);
+    for m in ["len", "split", "trim", "push_str", "is_digit", "parse_int"] {
+        assert!(
+            s_items.iter().any(|i| i.label == m),
+            "missing String.{m}: {s_items:?}"
+        );
+    }
+    let split = s_items.iter().find(|i| i.label == "split").unwrap();
+    assert!(split.is_snippet);
+    assert_eq!(split.insert_text.as_deref(), Some("split($1)"));
+    assert!(!split.documentation.is_empty());
+
+    let v_src = "fn main()\n  let mut v = [1, 2]\n  v.\n";
+    let v_items = IdeSession::from_source(v_src).complete(3, 5);
+    for m in ["push", "pop", "sort_by", "iter", "as_mut_ptr"] {
+        assert!(
+            v_items.iter().any(|i| i.label == m),
+            "missing Vec.{m}: {v_items:?}"
+        );
+    }
+
+    let j_src = "fn main()\n  let j = Json::obj()\n  j.\n";
+    let j_items = IdeSession::from_source(j_src).complete(3, 5);
+    for m in ["get", "at", "as_str", "set", "push"] {
+        assert!(
+            j_items.iter().any(|i| i.label == m),
+            "missing Json.{m}: {j_items:?}"
+        );
+    }
+
+    let h_src = "fn inspect(r r HttpResponse)\n  r.\n";
+    let h_items = IdeSession::from_source(h_src).complete(2, 5);
+    for m in ["status", "body", "header"] {
+        assert!(
+            h_items.iter().any(|i| i.label == m),
+            "missing HttpResponse.{m}: {h_items:?}"
+        );
+    }
+
+    // `::` completion for Json::, Enum::, and mod::
+    let json_colon = IdeSession::from_source("fn main()\n  Json::\n").complete(2, 9);
+    for ctor in ["obj", "arr", "str", "int", "float", "bool", "null"] {
+        assert!(
+            json_colon.iter().any(|i| i.label == ctor),
+            "missing Json::{ctor}"
+        );
+    }
+    let jstr = json_colon.iter().find(|i| i.label == "str").unwrap();
+    assert!(jstr.is_snippet);
+    assert_eq!(jstr.insert_text.as_deref(), Some("str($1)"));
+
+    let enum_src = "enum Shape\n  Circle(float)\n  Point\n\nfn main()\n  Shape::\n";
+    let enum_items = IdeSession::from_source(enum_src).complete(6, 10);
+    let circle = enum_items.iter().find(|i| i.label == "Circle").unwrap();
+    assert!(circle.is_snippet);
+    assert_eq!(circle.insert_text.as_deref(), Some("Circle($1)"));
+    let point = enum_items.iter().find(|i| i.label == "Point").unwrap();
+    assert!(!point.is_snippet);
+
+    let mod_src = "\
+mod store
+  pub fn shown() int
+    1
+  fn hidden() int
+    2
+
+fn main()
+  store::
+";
+    let mod_items = IdeSession::from_source(mod_src).complete(8, 10);
+    assert!(
+        mod_items.iter().any(|i| i.label == "shown"),
+        "{mod_items:?}"
+    );
+    assert!(
+        !mod_items.iter().any(|i| i.label == "hidden"),
+        "{mod_items:?}"
+    );
+
+    // `sort_text` ordering: 0_ local < 2_ user fn < 3_ builtin < 4_ keyword
+    let rank_src = "\
+fn helper() int
+  1
+
+fn main(param_x r int)
+  let local_x = param_x
+  pr
+";
+    let ranked = IdeSession::from_source(rank_src).complete(6, 3);
+    let pos_local = ranked.iter().position(|i| i.label == "local_x").unwrap();
+    let pos_fn = ranked.iter().position(|i| i.label == "helper").unwrap();
+    let pos_builtin = ranked.iter().position(|i| i.label == "println").unwrap();
+    let pos_kw = ranked.iter().position(|i| i.label == "return").unwrap();
+    assert!(pos_local < pos_fn && pos_fn < pos_builtin && pos_builtin < pos_kw);
+    assert!(ranked[pos_local].sort_text.starts_with("0_"));
+    assert!(ranked[pos_fn].sort_text.starts_with("2_"));
+    assert!(ranked[pos_builtin].sort_text.starts_with("3_"));
+    assert!(ranked[pos_kw].sort_text.starts_with("4_"));
+    assert!(!ranked[pos_builtin].documentation.is_empty());
+}

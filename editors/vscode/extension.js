@@ -252,7 +252,7 @@ function startLsp() {
       capabilities: {
         textDocument: {
           synchronization: { didSave: true },
-          completion: { completionItem: { snippetSupport: false } },
+          completion: { completionItem: { snippetSupport: true } },
         },
       },
     },
@@ -454,10 +454,12 @@ function completionKind(kind) {
     3: vscode.CompletionItemKind.Function,
     5: vscode.CompletionItemKind.Field,
     6: vscode.CompletionItemKind.Variable,
+    8: vscode.CompletionItemKind.Interface,
     9: vscode.CompletionItemKind.Module,
     13: vscode.CompletionItemKind.Enum,
     14: vscode.CompletionItemKind.Keyword,
     20: vscode.CompletionItemKind.EnumMember,
+    21: vscode.CompletionItemKind.Constant,
     22: vscode.CompletionItemKind.Struct,
   };
   return map[kind] || vscode.CompletionItemKind.Text;
@@ -576,6 +578,18 @@ function registerProviders(context) {
           return items.map((item) => {
             const done = new vscode.CompletionItem(item.label || "", completionKind(item.kind));
             done.detail = item.detail || "";
+            if (item.sortText) done.sortText = item.sortText;
+            if (item.documentation) {
+              const docText = typeof item.documentation === "string"
+                ? item.documentation
+                : (item.documentation && item.documentation.value) || "";
+              if (docText) done.documentation = new vscode.MarkdownString(docText);
+            }
+            if (item.insertText) {
+              done.insertText = item.insertTextFormat === 2
+                ? new vscode.SnippetString(item.insertText)
+                : item.insertText;
+            }
             return done;
           });
         },
@@ -814,8 +828,125 @@ function registerCommands(context) {
       const text = (result.stderr || result.stdout || "").trim();
       if (result.code === 0) vscode.window.showInformationMessage(`${name} passed (${result.elapsedMs}ms)`);
       else vscode.window.showErrorMessage(text.split("\n")[0] || `${name} failed`);
+    }),
+    vscode.commands.registerCommand("korr.debug", async () => {
+      const editor = activeKorr();
+      if (!editor) {
+        vscode.window.showInformationMessage("Open a .kr file to start debugging.");
+        return;
+      }
+      await saveIfDirty(editor.document);
+      const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+      await vscode.debug.startDebugging(folder, {
+        type: "korr",
+        name: "Korr: Debug",
+        request: "launch",
+        program: editor.document.uri.fsPath,
+      });
     })
   );
+}
+
+// ============================================================================
+//  DEBUGGER (DAP) — build debug binary w/ DWARF symbols & hand off to LLDB/CPP
+// ============================================================================
+
+function expandDebugVars(value, folder, activeFile) {
+  if (typeof value !== "string") return value;
+  const ws = folder ? folder.uri.fsPath : (activeFile ? path.dirname(activeFile) : ".");
+  return value
+    .replace(/\$\{workspaceFolder\}/g, ws)
+    .replace(/\$\{file\}/g, activeFile || "");
+}
+
+function registerDebugger(context) {
+  const provider = {
+    provideDebugConfigurations() {
+      return [
+        {
+          type: "korr",
+          request: "launch",
+          name: "Debug Korr file",
+          program: "${file}",
+          args: [],
+          cwd: "${workspaceFolder}",
+        },
+      ];
+    },
+    async resolveDebugConfiguration(folder, config) {
+      const cfg = config && Object.keys(config).length > 0 ? { ...config } : {
+        type: "korr",
+        request: "launch",
+        name: "Korr: Debug",
+        program: "${file}",
+      };
+      const editor = activeKorr();
+      const activeFile = editor ? editor.document.uri.fsPath : "";
+      const target = expandDebugVars(cfg.program || "${file}", folder, activeFile);
+      if (!target) {
+        vscode.window.showErrorMessage("No Korr file specified to debug.");
+        return undefined;
+      }
+      const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === target);
+      if (openDoc) await saveIfDirty(openDoc);
+
+      const buildDir = fs.existsSync(target) && fs.statSync(target).isDirectory()
+        ? target
+        : path.dirname(target);
+      const result = await runTool(["build", target], buildDir);
+      reportToolOutput(`korr build ${path.basename(target)}`, result, false);
+      if (result.code !== 0) {
+        const msg = (result.stderr || result.stdout || "Korr build failed").trim().split("\n")[0];
+        vscode.window.showErrorMessage(`Build failed: ${msg}`);
+        return undefined;
+      }
+
+      const lines = result.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const binPath = lines[lines.length - 1];
+      if (!binPath || !fs.existsSync(binPath)) {
+        vscode.window.showErrorMessage("korr build did not output a runnable binary path.");
+        return undefined;
+      }
+
+      const cwd = expandDebugVars(cfg.cwd || "", folder, activeFile) || buildDir;
+      const args = Array.isArray(cfg.args) ? cfg.args : [];
+
+      if (vscode.extensions.getExtension("vadimcn.vscode-lldb")) {
+        return {
+          type: "lldb",
+          request: "launch",
+          name: cfg.name || "Korr: Debug",
+          program: binPath,
+          args,
+          cwd,
+        };
+      }
+      if (vscode.extensions.getExtension("ms-vscode.cpptools")) {
+        return {
+          type: "cppdbg",
+          request: "launch",
+          name: cfg.name || "Korr: Debug",
+          program: binPath,
+          args,
+          cwd,
+          MIMode: process.platform === "darwin" ? "lldb" : "gdb",
+        };
+      }
+
+      const choice = await vscode.window.showErrorMessage(
+        "Debugging Korr requires CodeLLDB (vadimcn.vscode-lldb) or C/C++ (ms-vscode.cpptools).",
+        "Install CodeLLDB"
+      );
+      if (choice === "Install CodeLLDB") {
+        await vscode.commands.executeCommand("workbench.extensions.installExtension", "vadimcn.vscode-lldb");
+      }
+      return undefined;
+    },
+  };
+  context.subscriptions.push(vscode.debug.registerDebugConfigurationProvider("korr", provider));
 }
 
 // ============================================================================
@@ -866,6 +997,7 @@ function activate(context) {
   );
   registerProviders(context);
   registerCommands(context);
+  registerDebugger(context);
   updateStatusVisibility();
   for (const document of vscode.workspace.textDocuments) kick(document);
 }

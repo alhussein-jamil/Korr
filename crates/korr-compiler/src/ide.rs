@@ -1,12 +1,12 @@
 //! Editor queries over a checked program. Positions are 1-based, matching `Span`.
 //! A column points at the character to the right of the cursor (`lsp character + 1`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::check::{
-    self, builtin_hover, Fact, F_BUILTIN, F_CONST, F_ENUM, F_FIELD, F_FUNC, F_LOCAL, F_MODULE,
-    F_PARAM, F_STRUCT, F_TRAIT, F_VARIANT,
+    self, builtin_hover, Fact, FuncInfo, F_BUILTIN, F_CONST, F_ENUM, F_FIELD, F_FUNC, F_LOCAL,
+    F_MODULE, F_PARAM, F_STRUCT, F_TRAIT, F_VARIANT,
 };
 use crate::lex::{self, Kind};
 
@@ -47,9 +47,10 @@ const ENUM_MEM: u32 = 11;
 const METHOD: u32 = 12;
 
 const KEYWORDS: &[&str] = &[
-    "as", "break", "const", "continue", "defer", "elif", "else", "enum", "extern", "false", "fn",
-    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "own", "pub", "r",
-    "return", "select", "self", "struct", "trait", "true", "unsafe", "use", "w", "while",
+    "as", "break", "const", "continue", "defer", "dyn", "elif", "else", "enum", "extern", "false",
+    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "own", "pub",
+    "r", "return", "select", "self", "static", "struct", "trait", "true", "unsafe", "use", "w",
+    "while",
 ];
 
 const BUILTINS: &[&str] = &[
@@ -104,6 +105,9 @@ const BUILTINS: &[&str] = &[
     "now_iso",
     "glob_match",
     "regex_find",
+    "size_of",
+    "ptr_read",
+    "ptr_write",
     "exit",
 ];
 
@@ -124,6 +128,10 @@ pub struct IdeCompletion {
     pub label: String,
     pub kind: String,
     pub detail: String,
+    pub documentation: String,
+    pub insert_text: Option<String>,
+    pub is_snippet: bool,
+    pub sort_text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +191,21 @@ pub struct IdeError {
     pub end_col: u32,
     pub message: String,
     pub fix: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LintDiag {
+    pub file: String,
+    pub code: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_col: u32,
+    pub message: String,
+    pub fix: Option<String>,
+    pub fix_title: Option<String>,
+    pub fix_line: u32,
+    pub fix_col: u32,
+    pub fix_end_col: u32,
 }
 
 // ============================================================================
@@ -276,52 +299,109 @@ impl IdeSession {
 
     pub fn complete(&self, line: u32, col: u32) -> Vec<IdeCompletion> {
         let src = self.sources.get("").map(String::as_str).unwrap_or("");
-        let (prefix, dot) = prefix_at(src, line, col);
-        if dot {
-            return self.field_complete(src, line, col, &prefix);
-        }
-        // If the file didn't even parse enough to produce facts, still offer keywords.
+        let trigger = completion_trigger(src, line, col);
         if self.checked.facts.is_empty() {
-            return keyword_complete(&prefix);
+            if matches!(trigger, Trigger::Dot(_) | Trigger::Path(..)) {
+                if let Some(probed) = self.probe_session(src, line, col) {
+                    return probed.complete_inner(src, line, col, &trigger);
+                }
+            }
+            if let Trigger::Path(segs, prefix) = &trigger {
+                let mut out = Vec::new();
+                self.complete_path(segs, prefix, src, line, col, &mut out);
+                out.sort_by(|a, b| {
+                    a.sort_text
+                        .cmp(&b.sort_text)
+                        .then_with(|| a.label.cmp(&b.label))
+                });
+                return out;
+            }
+            if let Trigger::None(prefix) = &trigger {
+                let mut out = Vec::new();
+                self.add_builtins(prefix, src, line, col, &mut out);
+                for item in keyword_complete(prefix) {
+                    push_unique(&mut out, item);
+                }
+                out.sort_by(|a, b| {
+                    a.sort_text
+                        .cmp(&b.sort_text)
+                        .then_with(|| a.label.cmp(&b.label))
+                });
+                return out;
+            }
+            return Vec::new();
         }
+        self.complete_inner(src, line, col, &trigger)
+    }
+
+    fn complete_inner(
+        &self,
+        src: &str,
+        line: u32,
+        col: u32,
+        trigger: &Trigger,
+    ) -> Vec<IdeCompletion> {
         let mut out = Vec::new();
-        for fact in &self.checked.facts {
-            if !fact.is_def || fact.line == 0 || !fact.name.starts_with(&prefix) {
-                continue;
+        match trigger {
+            Trigger::Dot(prefix) => {
+                self.field_complete(src, line, col, prefix, &mut out);
             }
-            if matches!(fact.kind, F_LOCAL | F_PARAM)
-                && (!fact.file.is_empty() || !in_scope(fact, line, col))
-            {
-                continue;
+            Trigger::Path(segs, prefix) => {
+                self.complete_path(segs, prefix, src, line, col, &mut out);
             }
-            if matches!(fact.kind, F_FIELD) {
-                continue;
+            Trigger::None(prefix) => {
+                let paren_follows = next_non_ws_char(src, line, col) == Some('(');
+                for fact in &self.checked.facts {
+                    if !fact.is_def || fact.line == 0 || !fact.name.starts_with(prefix) {
+                        continue;
+                    }
+                    if matches!(fact.kind, F_LOCAL | F_PARAM)
+                        && (!fact.file.is_empty() || !in_scope(fact, line, col))
+                    {
+                        continue;
+                    }
+                    if matches!(fact.kind, F_FIELD) {
+                        continue;
+                    }
+                    if fact.kind == F_FUNC && fact.hover.contains("(self") {
+                        continue;
+                    }
+                    let item = self.completion_from_fact(fact, paren_follows);
+                    push_unique(&mut out, item);
+                }
+                self.add_builtins(prefix, src, line, col, &mut out);
+                for item in keyword_complete(prefix) {
+                    push_unique(&mut out, item);
+                }
             }
-            push_unique(
-                &mut out,
-                IdeCompletion {
-                    label: fact.name.clone(),
-                    kind: kind_name(fact.kind).to_string(),
-                    detail: display_fact(fact),
-                },
-            );
         }
-        for name in BUILTINS {
-            if name.starts_with(&prefix) {
-                push_unique(
-                    &mut out,
-                    IdeCompletion {
-                        label: (*name).to_string(),
-                        kind: "function".into(),
-                        detail: builtin_hover(name).to_string(),
-                    },
-                );
-            }
-        }
-        for item in keyword_complete(&prefix) {
-            push_unique(&mut out, item);
-        }
+        out.sort_by(|a, b| {
+            a.sort_text
+                .cmp(&b.sort_text)
+                .then_with(|| a.label.cmp(&b.label))
+        });
         out
+    }
+
+    fn probe_session(&self, src: &str, line: u32, col: u32) -> Option<IdeSession> {
+        let patched = insert_probe(src, line, col, "__korr_probe")?;
+        let files: Vec<(&str, &str)> = self
+            .sources
+            .iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let probe = IdeSession::from_project(&patched, &files);
+        if !probe.checked.facts.is_empty() {
+            return Some(probe);
+        }
+        let simplified = simplify_probe_line(src, line, col, "__korr_probe")?;
+        let probe2 = IdeSession::from_project(&simplified, &files);
+        if !probe2.checked.facts.is_empty() {
+            Some(probe2)
+        } else {
+            None
+        }
     }
 
     pub fn signature(&self, line: u32, col: u32) -> Option<IdeSig> {
@@ -451,6 +531,18 @@ impl IdeSession {
             .collect()
     }
 
+    pub fn lint(&self) -> Vec<LintDiag> {
+        if self.checked.facts.is_empty() || self.checked.errors.iter().any(|e| e.code == "E_PARSE")
+        {
+            return Vec::new();
+        }
+        let src = self.sources.get("").map(String::as_str).unwrap_or("");
+        let mut out = Vec::new();
+        lint_program(self, src, &mut out);
+        out.sort_by_key(|d| (d.line, d.col));
+        out
+    }
+
     // Reverse scan so inner/narrower spans (e.g. a field inside an expression) win first.
     fn hit(&self, file: &str, line: u32, col: u32) -> Option<&Fact> {
         self.checked.facts.iter().rev().find(|fact| {
@@ -458,18 +550,265 @@ impl IdeSession {
         })
     }
 
-    fn field_complete(&self, src: &str, line: u32, col: u32, prefix: &str) -> Vec<IdeCompletion> {
+    fn field_complete(
+        &self,
+        src: &str,
+        line: u32,
+        col: u32,
+        prefix: &str,
+        out: &mut Vec<IdeCompletion>,
+    ) {
         let dot_col = dot_column(src, line, col);
-        let mut out = Vec::new();
-        if let Some(recv) = expr_ending_at(&self.checked.program.items, line, dot_col) {
+        let paren_follows = next_non_ws_char(src, line, col) == Some('(');
+        if let Some(recv) = expr_ending_at_src(src, &self.checked.program.items, line, dot_col) {
             if let Some(ty) = self.checked.exprs.get(&recv.id) {
-                self.complete_type(ty, prefix, &mut out);
+                self.complete_type(ty, prefix, line, col, paren_follows, out);
             }
         }
-        out
     }
 
-    fn complete_type(&self, ty: &check::Ty, prefix: &str, out: &mut Vec<IdeCompletion>) {
+    fn complete_path(
+        &self,
+        segs: &[String],
+        prefix: &str,
+        src: &str,
+        line: u32,
+        col: u32,
+        out: &mut Vec<IdeCompletion>,
+    ) {
+        let paren_follows = next_non_ws_char(src, line, col) == Some('(');
+        if segs.len() == 1 {
+            match segs[0].as_str() {
+                "Json" => {
+                    for (name, detail, doc, snippet) in JSON_CTORS {
+                        if name.starts_with(prefix) {
+                            let (insert_text, is_snippet) =
+                                make_call_insert(name, *snippet, paren_follows);
+                            push_unique(
+                                out,
+                                IdeCompletion {
+                                    label: (*name).to_string(),
+                                    kind: "function".into(),
+                                    detail: (*detail).to_string(),
+                                    documentation: (*doc).to_string(),
+                                    insert_text,
+                                    is_snippet,
+                                    sort_text: format!("2_{name}"),
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
+                "Vec" | "HashMap" | "HashSet" => {
+                    if "new".starts_with(prefix) {
+                        let detail = match segs[0].as_str() {
+                            "Vec" => "fn new() Vec<T>",
+                            "HashMap" => "fn new() HashMap<K, V>",
+                            _ => "fn new() HashSet<T>",
+                        };
+                        let (insert_text, is_snippet) =
+                            make_call_insert("new", Some("new()"), paren_follows);
+                        push_unique(
+                            out,
+                            IdeCompletion {
+                                label: "new".into(),
+                                kind: "function".into(),
+                                detail: detail.into(),
+                                documentation: format!("Creates an empty {}.", segs[0]),
+                                insert_text,
+                                is_snippet,
+                                sort_text: "2_new".into(),
+                            },
+                        );
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // EnumName:: variants
+        let enum_match = self
+            .checked
+            .index
+            .enums
+            .iter()
+            .find(|e| e.path == segs || (segs.len() == 1 && e.path.last() == segs.last()));
+        if let Some(en) = enum_match {
+            let ename = en.path.join("::");
+            for (vname, fields) in &en.variants {
+                if !vname.starts_with(prefix) {
+                    continue;
+                }
+                let (detail, insert_text, is_snippet) = if fields.is_empty() {
+                    (format!("{ename}::{vname}"), None, false)
+                } else {
+                    let tys: Vec<String> = fields.iter().map(check::Ty::korr).collect();
+                    let placeholders: Vec<String> =
+                        (1..=fields.len()).map(|i| format!("${i}")).collect();
+                    let snip = if paren_follows {
+                        None
+                    } else {
+                        Some(format!("{vname}({})", placeholders.join(", ")))
+                    };
+                    (
+                        format!("{ename}::{vname}({})", tys.join(", ")),
+                        snip,
+                        !paren_follows,
+                    )
+                };
+                push_unique(
+                    out,
+                    IdeCompletion {
+                        label: vname.clone(),
+                        kind: "enumMember".into(),
+                        detail,
+                        documentation: format!("Variant of enum {ename}."),
+                        insert_text,
+                        is_snippet,
+                        sort_text: format!("2_{vname}"),
+                    },
+                );
+            }
+            return;
+        }
+
+        // Module items: `mod_name::` (or nested `a::b::`)
+        let mod_has_pub = self
+            .checked
+            .index
+            .funcs
+            .iter()
+            .filter(|f| f.path.len() == segs.len() + 1 && &f.path[..segs.len()] == segs)
+            .any(|f| f.is_pub)
+            || self
+                .checked
+                .index
+                .structs
+                .iter()
+                .filter(|s| s.path.len() == segs.len() + 1 && &s.path[..segs.len()] == segs)
+                .any(|s| s.is_pub)
+            || self
+                .checked
+                .index
+                .enums
+                .iter()
+                .filter(|e| e.path.len() == segs.len() + 1 && &e.path[..segs.len()] == segs)
+                .any(|e| e.is_pub)
+            || self
+                .checked
+                .index
+                .consts
+                .iter()
+                .filter(|c| c.path.len() == segs.len() + 1 && &c.path[..segs.len()] == segs)
+                .any(|c| c.is_pub);
+
+        for func in &self.checked.index.funcs {
+            if func.path.len() == segs.len() + 1
+                && &func.path[..segs.len()] == segs
+                && (!mod_has_pub || func.is_pub)
+            {
+                let name = func.path.last().map(String::as_str).unwrap_or("");
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                let (insert_text, is_snippet) =
+                    fn_call_snippet(name, &func.params, false, paren_follows);
+                push_unique(
+                    out,
+                    IdeCompletion {
+                        label: name.to_string(),
+                        kind: "function".into(),
+                        detail: check::fn_hover(func),
+                        documentation: String::new(),
+                        insert_text,
+                        is_snippet,
+                        sort_text: format!("2_{name}"),
+                    },
+                );
+            }
+        }
+        for st in &self.checked.index.structs {
+            if st.path.len() == segs.len() + 1
+                && &st.path[..segs.len()] == segs
+                && (!mod_has_pub || st.is_pub)
+            {
+                let name = st.path.last().map(String::as_str).unwrap_or("");
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                push_unique(
+                    out,
+                    IdeCompletion {
+                        label: name.to_string(),
+                        kind: "struct".into(),
+                        detail: format!("struct {name}"),
+                        documentation: String::new(),
+                        insert_text: None,
+                        is_snippet: false,
+                        sort_text: format!("2_{name}"),
+                    },
+                );
+            }
+        }
+        for en in &self.checked.index.enums {
+            if en.path.len() == segs.len() + 1
+                && &en.path[..segs.len()] == segs
+                && (!mod_has_pub || en.is_pub)
+            {
+                let name = en.path.last().map(String::as_str).unwrap_or("");
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                push_unique(
+                    out,
+                    IdeCompletion {
+                        label: name.to_string(),
+                        kind: "enum".into(),
+                        detail: format!("enum {name}"),
+                        documentation: String::new(),
+                        insert_text: None,
+                        is_snippet: false,
+                        sort_text: format!("2_{name}"),
+                    },
+                );
+            }
+        }
+        for c in &self.checked.index.consts {
+            if c.path.len() == segs.len() + 1
+                && &c.path[..segs.len()] == segs
+                && (!mod_has_pub || c.is_pub)
+            {
+                let name = c.path.last().map(String::as_str).unwrap_or("");
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                push_unique(
+                    out,
+                    IdeCompletion {
+                        label: name.to_string(),
+                        kind: "constant".into(),
+                        detail: format!("const {name}: {}", c.ty.korr()),
+                        documentation: String::new(),
+                        insert_text: None,
+                        is_snippet: false,
+                        sort_text: format!("2_{name}"),
+                    },
+                );
+            }
+        }
+    }
+
+    fn complete_type(
+        &self,
+        ty: &check::Ty,
+        prefix: &str,
+        line: u32,
+        col: u32,
+        paren_follows: bool,
+        out: &mut Vec<IdeCompletion>,
+    ) {
         if let check::Ty::Named { path, .. } = ty {
             let owner = path.join("::");
             for fact in &self.checked.facts {
@@ -484,45 +823,195 @@ impl IdeSession {
                             label: fact.name.clone(),
                             kind: "field".into(),
                             detail: display_fact(fact),
-                        },
-                    );
-                }
-            }
-            let tname = path.last().map(String::as_str).unwrap_or("");
-            for func in &self.checked.index.funcs {
-                if func.path.len() >= 2
-                    && func.path[func.path.len() - 2] == tname
-                    && func.path.last().is_some_and(|n| n.starts_with(prefix))
-                {
-                    push_unique(
-                        out,
-                        IdeCompletion {
-                            label: func.path.last().cloned().unwrap_or_default(),
-                            kind: "method".into(),
-                            detail: check::fn_hover(func),
+                            documentation: String::new(),
+                            insert_text: None,
+                            is_snippet: false,
+                            sort_text: format!("1_{}", fact.name),
                         },
                     );
                 }
             }
         }
-        for name in check::std_methods(ty) {
-            if name.starts_with(prefix) {
-                push_unique(
-                    out,
-                    IdeCompletion {
-                        label: name.to_string(),
-                        kind: "method".into(),
-                        detail: {
-                            let sig = builtin_hover(name);
-                            if sig.is_empty() {
-                                name.to_string()
-                            } else {
-                                sig.to_string()
-                            }
-                        },
-                    },
-                );
+
+        // Inherent & trait impl methods on this type
+        let tkey = type_impl_key(ty);
+        for func in &self.checked.index.funcs {
+            if func.path.len() >= 2 && func.path[func.path.len() - 2] == tkey {
+                self.push_method_info(func, prefix, paren_follows, out);
             }
+        }
+        for im in &self.checked.index.impl_traits {
+            if &im.target_ty == ty {
+                for func in &im.fns {
+                    self.push_method_info(func, prefix, paren_follows, out);
+                }
+            }
+        }
+
+        // `dyn Trait` methods
+        if let check::Ty::Dyn(tr_name) = ty {
+            if let Some(tr) = self
+                .checked
+                .index
+                .traits
+                .iter()
+                .find(|t| t.path.last().map(String::as_str) == Some(tr_name.as_str()))
+            {
+                for func in &tr.fns {
+                    self.push_method_info(func, prefix, paren_follows, out);
+                }
+            }
+        }
+
+        // Bounded generic `T: Trait` methods
+        if let check::Ty::Param(tvar) = ty {
+            for b in self.generic_bounds_at(line, col, tvar) {
+                if let Some(tr) = self
+                    .checked
+                    .index
+                    .traits
+                    .iter()
+                    .find(|t| t.path.last().map(String::as_str) == Some(b.as_str()))
+                {
+                    for func in &tr.fns {
+                        self.push_method_info(func, prefix, paren_follows, out);
+                    }
+                }
+            }
+        }
+
+        // Standard library methods
+        for name in check::std_methods(ty) {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let (detail, documentation, snippet) = std_method_info(ty, name);
+            let (insert_text, is_snippet) =
+                make_call_insert(name, snippet.as_deref(), paren_follows);
+            push_unique(
+                out,
+                IdeCompletion {
+                    label: name.to_string(),
+                    kind: "method".into(),
+                    detail,
+                    documentation,
+                    insert_text,
+                    is_snippet,
+                    sort_text: format!("1_{name}"),
+                },
+            );
+        }
+    }
+
+    fn push_method_info(
+        &self,
+        func: &FuncInfo,
+        prefix: &str,
+        paren_follows: bool,
+        out: &mut Vec<IdeCompletion>,
+    ) {
+        let Some(name) = func.path.last() else {
+            return;
+        };
+        if !name.starts_with(prefix) {
+            return;
+        }
+        let (insert_text, is_snippet) = fn_call_snippet(name, &func.params, true, paren_follows);
+        push_unique(
+            out,
+            IdeCompletion {
+                label: name.clone(),
+                kind: "method".into(),
+                detail: check::fn_hover(func),
+                documentation: String::new(),
+                insert_text,
+                is_snippet,
+                sort_text: format!("1_{name}"),
+            },
+        );
+    }
+
+    fn generic_bounds_at(&self, line: u32, _col: u32, tvar: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &self.checked.program.items {
+            match item {
+                Item::Fn(f) if fn_contains_line(f, line) => {
+                    for (n, bs) in &f.generic_bounds {
+                        if n == tvar {
+                            out.extend(bs.iter().cloned());
+                        }
+                    }
+                }
+                Item::Impl(im) => {
+                    for f in &im.fns {
+                        if fn_contains_line(f, line) {
+                            for (n, bs) in &f.generic_bounds {
+                                if n == tvar {
+                                    out.extend(bs.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn completion_from_fact(&self, fact: &Fact, paren_follows: bool) -> IdeCompletion {
+        let rank = match fact.kind {
+            F_LOCAL | F_PARAM => "0",
+            F_FIELD => "1",
+            _ => "2",
+        };
+        let (insert_text, is_snippet) = if fact.kind == F_FUNC {
+            if let Some(func) = self.checked.index.funcs.iter().find(|f| f.fact == fact.def) {
+                fn_call_snippet(&fact.name, &func.params, false, paren_follows)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        IdeCompletion {
+            label: fact.name.clone(),
+            kind: kind_name(fact.kind).to_string(),
+            detail: display_fact(fact),
+            documentation: String::new(),
+            insert_text,
+            is_snippet,
+            sort_text: format!("{rank}_{}", fact.name),
+        }
+    }
+
+    fn add_builtins(
+        &self,
+        prefix: &str,
+        src: &str,
+        line: u32,
+        col: u32,
+        out: &mut Vec<IdeCompletion>,
+    ) {
+        let paren_follows = next_non_ws_char(src, line, col) == Some('(');
+        for name in BUILTINS {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let (detail, documentation, snippet) = builtin_info(name);
+            let (insert_text, is_snippet) = make_call_insert(name, snippet, paren_follows);
+            push_unique(
+                out,
+                IdeCompletion {
+                    label: (*name).to_string(),
+                    kind: "function".into(),
+                    detail,
+                    documentation,
+                    insert_text,
+                    is_snippet,
+                    sort_text: format!("3_{name}"),
+                },
+            );
         }
     }
 
@@ -664,6 +1153,10 @@ fn keyword_complete(prefix: &str) -> Vec<IdeCompletion> {
             label: (*kw).to_string(),
             kind: "keyword".into(),
             detail: String::new(),
+            documentation: String::new(),
+            insert_text: None,
+            is_snippet: false,
+            sort_text: format!("4_{kw}"),
         })
         .collect()
 }
@@ -698,13 +1191,19 @@ fn dedupe_pos(items: impl Iterator<Item = IdePos>) -> Vec<IdePos> {
 //  COMPLETION & SIGNATURE MATH — prefix hunting, dot receivers, active param
 // ============================================================================
 
+enum Trigger {
+    None(String),
+    Dot(String),
+    Path(Vec<String>, String),
+}
+
 fn line_text(src: &str, line: u32) -> Option<&str> {
     src.lines().nth(line.saturating_sub(1) as usize)
 }
 
-fn prefix_at(src: &str, line: u32, col: u32) -> (String, bool) {
+fn completion_trigger(src: &str, line: u32, col: u32) -> Trigger {
     let Some(text) = line_text(src, line) else {
-        return (String::new(), false);
+        return Trigger::None(String::new());
     };
     let bytes = text.as_bytes();
     let cursor = (col.saturating_sub(1) as usize).min(bytes.len());
@@ -713,18 +1212,113 @@ fn prefix_at(src: &str, line: u32, col: u32) -> (String, bool) {
         start -= 1;
     }
     let prefix = text[start..cursor].to_string();
-    let dot = if start > 0 {
-        bytes[start - 1] == b'.'
-    } else {
-        false
-    };
-    (prefix, dot)
+    if start > 0 && bytes[start - 1] == b'.' {
+        return Trigger::Dot(prefix);
+    }
+    if start >= 2 && bytes[start - 2] == b':' && bytes[start - 1] == b':' {
+        let mut segs = Vec::new();
+        let mut pos = start - 2;
+        loop {
+            let seg_end = pos;
+            while pos > 0 && is_ident_byte(bytes[pos - 1]) {
+                pos -= 1;
+            }
+            if pos == seg_end {
+                break;
+            }
+            segs.push(text[pos..seg_end].to_string());
+            if pos >= 2 && bytes[pos - 2] == b':' && bytes[pos - 1] == b':' {
+                pos -= 2;
+            } else {
+                break;
+            }
+        }
+        segs.reverse();
+        if !segs.is_empty() {
+            return Trigger::Path(segs, prefix);
+        }
+    }
+    Trigger::None(prefix)
+}
+
+fn prefix_at(src: &str, line: u32, col: u32) -> (String, bool) {
+    match completion_trigger(src, line, col) {
+        Trigger::Dot(p) => (p, true),
+        Trigger::Path(_, p) | Trigger::None(p) => (p, false),
+    }
 }
 
 fn dot_column(src: &str, line: u32, col: u32) -> u32 {
     let (prefix, _) = prefix_at(src, line, col);
     col.saturating_sub(prefix.chars().count() as u32)
         .saturating_sub(1)
+}
+
+fn next_non_ws_char(src: &str, line: u32, col: u32) -> Option<char> {
+    let text = line_text(src, line)?;
+    let start = (col.saturating_sub(1) as usize).min(text.len());
+    text[start..].chars().find(|c| !c.is_whitespace())
+}
+
+fn insert_probe(src: &str, line: u32, col: u32, ident: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len() + ident.len() + 1);
+    let mut inserted = false;
+    for (cur_line, segment) in (1u32..).zip(src.split_inclusive('\n')) {
+        if cur_line == line && !inserted {
+            let line_body = segment.strip_suffix('\n').unwrap_or(segment);
+            let line_body = line_body.strip_suffix('\r').unwrap_or(line_body);
+            let idx = (col.saturating_sub(1) as usize).min(line_body.len());
+            out.push_str(&segment[..idx]);
+            out.push_str(ident);
+            out.push_str(&segment[idx..]);
+            inserted = true;
+        } else {
+            out.push_str(segment);
+        }
+    }
+    if !inserted {
+        return None;
+    }
+    Some(out)
+}
+
+fn simplify_probe_line(src: &str, line: u32, col: u32, ident: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len() + ident.len() + 1);
+    let mut replaced = false;
+    for (cur_line, segment) in (1u32..).zip(src.split_inclusive('\n')) {
+        if cur_line == line && !replaced {
+            let line_body = segment.strip_suffix('\n').unwrap_or(segment);
+            let line_body = line_body.strip_suffix('\r').unwrap_or(line_body);
+            let indent_len = line_body.chars().take_while(|c| *c == ' ').count();
+            let idx = (col.saturating_sub(1) as usize).min(line_body.len());
+            let before = &line_body[..idx];
+            // Extract trailing `expr.` or `path::` token chain before cursor.
+            let mut start = idx;
+            let bytes = before.as_bytes();
+            while start > indent_len
+                && (is_ident_byte(bytes[start - 1])
+                    || matches!(bytes[start - 1], b'.' | b':' | b'[' | b']'))
+            {
+                start -= 1;
+            }
+            out.push_str(&line_body[..indent_len]);
+            out.push_str(&before[start..]);
+            out.push_str(ident);
+            if segment.ends_with("\r\n") {
+                out.push_str("\r\n");
+            } else if segment.ends_with('\n') {
+                out.push('\n');
+            }
+            replaced = true;
+        } else {
+            out.push_str(segment);
+        }
+    }
+    if replaced {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -802,10 +1396,148 @@ fn expr_end(expr: &Expr) -> (u32, u32) {
     }
 }
 
-fn expr_ending_at(items: &[Item], line: u32, dot_col: u32) -> Option<&Expr> {
+fn expr_end_in_src(src: &str, expr: &Expr) -> (u32, u32) {
+    match &expr.kind {
+        ExprKind::Field { at, name, .. } => (at.line, at.col + name.chars().count() as u32),
+        ExprKind::Path(path) => path
+            .segs
+            .last()
+            .map(|seg| {
+                (
+                    seg.span.line,
+                    seg.span.col + seg.name.chars().count() as u32,
+                )
+            })
+            .unwrap_or((expr.span.line, expr.span.col)),
+        ExprKind::Bool(b) => (expr.span.line, expr.span.col + if *b { 4 } else { 5 }),
+        ExprKind::Int(_) | ExprKind::Float(_) => (
+            expr.span.line,
+            scan_number_end(src, expr.span.line, expr.span.col),
+        ),
+        ExprKind::Str(_) | ExprKind::Interp(_) => {
+            scan_string_end(src, expr.span.line, expr.span.col)
+        }
+        ExprKind::Try(inner) => {
+            let (l, c) = expr_end_in_src(src, inner);
+            find_char_after(src, l, c, b'?')
+                .map(|(ql, qc)| (ql, qc + 1))
+                .unwrap_or((l, c + 1))
+        }
+        ExprKind::Call { callee, args, .. } => {
+            let (l, c) = args
+                .last()
+                .map(|a| expr_end_in_src(src, a))
+                .unwrap_or_else(|| expr_end_in_src(src, callee));
+            find_char_after(src, l, c, b')')
+                .map(|(pl, pc)| (pl, pc + 1))
+                .unwrap_or((l, c))
+        }
+        ExprKind::Index { index, .. } => {
+            let (l, c) = expr_end_in_src(src, index);
+            find_char_after(src, l, c, b']')
+                .map(|(bl, bc)| (bl, bc + 1))
+                .unwrap_or((l, c))
+        }
+        _ => expr_end(expr),
+    }
+}
+
+fn scan_number_end(src: &str, line: u32, col: u32) -> u32 {
+    let Some(text) = line_text(src, line) else {
+        return col + 1;
+    };
+    let bytes = text.as_bytes();
+    let mut i = col.saturating_sub(1) as usize;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+    {
+        if bytes[i] == b'.' && bytes.get(i + 1) == Some(&b'.') {
+            break;
+        }
+        if bytes[i] == b'.' && !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            break;
+        }
+        i += 1;
+    }
+    (i as u32) + 1
+}
+
+fn scan_string_end(src: &str, line: u32, col: u32) -> (u32, u32) {
+    let Some(text) = line_text(src, line) else {
+        return (line, col + 2);
+    };
+    let bytes = text.as_bytes();
+    let mut i = col.saturating_sub(1) as usize;
+    if i < bytes.len() && bytes[i] == b'r' {
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            return (line, (i as u32) + 1);
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'"' {
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+    }
+    (line, (i as u32) + 1)
+}
+
+fn find_char_after(src: &str, line: u32, col: u32, target: u8) -> Option<(u32, u32)> {
+    let text = line_text(src, line)?;
+    let bytes = text.as_bytes();
+    let mut i = col.saturating_sub(1) as usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == target {
+            return Some((line, (i as u32) + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expr_ending_at_src<'a>(
+    src: &str,
+    items: &'a [Item],
+    line: u32,
+    dot_col: u32,
+) -> Option<&'a Expr> {
     let mut found = None;
     walk_exprs(items, &mut |expr| {
-        let (end_line, end_col) = expr_end(expr);
+        let (end_line, end_col) = expr_end_in_src(src, expr);
         if end_line == line && end_col == dot_col {
             found = Some(expr);
         }
@@ -1444,4 +2176,2034 @@ fn token_end(src: &str, line: u32, col: u32) -> u32 {
     } else {
         col.saturating_add(1)
     }
+}
+
+// ============================================================================
+//  STATIC LINT PASS — W_UNUSED_VAR, W_UNUSED_MUT, W_UNREACHABLE, W_REDUNDANT_BOOL, W_UNUSED_IMPORT
+// ============================================================================
+
+const MUTATING_STD_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "clear",
+    "sort",
+    "sort_by",
+    "reverse",
+    "extend",
+    "set",
+    "push_str",
+    "as_mut_ptr",
+];
+
+fn lint_program(session: &IdeSession, src: &str, out: &mut Vec<LintDiag>) {
+    let used_defs: HashSet<u32> = session
+        .checked
+        .facts
+        .iter()
+        .filter(|f| !f.is_def && f.file.is_empty())
+        .map(|f| f.def)
+        .collect();
+
+    let mut mutated_defs = HashSet::new();
+    collect_mutations(session, &session.checked.program.items, &mut mutated_defs);
+
+    let mut used_names = HashSet::new();
+    collect_referenced_names(session, &session.checked.program.items, &mut used_names);
+
+    for item in &session.checked.program.items {
+        if let Item::Use(u) = item {
+            if let Some(last) = u.path.segs.last() {
+                if !last.name.starts_with('_') && !used_names.contains(&last.name) {
+                    let end_col = last
+                        .span
+                        .col
+                        .saturating_add(last.name.chars().count() as u32);
+                    out.push(LintDiag {
+                        file: String::new(),
+                        code: "W_UNUSED_IMPORT".into(),
+                        line: u.path.span.line,
+                        col: u.path.span.col,
+                        end_col,
+                        message: format!("unused import `{}`", last.name),
+                        fix: None,
+                        fix_title: None,
+                        fix_line: 0,
+                        fix_col: 0,
+                        fix_end_col: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    lint_items(
+        session,
+        src,
+        &session.checked.program.items,
+        &used_defs,
+        &mutated_defs,
+        out,
+    );
+}
+
+fn lint_items(
+    session: &IdeSession,
+    src: &str,
+    items: &[Item],
+    used_defs: &HashSet<u32>,
+    mutated_defs: &HashSet<u32>,
+    out: &mut Vec<LintDiag>,
+) {
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                for p in &f.params {
+                    if let Some(def) = &p.default {
+                        lint_expr(session, src, def, used_defs, mutated_defs, out);
+                    }
+                }
+                if let Some(body) = &f.body {
+                    lint_block(session, src, body, used_defs, mutated_defs, out);
+                }
+            }
+            Item::Impl(im) => {
+                for f in &im.fns {
+                    for p in &f.params {
+                        if let Some(def) = &p.default {
+                            lint_expr(session, src, def, used_defs, mutated_defs, out);
+                        }
+                    }
+                    if let Some(body) = &f.body {
+                        lint_block(session, src, body, used_defs, mutated_defs, out);
+                    }
+                }
+            }
+            Item::Const(c) => lint_expr(session, src, &c.expr, used_defs, mutated_defs, out),
+            Item::Static(s) => lint_expr(session, src, &s.expr, used_defs, mutated_defs, out),
+            Item::Mod(m) if m.origin.is_empty() => {
+                if let Some(nested) = &m.items {
+                    lint_items(session, src, nested, used_defs, mutated_defs, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lint_block(
+    session: &IdeSession,
+    src: &str,
+    block: &Block,
+    used_defs: &HashSet<u32>,
+    mutated_defs: &HashSet<u32>,
+    out: &mut Vec<LintDiag>,
+) {
+    let mut terminated = false;
+    let mut reported_unreachable = false;
+    for stmt in &block.stmts {
+        if terminated && !reported_unreachable {
+            reported_unreachable = true;
+            let end_col = line_trimmed_end_col(src, stmt.span.line).max(token_end(
+                src,
+                stmt.span.line,
+                stmt.span.col,
+            ));
+            out.push(LintDiag {
+                file: String::new(),
+                code: "W_UNREACHABLE".into(),
+                line: stmt.span.line,
+                col: stmt.span.col,
+                end_col,
+                message: "unreachable statement".into(),
+                fix: None,
+                fix_title: None,
+                fix_line: 0,
+                fix_col: 0,
+                fix_end_col: 0,
+            });
+        }
+        lint_stmt(session, src, stmt, used_defs, mutated_defs, out);
+        if matches!(
+            stmt.kind,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue
+        ) {
+            terminated = true;
+        }
+    }
+}
+
+fn lint_stmt(
+    session: &IdeSession,
+    src: &str,
+    stmt: &Stmt,
+    used_defs: &HashSet<u32>,
+    mutated_defs: &HashSet<u32>,
+    out: &mut Vec<LintDiag>,
+) {
+    match &stmt.kind {
+        StmtKind::Let {
+            mutable, pat, init, ..
+        } => {
+            lint_expr(session, src, init, used_defs, mutated_defs, out);
+            let mut binds = Vec::new();
+            collect_pat_binds(pat, &mut binds);
+            for (name, nspan) in binds {
+                let Some(def_fact) = find_local_def(session, nspan.line, nspan.col, &name) else {
+                    continue;
+                };
+                if !name.starts_with('_') && !used_defs.contains(&def_fact.def) {
+                    let end_col = nspan.col.saturating_add(name.chars().count() as u32);
+                    out.push(LintDiag {
+                        file: String::new(),
+                        code: "W_UNUSED_VAR".into(),
+                        line: nspan.line,
+                        col: nspan.col,
+                        end_col,
+                        message: format!("unused variable `{name}`"),
+                        fix: Some(format!("_{name}")),
+                        fix_title: Some("Prefix with _".into()),
+                        fix_line: nspan.line,
+                        fix_col: nspan.col,
+                        fix_end_col: end_col,
+                    });
+                }
+                if *mutable && !mutated_defs.contains(&def_fact.def) {
+                    if let Some((mut_col, del_end_col)) = find_mut_span(src, stmt.span, nspan) {
+                        out.push(LintDiag {
+                            file: String::new(),
+                            code: "W_UNUSED_MUT".into(),
+                            line: stmt.span.line,
+                            col: mut_col,
+                            end_col: mut_col + 3,
+                            message: format!("variable `{name}` does not need to be mutable"),
+                            fix: Some(String::new()),
+                            fix_title: Some("Remove mut".into()),
+                            fix_line: stmt.span.line,
+                            fix_col: mut_col,
+                            fix_end_col: del_end_col,
+                        });
+                    }
+                }
+            }
+        }
+        StmtKind::Const { expr, .. }
+        | StmtKind::Defer(expr)
+        | StmtKind::Return(expr)
+        | StmtKind::Expr(expr) => {
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+        }
+        StmtKind::While { cond, body } => {
+            lint_expr(session, src, cond, used_defs, mutated_defs, out);
+            lint_block(session, src, body, used_defs, mutated_defs, out);
+        }
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => {
+            lint_block(session, src, body, used_defs, mutated_defs, out);
+        }
+        StmtKind::For {
+            start, end, body, ..
+        } => {
+            lint_expr(session, src, start, used_defs, mutated_defs, out);
+            lint_expr(session, src, end, used_defs, mutated_defs, out);
+            lint_block(session, src, body, used_defs, mutated_defs, out);
+        }
+        StmtKind::ForIn { iter, body, .. } => {
+            lint_expr(session, src, iter, used_defs, mutated_defs, out);
+            lint_block(session, src, body, used_defs, mutated_defs, out);
+        }
+        StmtKind::If { cond, then, els } => {
+            lint_expr(session, src, cond, used_defs, mutated_defs, out);
+            lint_block(session, src, then, used_defs, mutated_defs, out);
+            if let Some(Else::Block(b)) = els {
+                lint_block(session, src, b, used_defs, mutated_defs, out);
+            } else if let Some(Else::If(s)) = els {
+                lint_stmt(session, src, s, used_defs, mutated_defs, out);
+            }
+        }
+        StmtKind::Assign { place, expr, .. } => {
+            lint_expr(session, src, place, used_defs, mutated_defs, out);
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => {
+                        lint_expr(session, src, channel, used_defs, mutated_defs, out);
+                    }
+                    SelectArmKind::Timeout(ms) => {
+                        lint_expr(session, src, ms, used_defs, mutated_defs, out);
+                    }
+                }
+                lint_block(session, src, &arm.body, used_defs, mutated_defs, out);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn lint_expr(
+    session: &IdeSession,
+    src: &str,
+    expr: &Expr,
+    used_defs: &HashSet<u32>,
+    mutated_defs: &HashSet<u32>,
+    out: &mut Vec<LintDiag>,
+) {
+    if let ExprKind::Binary {
+        op: op @ (BinOp::Eq | BinOp::Ne),
+        left,
+        right,
+    } = &expr.kind
+    {
+        if let Some(diag) = redundant_bool_diag(src, *op, left, right) {
+            out.push(diag);
+        }
+    }
+    match &expr.kind {
+        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Cast { expr, .. } => {
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { left, right } => {
+            lint_expr(session, src, left, used_defs, mutated_defs, out);
+            lint_expr(session, src, right, used_defs, mutated_defs, out);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            lint_expr(session, src, callee, used_defs, mutated_defs, out);
+            for a in args {
+                lint_expr(session, src, a, used_defs, mutated_defs, out);
+            }
+        }
+        ExprKind::Field { expr, .. } | ExprKind::Let { expr, .. } => {
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+        }
+        ExprKind::Index { expr, index } => {
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+            lint_expr(session, src, index, used_defs, mutated_defs, out);
+        }
+        ExprKind::Struct { fields, .. } => {
+            for (_, v) in fields {
+                lint_expr(session, src, v, used_defs, mutated_defs, out);
+            }
+        }
+        ExprKind::Match { expr, arms } => {
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    lint_expr(session, src, guard, used_defs, mutated_defs, out);
+                }
+                lint_expr(session, src, &arm.expr, used_defs, mutated_defs, out);
+                if let Some(block) = &arm.block {
+                    lint_block(session, src, block, used_defs, mutated_defs, out);
+                }
+            }
+        }
+        ExprKind::If(stmt) => lint_stmt(session, src, stmt, used_defs, mutated_defs, out),
+        ExprKind::Closure { body, .. } => {
+            lint_expr(session, src, body, used_defs, mutated_defs, out);
+        }
+        ExprKind::Tuple(xs) | ExprKind::List(xs) => {
+            for x in xs {
+                lint_expr(session, src, x, used_defs, mutated_defs, out);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                lint_expr(session, src, k, used_defs, mutated_defs, out);
+                lint_expr(session, src, v, used_defs, mutated_defs, out);
+            }
+        }
+        ExprKind::Repeat { value, count } => {
+            lint_expr(session, src, value, used_defs, mutated_defs, out);
+            lint_expr(session, src, count, used_defs, mutated_defs, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            lint_expr(session, src, start, used_defs, mutated_defs, out);
+            lint_expr(session, src, end, used_defs, mutated_defs, out);
+        }
+        ExprKind::Interp(parts) => {
+            for part in parts {
+                if let InterpPart::Hole(hole) = part {
+                    lint_expr(session, src, hole, used_defs, mutated_defs, out);
+                }
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_) => {}
+    }
+}
+
+fn redundant_bool_diag(src: &str, op: BinOp, left: &Expr, right: &Expr) -> Option<LintDiag> {
+    let (inner, bool_val, bool_on_right) = match (&left.kind, &right.kind) {
+        (_, ExprKind::Bool(b)) => (left, *b, true),
+        (ExprKind::Bool(b), _) => (right, *b, false),
+        _ => return None,
+    };
+    let line = left.span.line;
+    let negate = (op == BinOp::Eq && !bool_val) || (op == BinOp::Ne && bool_val);
+    let op_str = if op == BinOp::Eq { "==" } else { "!=" };
+    let mut diag = LintDiag {
+        file: String::new(),
+        code: "W_REDUNDANT_BOOL".into(),
+        line,
+        col: left.span.col,
+        end_col: left.span.col + 1,
+        message: format!("redundant comparison with boolean literal `{bool_val}`"),
+        fix: None,
+        fix_title: None,
+        fix_line: 0,
+        fix_col: 0,
+        fix_end_col: 0,
+    };
+
+    if right.span.line != line {
+        return Some(diag);
+    }
+    let text = line_text(src, line)?;
+    let bytes = text.as_bytes();
+    let op_bytes = op_str.as_bytes();
+
+    if bool_on_right {
+        let right_idx = (right.span.col.saturating_sub(1) as usize).min(bytes.len());
+        let left_idx = (left.span.col.saturating_sub(1) as usize).min(right_idx);
+        let op_pos = find_op_before(text, left_idx, right_idx, op_bytes)?;
+        let start_idx = expand_left_parens(bytes, left_idx, op_pos);
+        let raw_inner = text[start_idx..op_pos].trim();
+        let bool_len = if bool_val { 4 } else { 5 };
+        let end_col = right.span.col + bool_len;
+        let replacement = format_bool_fix(raw_inner, inner, negate);
+        diag.col = (start_idx as u32) + 1;
+        diag.end_col = end_col;
+        diag.fix = Some(replacement);
+        diag.fix_title = Some("Simplify boolean comparison".into());
+        diag.fix_line = line;
+        diag.fix_col = diag.col;
+        diag.fix_end_col = end_col;
+    } else {
+        let bool_idx = (left.span.col.saturating_sub(1) as usize).min(bytes.len());
+        let right_idx = (right.span.col.saturating_sub(1) as usize).min(bytes.len());
+        let _op_pos = find_op_before(text, bool_idx, right_idx, op_bytes)?;
+        let (end_l, mut end_c) = expr_end_in_src(src, inner);
+        if end_l != line {
+            return Some(diag);
+        }
+        let mut end_idx = (end_c.saturating_sub(1) as usize).min(bytes.len());
+        // Include closing `)` if `inner` was parenthesized (e.g. `true == (a > 0)`).
+        let before_inner = text[bool_idx..right_idx].trim_end();
+        if before_inner.ends_with('(') && bytes.get(end_idx) == Some(&b')') {
+            end_idx += 1;
+            end_c += 1;
+        }
+        let raw_inner = text[right_idx..end_idx].trim();
+        let replacement = format_bool_fix(raw_inner, inner, negate);
+        diag.end_col = end_c;
+        diag.fix = Some(replacement);
+        diag.fix_title = Some("Simplify boolean comparison".into());
+        diag.fix_line = line;
+        diag.fix_col = diag.col;
+        diag.fix_end_col = end_c;
+    }
+    Some(diag)
+}
+
+fn find_op_before(text: &str, start: usize, limit: usize, op: &[u8]) -> Option<usize> {
+    let slice = &text.as_bytes()[start..limit];
+    slice
+        .windows(op.len())
+        .rposition(|w| w == op)
+        .map(|p| start + p)
+}
+
+fn expand_left_parens(bytes: &[u8], mut start: usize, end: usize) -> usize {
+    let mut depth = 0i32;
+    for &b in &bytes[start..end] {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+        }
+    }
+    while depth < 0 && start > 0 {
+        let mut p = start;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p > 0 && bytes[p - 1] == b'(' {
+            start = p - 1;
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+fn format_bool_fix(raw: &str, expr: &Expr, negate: bool) -> String {
+    if !negate {
+        return raw.to_string();
+    }
+    let already_wrapped = raw.starts_with('(') && raw.ends_with(')');
+    let simple = matches!(
+        expr.kind,
+        ExprKind::Path(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Try(_)
+    );
+    if already_wrapped || simple {
+        format!("!{raw}")
+    } else {
+        format!("!({raw})")
+    }
+}
+
+fn collect_pat_binds(pat: &Pat, out: &mut Vec<(String, Span)>) {
+    match pat {
+        Pat::Bind(name, span) => out.push((name.clone(), *span)),
+        Pat::Tuple(ps, _) | Pat::Or(ps) => {
+            for p in ps {
+                collect_pat_binds(p, out);
+            }
+        }
+        Pat::Variant { fields, .. } => {
+            for p in fields {
+                collect_pat_binds(p, out);
+            }
+        }
+        Pat::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                if let Some(p) = sub {
+                    collect_pat_binds(p, out);
+                }
+            }
+        }
+        Pat::Wild | Pat::Lit(_) | Pat::Range { .. } => {}
+    }
+}
+
+fn find_local_def<'a>(
+    session: &'a IdeSession,
+    line: u32,
+    col: u32,
+    name: &str,
+) -> Option<&'a Fact> {
+    session.checked.facts.iter().find(|f| {
+        f.is_def
+            && f.file.is_empty()
+            && f.kind == F_LOCAL
+            && f.line == line
+            && f.col == col
+            && f.name == name
+    })
+}
+
+fn find_mut_span(src: &str, let_span: Span, name_span: Span) -> Option<(u32, u32)> {
+    if let_span.line != name_span.line {
+        return None;
+    }
+    let text = line_text(src, let_span.line)?;
+    let start = let_span.col.saturating_sub(1) as usize;
+    let limit = (name_span.col.saturating_sub(1) as usize).min(text.len());
+    if start >= limit {
+        return None;
+    }
+    let slice = &text[start..limit];
+    let rel = slice.find("mut")?;
+    let abs = start + rel;
+    let mut del_end = abs + 3;
+    if text.as_bytes().get(del_end) == Some(&b' ') {
+        del_end += 1;
+    }
+    Some(((abs as u32) + 1, (del_end as u32) + 1))
+}
+
+fn line_trimmed_end_col(src: &str, line: u32) -> u32 {
+    let Some(text) = line_text(src, line) else {
+        return 1;
+    };
+    (text.trim_end().chars().count() as u32) + 1
+}
+
+fn collect_mutations(session: &IdeSession, items: &[Item], mutated: &mut HashSet<u32>) {
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                if let Some(body) = &f.body {
+                    collect_block_mutations(session, body, mutated);
+                }
+            }
+            Item::Impl(im) => {
+                for f in &im.fns {
+                    if let Some(body) = &f.body {
+                        collect_block_mutations(session, body, mutated);
+                    }
+                }
+            }
+            Item::Mod(m) if m.origin.is_empty() => {
+                if let Some(nested) = &m.items {
+                    collect_mutations(session, nested, mutated);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_block_mutations(session: &IdeSession, block: &Block, mutated: &mut HashSet<u32>) {
+    for stmt in &block.stmts {
+        collect_stmt_mutations(session, stmt, mutated);
+    }
+}
+
+fn collect_stmt_mutations(session: &IdeSession, stmt: &Stmt, mutated: &mut HashSet<u32>) {
+    match &stmt.kind {
+        StmtKind::Assign { place, expr, .. } => {
+            mark_place_mutated(session, place, mutated);
+            collect_expr_mutations(session, place, mutated);
+            collect_expr_mutations(session, expr, mutated);
+        }
+        StmtKind::Let { init, .. } => collect_expr_mutations(session, init, mutated),
+        StmtKind::Const { expr, .. }
+        | StmtKind::Defer(expr)
+        | StmtKind::Return(expr)
+        | StmtKind::Expr(expr) => {
+            collect_expr_mutations(session, expr, mutated);
+        }
+        StmtKind::While { cond, body } => {
+            collect_expr_mutations(session, cond, mutated);
+            collect_block_mutations(session, body, mutated);
+        }
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => {
+            collect_block_mutations(session, body, mutated);
+        }
+        StmtKind::For {
+            start, end, body, ..
+        } => {
+            collect_expr_mutations(session, start, mutated);
+            collect_expr_mutations(session, end, mutated);
+            collect_block_mutations(session, body, mutated);
+        }
+        StmtKind::ForIn { iter, body, .. } => {
+            collect_expr_mutations(session, iter, mutated);
+            collect_block_mutations(session, body, mutated);
+        }
+        StmtKind::If { cond, then, els } => {
+            collect_expr_mutations(session, cond, mutated);
+            collect_block_mutations(session, then, mutated);
+            if let Some(Else::Block(b)) = els {
+                collect_block_mutations(session, b, mutated);
+            } else if let Some(Else::If(s)) = els {
+                collect_stmt_mutations(session, s, mutated);
+            }
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => {
+                        collect_expr_mutations(session, channel, mutated)
+                    }
+                    SelectArmKind::Timeout(ms) => collect_expr_mutations(session, ms, mutated),
+                }
+                collect_block_mutations(session, &arm.body, mutated);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn collect_expr_mutations(session: &IdeSession, expr: &Expr, mutated: &mut HashSet<u32>) {
+    match &expr.kind {
+        ExprKind::Call {
+            callee,
+            args,
+            arg_names,
+        } => {
+            match &callee.kind {
+                ExprKind::Field {
+                    expr: recv,
+                    name,
+                    at,
+                } => {
+                    if let Some(func) = find_method_info(session, expr.id, recv, name, *at) {
+                        if func.params.first().is_some_and(|p| p.mode == Mode::W) {
+                            mark_place_mutated(session, recv, mutated);
+                        }
+                        mark_call_w_args(
+                            session,
+                            expr.id,
+                            &func.params[1..],
+                            args,
+                            arg_names,
+                            mutated,
+                        );
+                    } else if MUTATING_STD_METHODS.contains(&name.as_str()) {
+                        mark_place_mutated(session, recv, mutated);
+                    }
+                }
+                ExprKind::Path(path) => {
+                    if let Some(func) = find_fn_info(session, path) {
+                        mark_call_w_args(session, expr.id, &func.params, args, arg_names, mutated);
+                    }
+                }
+                _ => {}
+            }
+            collect_expr_mutations(session, callee, mutated);
+            for a in args {
+                collect_expr_mutations(session, a, mutated);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Try(expr)
+        | ExprKind::Field { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Let { expr, .. } => collect_expr_mutations(session, expr, mutated),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Coalesce { left, right }
+        | ExprKind::Index {
+            expr: left,
+            index: right,
+        }
+        | ExprKind::Repeat {
+            value: left,
+            count: right,
+        }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+            ..
+        } => {
+            collect_expr_mutations(session, left, mutated);
+            collect_expr_mutations(session, right, mutated);
+        }
+        ExprKind::Struct { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_mutations(session, v, mutated);
+            }
+        }
+        ExprKind::Match { expr, arms } => {
+            collect_expr_mutations(session, expr, mutated);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_mutations(session, g, mutated);
+                }
+                collect_expr_mutations(session, &arm.expr, mutated);
+                if let Some(b) = &arm.block {
+                    collect_block_mutations(session, b, mutated);
+                }
+            }
+        }
+        ExprKind::If(stmt) => collect_stmt_mutations(session, stmt, mutated),
+        ExprKind::Closure { body, .. } => collect_expr_mutations(session, body, mutated),
+        ExprKind::Tuple(xs) | ExprKind::List(xs) => {
+            for x in xs {
+                collect_expr_mutations(session, x, mutated);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_mutations(session, k, mutated);
+                collect_expr_mutations(session, v, mutated);
+            }
+        }
+        ExprKind::Interp(parts) => {
+            for p in parts {
+                if let InterpPart::Hole(h) = p {
+                    collect_expr_mutations(session, h, mutated);
+                }
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Path(_) => {}
+    }
+}
+
+fn mark_place_mutated(session: &IdeSession, place: &Expr, mutated: &mut HashSet<u32>) {
+    if let Some((name, span)) = root_ident_span(place) {
+        if let Some(fact) = session.checked.facts.iter().rev().find(|f| {
+            f.file.is_empty() && f.line == span.line && f.col == span.col && f.name == name
+        }) {
+            mutated.insert(fact.def);
+        }
+    }
+}
+
+fn root_ident_span(expr: &Expr) -> Option<(&str, Span)> {
+    match &expr.kind {
+        ExprKind::Path(p) if p.segs.len() == 1 => Some((&p.segs[0].name, p.segs[0].span)),
+        ExprKind::Field { expr, .. } | ExprKind::Index { expr, .. } => root_ident_span(expr),
+        _ => None,
+    }
+}
+
+fn mark_call_w_args(
+    session: &IdeSession,
+    call_id: u32,
+    params: &[check::ParamInfo],
+    args: &[Expr],
+    arg_names: &[Option<String>],
+    mutated: &mut HashSet<u32>,
+) {
+    if let Some(resolved) = session.checked.resolved_calls.get(&call_id) {
+        for (p, arg) in params.iter().zip(resolved.iter()) {
+            if p.mode == Mode::W {
+                mark_place_mutated(session, arg, mutated);
+            }
+        }
+        return;
+    }
+    for (idx, arg) in args.iter().enumerate() {
+        let param = arg_names
+            .get(idx)
+            .and_then(Option::as_ref)
+            .and_then(|aname| params.iter().find(|p| &p.name == aname))
+            .or_else(|| params.get(idx));
+        if param.is_some_and(|p| p.mode == Mode::W) {
+            mark_place_mutated(session, arg, mutated);
+        }
+    }
+}
+
+fn find_fn_info<'a>(session: &'a IdeSession, path: &Path) -> Option<&'a FuncInfo> {
+    if let Some(last) = path.segs.last() {
+        if let Some(fact) = session.checked.facts.iter().rev().find(|f| {
+            f.file.is_empty()
+                && f.line == last.span.line
+                && f.col == last.span.col
+                && f.name == last.name
+        }) {
+            if let Some(func) = session
+                .checked
+                .index
+                .funcs
+                .iter()
+                .find(|f| f.fact == fact.def)
+            {
+                return Some(func);
+            }
+        }
+    }
+    let segs: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
+    session.checked.index.funcs.iter().find(|f| {
+        f.path == segs
+            || (segs.len() == 1
+                && f.path.last() == segs.last()
+                && f.params.iter().all(|p| p.name != "self"))
+    })
+}
+
+fn find_method_info<'a>(
+    session: &'a IdeSession,
+    call_id: u32,
+    recv: &Expr,
+    name: &str,
+    at: Span,
+) -> Option<&'a FuncInfo> {
+    if let Some(func) = session.checked.trait_calls.get(&call_id) {
+        return Some(func);
+    }
+    if let Some(fact) = session
+        .checked
+        .facts
+        .iter()
+        .rev()
+        .find(|f| f.file.is_empty() && f.line == at.line && f.col == at.col && f.name == name)
+    {
+        if let Some(func) = session
+            .checked
+            .index
+            .funcs
+            .iter()
+            .find(|f| f.fact == fact.def)
+        {
+            return Some(func);
+        }
+    }
+    if let Some(ty) = session.checked.exprs.get(&recv.id) {
+        let tkey = type_impl_key(ty);
+        if let Some(func) = session.checked.index.funcs.iter().find(|f| {
+            f.path.len() >= 2
+                && f.path[f.path.len() - 2] == tkey
+                && f.path.last().map(String::as_str) == Some(name)
+        }) {
+            return Some(func);
+        }
+    }
+    None
+}
+
+fn collect_referenced_names(session: &IdeSession, items: &[Item], out: &mut HashSet<String>) {
+    for item in items {
+        match item {
+            Item::Use(_) => {}
+            Item::Fn(f) => {
+                for (_, bs) in &f.generic_bounds {
+                    out.extend(bs.iter().cloned());
+                }
+                for p in &f.params {
+                    if let Some(ty) = &p.ty {
+                        collect_type_names(ty, out);
+                    }
+                    if let Some(def) = &p.default {
+                        collect_expr_names(session, def, out);
+                    }
+                }
+                if let Some(ret) = &f.ret {
+                    collect_type_names(ret, out);
+                }
+                if let Some(body) = &f.body {
+                    collect_block_names(session, body, out);
+                }
+            }
+            Item::Struct(s) => {
+                for field in &s.fields {
+                    collect_type_names(&field.ty, out);
+                }
+            }
+            Item::Enum(e) => {
+                for v in &e.variants {
+                    for ty in &v.fields {
+                        collect_type_names(ty, out);
+                    }
+                }
+            }
+            Item::Trait(tr) => {
+                for f in &tr.fns {
+                    for p in &f.params {
+                        if let Some(ty) = &p.ty {
+                            collect_type_names(ty, out);
+                        }
+                    }
+                    if let Some(ret) = &f.ret {
+                        collect_type_names(ret, out);
+                    }
+                }
+            }
+            Item::Impl(im) => {
+                if let Some(tr) = &im.trait_name {
+                    out.insert(tr.clone());
+                }
+                collect_type_names(&im.ty, out);
+                for f in &im.fns {
+                    for (_, bs) in &f.generic_bounds {
+                        out.extend(bs.iter().cloned());
+                    }
+                    for p in &f.params {
+                        if let Some(ty) = &p.ty {
+                            collect_type_names(ty, out);
+                        }
+                    }
+                    if let Some(ret) = &f.ret {
+                        collect_type_names(ret, out);
+                    }
+                    if let Some(body) = &f.body {
+                        collect_block_names(session, body, out);
+                    }
+                }
+            }
+            Item::Const(c) => {
+                if let Some(ty) = &c.ty {
+                    collect_type_names(ty, out);
+                }
+                collect_expr_names(session, &c.expr, out);
+            }
+            Item::Static(s) => {
+                if let Some(ty) = &s.ty {
+                    collect_type_names(ty, out);
+                }
+                collect_expr_names(session, &s.expr, out);
+            }
+            Item::Extern(ex) => {
+                for f in &ex.fns {
+                    for p in &f.params {
+                        if let Some(ty) = &p.ty {
+                            collect_type_names(ty, out);
+                        }
+                    }
+                    if let Some(ret) = &f.ret {
+                        collect_type_names(ret, out);
+                    }
+                }
+            }
+            Item::Mod(m) if m.origin.is_empty() => {
+                if let Some(nested) = &m.items {
+                    collect_referenced_names(session, nested, out);
+                }
+            }
+            Item::Mod(_) => {}
+        }
+    }
+}
+
+fn collect_type_names(ty: &Type, out: &mut HashSet<String>) {
+    match &ty.kind {
+        TypeKind::Path(path, args) => {
+            if let Some(first) = path.segs.first() {
+                out.insert(first.name.clone());
+            }
+            for seg in &path.segs {
+                for t in &seg.tys {
+                    collect_type_names(t, out);
+                }
+            }
+            for a in args {
+                collect_type_names(a, out);
+            }
+        }
+        TypeKind::Bang(a, b) => {
+            collect_type_names(a, out);
+            collect_type_names(b, out);
+        }
+        TypeKind::Union(xs) | TypeKind::Tuple(xs) => {
+            for t in xs {
+                collect_type_names(t, out);
+            }
+        }
+        TypeKind::Array(t, _) | TypeKind::Ptr { inner: t, .. } => collect_type_names(t, out),
+        TypeKind::Fn { params, ret } => {
+            for p in params {
+                collect_type_names(p, out);
+            }
+            collect_type_names(ret, out);
+        }
+        TypeKind::Dyn(tr) => {
+            out.insert(tr.clone());
+        }
+    }
+}
+
+fn collect_pat_names(session: &IdeSession, pat: &Pat, out: &mut HashSet<String>) {
+    match pat {
+        Pat::Variant { name, fields, .. } => {
+            out.insert(name.clone());
+            for p in fields {
+                collect_pat_names(session, p, out);
+            }
+        }
+        Pat::Struct { path, fields, .. } => {
+            if let Some(first) = path.first() {
+                out.insert(first.clone());
+            }
+            for (_, sub) in fields {
+                if let Some(p) = sub {
+                    collect_pat_names(session, p, out);
+                }
+            }
+        }
+        Pat::Tuple(ps, _) | Pat::Or(ps) => {
+            for p in ps {
+                collect_pat_names(session, p, out);
+            }
+        }
+        Pat::Lit(e) => collect_expr_names(session, e, out),
+        Pat::Wild | Pat::Bind(_, _) | Pat::Range { .. } => {}
+    }
+}
+
+fn collect_block_names(session: &IdeSession, block: &Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_stmt_names(session, stmt, out);
+    }
+}
+
+fn collect_stmt_names(session: &IdeSession, stmt: &Stmt, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StmtKind::Let { pat, ty, init, .. } => {
+            collect_pat_names(session, pat, out);
+            if let Some(t) = ty {
+                collect_type_names(t, out);
+            }
+            collect_expr_names(session, init, out);
+        }
+        StmtKind::Const { ty, expr, .. } => {
+            if let Some(t) = ty {
+                collect_type_names(t, out);
+            }
+            collect_expr_names(session, expr, out);
+        }
+        StmtKind::Defer(e) | StmtKind::Return(e) | StmtKind::Expr(e) => {
+            collect_expr_names(session, e, out);
+        }
+        StmtKind::While { cond, body } => {
+            collect_expr_names(session, cond, out);
+            collect_block_names(session, body, out);
+        }
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => {
+            collect_block_names(session, body, out);
+        }
+        StmtKind::For {
+            start, end, body, ..
+        } => {
+            collect_expr_names(session, start, out);
+            collect_expr_names(session, end, out);
+            collect_block_names(session, body, out);
+        }
+        StmtKind::ForIn { pat, iter, body } => {
+            collect_pat_names(session, pat, out);
+            collect_expr_names(session, iter, out);
+            collect_block_names(session, body, out);
+        }
+        StmtKind::If { cond, then, els } => {
+            collect_expr_names(session, cond, out);
+            collect_block_names(session, then, out);
+            if let Some(Else::Block(b)) = els {
+                collect_block_names(session, b, out);
+            } else if let Some(Else::If(s)) = els {
+                collect_stmt_names(session, s, out);
+            }
+        }
+        StmtKind::Assign { place, expr, .. } => {
+            collect_expr_names(session, place, out);
+            collect_expr_names(session, expr, out);
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => {
+                        collect_expr_names(session, channel, out)
+                    }
+                    SelectArmKind::Timeout(ms) => collect_expr_names(session, ms, out),
+                }
+                collect_block_names(session, &arm.body, out);
+            }
+        }
+        StmtKind::Break | StmtKind::Continue => {}
+    }
+}
+
+fn collect_expr_names(session: &IdeSession, expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Path(path) => {
+            if path.segs.len() == 1 {
+                let seg = &path.segs[0];
+                let is_local = session
+                    .hit("", seg.span.line, seg.span.col)
+                    .is_some_and(|f| matches!(f.kind, F_LOCAL | F_PARAM));
+                if !is_local {
+                    out.insert(seg.name.clone());
+                }
+            } else if let Some(first) = path.segs.first() {
+                out.insert(first.name.clone());
+            }
+            for seg in &path.segs {
+                for t in &seg.tys {
+                    collect_type_names(t, out);
+                }
+            }
+        }
+        ExprKind::Struct { path, fields } => {
+            if let Some(first) = path.segs.first() {
+                out.insert(first.name.clone());
+            }
+            for (_, v) in fields {
+                collect_expr_names(session, v, out);
+            }
+        }
+        ExprKind::Cast { expr, ty } => {
+            collect_expr_names(session, expr, out);
+            collect_type_names(ty, out);
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Try(expr)
+        | ExprKind::Field { expr, .. }
+        | ExprKind::Let { expr, .. } => collect_expr_names(session, expr, out),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Coalesce { left, right }
+        | ExprKind::Index {
+            expr: left,
+            index: right,
+        }
+        | ExprKind::Repeat {
+            value: left,
+            count: right,
+        }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+            ..
+        } => {
+            collect_expr_names(session, left, out);
+            collect_expr_names(session, right, out);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            collect_expr_names(session, callee, out);
+            for a in args {
+                collect_expr_names(session, a, out);
+            }
+        }
+        ExprKind::Match { expr, arms } => {
+            collect_expr_names(session, expr, out);
+            for arm in arms {
+                collect_pat_names(session, &arm.pat, out);
+                if let Some(g) = &arm.guard {
+                    collect_expr_names(session, g, out);
+                }
+                collect_expr_names(session, &arm.expr, out);
+                if let Some(b) = &arm.block {
+                    collect_block_names(session, b, out);
+                }
+            }
+        }
+        ExprKind::If(stmt) => collect_stmt_names(session, stmt, out),
+        ExprKind::Closure { params, body, .. } => {
+            for (_, ty, _) in params {
+                if let Some(t) = ty {
+                    collect_type_names(t, out);
+                }
+            }
+            collect_expr_names(session, body, out);
+        }
+        ExprKind::Tuple(xs) | ExprKind::List(xs) => {
+            for x in xs {
+                collect_expr_names(session, x, out);
+            }
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_names(session, k, out);
+                collect_expr_names(session, v, out);
+            }
+        }
+        ExprKind::Interp(parts) => {
+            for part in parts {
+                if let InterpPart::Hole(h) = part {
+                    collect_expr_names(session, h, out);
+                }
+            }
+        }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => {}
+    }
+}
+
+// ============================================================================
+//  COMPLETION METADATA TABLES — rich signatures, snippets, docs for stdlib/builtins
+// ============================================================================
+
+const JSON_CTORS: &[(&str, &str, &str, Option<&str>)] = &[
+    (
+        "obj",
+        "fn obj() Json",
+        "Creates an empty JSON object.",
+        Some("obj()"),
+    ),
+    (
+        "arr",
+        "fn arr() Json",
+        "Creates an empty JSON array.",
+        Some("arr()"),
+    ),
+    (
+        "str",
+        "fn str(s r String) Json",
+        "Creates a JSON string value.",
+        Some("str($1)"),
+    ),
+    (
+        "int",
+        "fn int(n r int) Json",
+        "Creates a JSON integer value.",
+        Some("int($1)"),
+    ),
+    (
+        "float",
+        "fn float(x r float) Json",
+        "Creates a JSON floating-point value.",
+        Some("float($1)"),
+    ),
+    (
+        "bool",
+        "fn bool(b r bool) Json",
+        "Creates a JSON boolean value.",
+        Some("bool($1)"),
+    ),
+    (
+        "null",
+        "fn null() Json",
+        "Creates a JSON null value.",
+        Some("null()"),
+    ),
+];
+
+fn type_impl_key(ty: &check::Ty) -> String {
+    match ty {
+        check::Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+        _ => ty.korr(),
+    }
+}
+
+fn fn_contains_line(f: &FnItem, line: u32) -> bool {
+    let start = f.span.line.min(f.name_span.line);
+    let end = f
+        .body
+        .as_ref()
+        .map(|b| block_end(b).max(start))
+        .unwrap_or(start);
+    line >= start && line <= end.saturating_add(1)
+}
+
+fn make_call_insert(
+    name: &str,
+    template: Option<&str>,
+    paren_follows: bool,
+) -> (Option<String>, bool) {
+    if paren_follows {
+        return (Some(name.to_string()), false);
+    }
+    match template {
+        Some(snip) => {
+            let is_snip = snip.contains('$');
+            (Some(snip.to_string()), is_snip)
+        }
+        None => (None, false),
+    }
+}
+
+fn fn_call_snippet(
+    name: &str,
+    params: &[check::ParamInfo],
+    skip_self: bool,
+    paren_follows: bool,
+) -> (Option<String>, bool) {
+    if paren_follows {
+        return (Some(name.to_string()), false);
+    }
+    let count = if skip_self && params.first().is_some_and(|p| p.name == "self") {
+        params.len().saturating_sub(1)
+    } else {
+        params.len()
+    };
+    if count == 0 {
+        (Some(format!("{name}()")), false)
+    } else {
+        let placeholders: Vec<String> = (1..=count).map(|i| format!("${i}")).collect();
+        (Some(format!("{name}({})", placeholders.join(", "))), true)
+    }
+}
+
+fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String>) {
+    let (sig, doc, snip) = match ty {
+        check::Ty::String => match name {
+            "len" => (
+                "len() int",
+                "Returns the byte length of the string.",
+                "len()",
+            ),
+            "is_empty" => (
+                "is_empty() bool",
+                "Returns true if the string has length zero.",
+                "is_empty()",
+            ),
+            "trim" => (
+                "trim() String",
+                "Returns a string with leading and trailing whitespace removed.",
+                "trim()",
+            ),
+            "split" => (
+                "split(sep r String) Vec<String>",
+                "Splits the string by the given separator.",
+                "split($1)",
+            ),
+            "lines" => (
+                "lines() Vec<String>",
+                "Splits the string into lines.",
+                "lines()",
+            ),
+            "chars" => (
+                "chars() Vec<String>",
+                "Returns the characters of the string as single-character strings.",
+                "chars()",
+            ),
+            "bytes" => (
+                "bytes() Vec<byte>",
+                "Returns the raw UTF-8 bytes of the string.",
+                "bytes()",
+            ),
+            "slice" => (
+                "slice(start r int, end r int) String",
+                "Returns the substring in [start, end).",
+                "slice($1, $2)",
+            ),
+            "index_of" => (
+                "index_of(sub r String) Option<int>",
+                "Returns the byte index of the first occurrence of sub.",
+                "index_of($1)",
+            ),
+            "repeat" => (
+                "repeat(n r int) String",
+                "Repeats the string n times.",
+                "repeat($1)",
+            ),
+            "contains" => (
+                "contains(sub r String) bool",
+                "Returns true if the string contains sub.",
+                "contains($1)",
+            ),
+            "starts_with" => (
+                "starts_with(prefix r String) bool",
+                "Returns true if the string starts with prefix.",
+                "starts_with($1)",
+            ),
+            "ends_with" => (
+                "ends_with(suffix r String) bool",
+                "Returns true if the string ends with suffix.",
+                "ends_with($1)",
+            ),
+            "replace" => (
+                "replace(from r String, to r String) String",
+                "Replaces all occurrences of from with to.",
+                "replace($1, $2)",
+            ),
+            "to_upper" => (
+                "to_upper() String",
+                "Converts all ASCII/Unicode letters to uppercase.",
+                "to_upper()",
+            ),
+            "to_lower" => (
+                "to_lower() String",
+                "Converts all ASCII/Unicode letters to lowercase.",
+                "to_lower()",
+            ),
+            "parse_int" => (
+                "parse_int() Result<int, String>",
+                "Parses the string as a 32-bit integer.",
+                "parse_int()",
+            ),
+            "parse_float" => (
+                "parse_float() Result<float, String>",
+                "Parses the string as a 64-bit float.",
+                "parse_float()",
+            ),
+            "push_str" => (
+                "push_str(s r String)",
+                "Appends a string onto this mutable string.",
+                "push_str($1)",
+            ),
+            "is_digit" => (
+                "is_digit() bool",
+                "Returns true if non-empty and all characters are digits.",
+                "is_digit()",
+            ),
+            "is_alpha" => (
+                "is_alpha() bool",
+                "Returns true if non-empty and all characters are alphabetic.",
+                "is_alpha()",
+            ),
+            _ => (name, "", name),
+        },
+        check::Ty::Vec(elem) => {
+            let t = elem.korr();
+            let (detail, doc, snip) = match name {
+                "push" => (
+                    format!("push(value own {t})"),
+                    "Appends an element to the back of the vector.",
+                    "push($1)",
+                ),
+                "pop" => (
+                    format!("pop() Option<{t}>"),
+                    "Removes and returns the last element, or None if empty.",
+                    "pop()",
+                ),
+                "len" => (
+                    "len() int".into(),
+                    "Returns the number of elements in the vector.",
+                    "len()",
+                ),
+                "is_empty" => (
+                    "is_empty() bool".into(),
+                    "Returns true if the vector contains no elements.",
+                    "is_empty()",
+                ),
+                "get" => (
+                    format!("get(index r int) Option<{t}>"),
+                    "Returns the element at index, or None if out of bounds.",
+                    "get($1)",
+                ),
+                "first" => (
+                    format!("first() Option<{t}>"),
+                    "Returns the first element, or None if empty.",
+                    "first()",
+                ),
+                "last" => (
+                    format!("last() Option<{t}>"),
+                    "Returns the last element, or None if empty.",
+                    "last()",
+                ),
+                "clear" => (
+                    "clear()".into(),
+                    "Removes all elements from the vector.",
+                    "clear()",
+                ),
+                "slice" => (
+                    format!("slice(start r int, end r int) Vec<{t}>"),
+                    "Returns a new vector from [start, end).",
+                    "slice($1, $2)",
+                ),
+                "insert" => (
+                    format!("insert(index r int, value own {t})"),
+                    "Inserts an element at index, shifting later elements right.",
+                    "insert($1, $2)",
+                ),
+                "remove" => (
+                    format!("remove(index r int) {t}"),
+                    "Removes and returns the element at index.",
+                    "remove($1)",
+                ),
+                "contains" => (
+                    format!("contains(value r {t}) bool"),
+                    "Returns true if the vector contains value.",
+                    "contains($1)",
+                ),
+                "sort" => (
+                    "sort()".into(),
+                    "Sorts the vector in ascending order.",
+                    "sort()",
+                ),
+                "sort_by" => (
+                    format!("sort_by(cmp fn({t}, {t}) int)"),
+                    "Sorts the vector using a comparator closure.",
+                    "sort_by($1)",
+                ),
+                "reverse" => (
+                    "reverse()".into(),
+                    "Reverses the order of elements in place.",
+                    "reverse()",
+                ),
+                "extend" => (
+                    format!("extend(other own Vec<{t}>)"),
+                    "Appends all elements from another vector.",
+                    "extend($1)",
+                ),
+                "join" => (
+                    "join(sep r String) String".into(),
+                    "Joins a Vec<String> with separator sep.",
+                    "join($1)",
+                ),
+                "iter" => (
+                    format!("iter() Iter<{t}>"),
+                    "Returns an iterator over the elements.",
+                    "iter()",
+                ),
+                "as_ptr" => (
+                    format!("as_ptr() *const {t}"),
+                    "Returns a raw const pointer to the vector buffer.",
+                    "as_ptr()",
+                ),
+                "as_mut_ptr" => (
+                    format!("as_mut_ptr() *mut {t}"),
+                    "Returns a raw mutable pointer to the vector buffer.",
+                    "as_mut_ptr()",
+                ),
+                _ => (name.to_string(), "", name),
+            };
+            return (detail, doc.to_string(), Some(snip.to_string()));
+        }
+        check::Ty::Array(elem, _) => {
+            let t = elem.korr();
+            let (detail, doc, snip) = match name {
+                "len" => (
+                    "len() int".into(),
+                    "Returns the fixed length of the array.",
+                    "len()",
+                ),
+                "as_ptr" => (
+                    format!("as_ptr() *const {t}"),
+                    "Returns a raw const pointer to the array.",
+                    "as_ptr()",
+                ),
+                "as_mut_ptr" => (
+                    format!("as_mut_ptr() *mut {t}"),
+                    "Returns a raw mutable pointer to the array.",
+                    "as_mut_ptr()",
+                ),
+                _ => (name.to_string(), "", name),
+            };
+            return (detail, doc.to_string(), Some(snip.to_string()));
+        }
+        check::Ty::Json => match name {
+            "get" => (
+                "get(key r String) Json",
+                "Returns the JSON field for key, or null.",
+                "get($1)",
+            ),
+            "at" => (
+                "at(index r int) Json",
+                "Returns the JSON array element at index, or null.",
+                "at($1)",
+            ),
+            "as_str" => (
+                "as_str() String",
+                "Extracts the JSON value as a String.",
+                "as_str()",
+            ),
+            "as_int" => (
+                "as_int() int",
+                "Extracts the JSON value as an int.",
+                "as_int()",
+            ),
+            "as_float" => (
+                "as_float() float",
+                "Extracts the JSON value as a float.",
+                "as_float()",
+            ),
+            "as_bool" => (
+                "as_bool() bool",
+                "Extracts the JSON value as a bool.",
+                "as_bool()",
+            ),
+            "is_null" => (
+                "is_null() bool",
+                "Returns true if this JSON value is null.",
+                "is_null()",
+            ),
+            "len" => (
+                "len() int",
+                "Returns the length of a JSON array or object.",
+                "len()",
+            ),
+            "set" => (
+                "set(key r String, value own Json)",
+                "Sets a field on a mutable JSON object.",
+                "set($1, $2)",
+            ),
+            "push" => (
+                "push(value own Json)",
+                "Appends a value to a mutable JSON array.",
+                "push($1)",
+            ),
+            _ => (name, "", name),
+        },
+        check::Ty::Iter(elem) => {
+            let t = elem.korr();
+            let (detail, doc, snip) = match name {
+                "map" => (
+                    format!("map(f fn({t}) U) Iter<U>"),
+                    "Transforms each element with closure f.",
+                    "map($1)",
+                ),
+                "filter" => (
+                    format!("filter(pred fn({t}) bool) Iter<{t}>"),
+                    "Keeps elements satisfying pred.",
+                    "filter($1)",
+                ),
+                "sum" => (
+                    format!("sum() {t}"),
+                    "Sums all numeric elements in the iterator.",
+                    "sum()",
+                ),
+                "count" => (
+                    "count() int".into(),
+                    "Counts the number of elements in the iterator.",
+                    "count()",
+                ),
+                "collect" => (
+                    format!("collect() Vec<{t}>"),
+                    "Collects iterator elements into a Vec.",
+                    "collect()",
+                ),
+                "any" => (
+                    format!("any(pred fn({t}) bool) bool"),
+                    "Returns true if any element satisfies pred.",
+                    "any($1)",
+                ),
+                "all" => (
+                    format!("all(pred fn({t}) bool) bool"),
+                    "Returns true if all elements satisfy pred.",
+                    "all($1)",
+                ),
+                "enumerate" => (
+                    format!("enumerate() Iter<(int, {t})>"),
+                    "Pairs each element with its zero-based index.",
+                    "enumerate()",
+                ),
+                "zip" => (
+                    format!("zip(other r Iter<U>) Iter<({t}, U)>"),
+                    "Zips this iterator elementwise with another.",
+                    "zip($1)",
+                ),
+                "fold" => (
+                    format!("fold(init own Acc, f fn(Acc, {t}) Acc) Acc"),
+                    "Reduces the iterator to a single value from init.",
+                    "fold($1, $2)",
+                ),
+                "rev" => (
+                    format!("rev() Iter<{t}>"),
+                    "Reverses the iteration order.",
+                    "rev()",
+                ),
+                _ => (name.to_string(), "", name),
+            };
+            return (detail, doc.to_string(), Some(snip.to_string()));
+        }
+        check::Ty::Result(ok, err) => {
+            let o = ok.korr();
+            let e = err.korr();
+            let (detail, doc, snip) = match name {
+                "unwrap_or" => (
+                    format!("unwrap_or(default own {o}) {o}"),
+                    "Returns the Ok value or default on Err.",
+                    "unwrap_or($1)",
+                ),
+                "map_err" => (
+                    format!("map_err(f fn({e}) F) Result<{o}, F>"),
+                    "Transforms the Err value using f.",
+                    "map_err($1)",
+                ),
+                "is_ok" => (
+                    "is_ok() bool".into(),
+                    "Returns true if the result is Ok.",
+                    "is_ok()",
+                ),
+                "is_err" => (
+                    "is_err() bool".into(),
+                    "Returns true if the result is Err.",
+                    "is_err()",
+                ),
+                _ => (name.to_string(), "", name),
+            };
+            return (detail, doc.to_string(), Some(snip.to_string()));
+        }
+        check::Ty::Named { path, args } => {
+            let tname = path.last().map(String::as_str).unwrap_or("");
+            match tname {
+                "HashMap" => {
+                    let k = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "K".into());
+                    let v = args
+                        .get(1)
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "V".into());
+                    let (detail, doc, snip) = match name {
+                        "get" => (
+                            format!("get(key r {k}) Option<{v}>"),
+                            "Looks up the value for key.",
+                            "get($1)",
+                        ),
+                        "insert" => (
+                            format!("insert(key own {k}, value own {v})"),
+                            "Inserts or overwrites a key-value pair.",
+                            "insert($1, $2)",
+                        ),
+                        "remove" => (
+                            format!("remove(key r {k}) Option<{v}>"),
+                            "Removes key and returns its previous value.",
+                            "remove($1)",
+                        ),
+                        "contains_key" => (
+                            format!("contains_key(key r {k}) bool"),
+                            "Returns true if key is present in the map.",
+                            "contains_key($1)",
+                        ),
+                        "len" => (
+                            "len() int".into(),
+                            "Returns the number of entries in the map.",
+                            "len()",
+                        ),
+                        "keys" => (
+                            format!("keys() Vec<{k}>"),
+                            "Returns a vector of all keys in the map.",
+                            "keys()",
+                        ),
+                        "values" => (
+                            format!("values() Vec<{v}>"),
+                            "Returns a vector of all values in the map.",
+                            "values()",
+                        ),
+                        _ => (name.to_string(), "", name),
+                    };
+                    return (detail, doc.to_string(), Some(snip.to_string()));
+                }
+                "HashSet" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    let (detail, doc, snip) = match name {
+                        "insert" => (
+                            format!("insert(value own {t}) bool"),
+                            "Adds value to the set; returns true if newly inserted.",
+                            "insert($1)",
+                        ),
+                        "remove" => (
+                            format!("remove(value own {t}) bool"),
+                            "Removes value from the set; returns true if present.",
+                            "remove($1)",
+                        ),
+                        "contains" => (
+                            format!("contains(value r {t}) bool"),
+                            "Returns true if the set contains value.",
+                            "contains($1)",
+                        ),
+                        "len" => (
+                            "len() int".into(),
+                            "Returns the number of elements in the set.",
+                            "len()",
+                        ),
+                        "is_empty" => (
+                            "is_empty() bool".into(),
+                            "Returns true if the set is empty.",
+                            "is_empty()",
+                        ),
+                        "iter" => (
+                            format!("iter() Iter<{t}>"),
+                            "Returns an iterator over set elements.",
+                            "iter()",
+                        ),
+                        _ => (name.to_string(), "", name),
+                    };
+                    return (detail, doc.to_string(), Some(snip.to_string()));
+                }
+                "Option" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    let (detail, doc, snip) = match name {
+                        "unwrap_or" => (
+                            format!("unwrap_or(default own {t}) {t}"),
+                            "Returns the Some value or default on None.",
+                            "unwrap_or($1)",
+                        ),
+                        "is_some" => (
+                            "is_some() bool".into(),
+                            "Returns true if the option is Some.",
+                            "is_some()",
+                        ),
+                        "is_none" => (
+                            "is_none() bool".into(),
+                            "Returns true if the option is None.",
+                            "is_none()",
+                        ),
+                        "ok_or" => (
+                            format!("ok_or(err own E) Result<{t}, E>"),
+                            "Converts Some(v) to Ok(v) and None to Err(err).",
+                            "ok_or($1)",
+                        ),
+                        _ => (name.to_string(), "", name),
+                    };
+                    return (detail, doc.to_string(), Some(snip.to_string()));
+                }
+                "Handle" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    return (
+                        format!("join() {t}"),
+                        "Waits for the spawned thread to finish and returns its result.".into(),
+                        Some("join()".into()),
+                    );
+                }
+                "Sender" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    return (
+                        format!("send(value own {t}) bool"),
+                        "Sends a value to the channel; returns false if disconnected.".into(),
+                        Some("send($1)".into()),
+                    );
+                }
+                "Receiver" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    let (detail, doc, snip) = match name {
+                        "recv" => (
+                            format!("recv() Option<{t}>"),
+                            "Blocks until a value arrives or channel closes.",
+                            "recv()",
+                        ),
+                        "try_recv" => (
+                            format!("try_recv() Option<{t}>"),
+                            "Attempts to receive a value without blocking.",
+                            "try_recv()",
+                        ),
+                        "recv_timeout" => (
+                            format!("recv_timeout(ms r int) Option<{t}>"),
+                            "Waits up to ms milliseconds for a value.",
+                            "recv_timeout($1)",
+                        ),
+                        _ => (name.to_string(), "", name),
+                    };
+                    return (detail, doc.to_string(), Some(snip.to_string()));
+                }
+                "TcpListener" => match name {
+                    "accept" => (
+                        "accept() TcpStream!String",
+                        "Accepts a new incoming TCP connection.",
+                        "accept()",
+                    ),
+                    "local_addr" => (
+                        "local_addr() String!String",
+                        "Returns the local address the listener is bound to.",
+                        "local_addr()",
+                    ),
+                    _ => (name, "", name),
+                },
+                "TcpStream" => match name {
+                    "write" => (
+                        "write(data r String) int!String",
+                        "Writes data to the TCP stream.",
+                        "write($1)",
+                    ),
+                    "read_line" => (
+                        "read_line() String!String",
+                        "Reads a single line from the TCP stream.",
+                        "read_line()",
+                    ),
+                    "read_all" => (
+                        "read_all() String!String",
+                        "Reads all remaining bytes from the TCP stream.",
+                        "read_all()",
+                    ),
+                    "peer_addr" => (
+                        "peer_addr() String!String",
+                        "Returns the remote peer socket address.",
+                        "peer_addr()",
+                    ),
+                    _ => (name, "", name),
+                },
+                "HttpResponse" => match name {
+                    "status" => ("status() int", "Returns the HTTP status code.", "status()"),
+                    "body" => (
+                        "body() String",
+                        "Returns the HTTP response body as a string.",
+                        "body()",
+                    ),
+                    "header" => (
+                        "header(name r String) Option<String>",
+                        "Looks up a response header by name.",
+                        "header($1)",
+                    ),
+                    _ => (name, "", name),
+                },
+                _ => (name, "", name),
+            }
+        }
+        other if other.numeric() => {
+            let t = other.korr();
+            let (detail, doc, snip) = match name {
+                "abs" => (format!("abs() {t}"), "Returns the absolute value.", "abs()"),
+                "min" => (
+                    format!("min(other r {t}) {t}"),
+                    "Returns the minimum of self and other.",
+                    "min($1)",
+                ),
+                "max" => (
+                    format!("max(other r {t}) {t}"),
+                    "Returns the maximum of self and other.",
+                    "max($1)",
+                ),
+                "pow" => (
+                    format!("pow(exp r int) {t}"),
+                    "Raises self to the power exp.",
+                    "pow($1)",
+                ),
+                "sqrt" => ("sqrt() float".into(), "Returns the square root.", "sqrt()"),
+                "floor" => (
+                    "floor() float".into(),
+                    "Returns the largest integer <= self.",
+                    "floor()",
+                ),
+                "ceil" => (
+                    "ceil() float".into(),
+                    "Returns the smallest integer >= self.",
+                    "ceil()",
+                ),
+                "round" => (
+                    "round() float".into(),
+                    "Rounds to the nearest integer.",
+                    "round()",
+                ),
+                _ => (name.to_string(), "", name),
+            };
+            return (detail, doc.to_string(), Some(snip.to_string()));
+        }
+        _ => (name, "", name),
+    };
+    (sig.to_string(), doc.to_string(), Some(snip.to_string()))
+}
+
+fn builtin_info(name: &str) -> (String, String, Option<&'static str>) {
+    let (sig, doc, snip) = match name {
+        "print" => ("fn print(values...)", "Prints values to stdout without a trailing newline.", Some("print($1)")),
+        "println" => ("fn println(values...)", "Prints values to stdout followed by a newline.", Some("println($1)")),
+        "eprintln" => ("fn eprintln(values...)", "Prints values to stderr followed by a newline.", Some("eprintln($1)")),
+        "assert" => ("fn assert(cond r bool)", "Panics if condition cond evaluates to false.", Some("assert($1)")),
+        "assert_eq" => ("fn assert_eq(left r T, right r T)", "Panics if left != right.", Some("assert_eq($1, $2)")),
+        "arg" => ("fn arg(i r int) String!String", "Returns the i-th CLI argument or an error.", Some("arg($1)")),
+        "args" => ("fn args() Vec<String>", "Returns all command-line arguments.", Some("args()")),
+        "env" => ("fn env(key r String) Option<String>", "Reads an environment variable.", Some("env($1)")),
+        "read_string" => ("fn read_string(path r String) String!Error", "Reads an entire file as a UTF-8 string.", Some("read_string($1)")),
+        "write_string" => ("fn write_string(path r String, text r String) int!Error", "Writes a UTF-8 string to a file.", Some("write_string($1, $2)")),
+        "read_bytes" => ("fn read_bytes(path r String) Vec<byte>!Error", "Reads an entire file as raw bytes.", Some("read_bytes($1)")),
+        "write_bytes" => ("fn write_bytes(path r String, bytes r Vec<byte>) int!Error", "Writes raw bytes to a file.", Some("write_bytes($1, $2)")),
+        "read_line" => ("fn read_line() String!Error", "Reads one line from stdin.", Some("read_line()")),
+        "exists" => ("fn exists(path r String) bool", "Returns true if a path exists on disk.", Some("exists($1)")),
+        "list_dir" => ("fn list_dir(path r String) Vec<String>!Error", "Lists entry names in a directory.", Some("list_dir($1)")),
+        "mkdir" => ("fn mkdir(path r String) int!Error", "Creates a directory and missing parents.", Some("mkdir($1)")),
+        "remove_file" => ("fn remove_file(path r String) int!Error", "Deletes a file from disk.", Some("remove_file($1)")),
+        "cwd" => ("fn cwd() String!Error", "Returns the current working directory.", Some("cwd()")),
+        "time_ms" => ("fn time_ms() long", "Returns current Unix epoch time in milliseconds.", Some("time_ms()")),
+        "sleep_ms" => ("fn sleep_ms(ms r int)", "Sleeps the current thread for ms milliseconds.", Some("sleep_ms($1)")),
+        "exec" => ("fn exec(cmd r String, args r Vec<String>) String!Error", "Executes a subprocess and captures stdout.", Some("exec($1, $2)")),
+        "to_string" => ("fn to_string(value) String", "Converts a scalar or String value to String.", Some("to_string($1)")),
+        "words" => ("fn words(text r String) Vec<String>", "Splits text on whitespace into words.", Some("words($1)")),
+        "keys" => ("fn keys(map r HashMap<String, int>) Vec<String>", "Returns the keys of a map.", Some("keys($1)")),
+        "bit_and" => ("fn bit_and(a r T, b r T) T", "Computes bitwise AND of two integers.", Some("bit_and($1, $2)")),
+        "bit_or" => ("fn bit_or(a r T, b r T) T", "Computes bitwise OR of two integers.", Some("bit_or($1, $2)")),
+        "bit_not" => ("fn bit_not(a r T) T", "Computes bitwise NOT of an integer.", Some("bit_not($1)")),
+        "json_parse" => ("fn json_parse(text r String) Json!Error", "Parses a JSON string into a Json value.", Some("json_parse($1)")),
+        "json_stringify" => ("fn json_stringify(value r Json) String", "Serializes a Json value to a JSON string.", Some("json_stringify($1)")),
+        "spawn" => ("fn spawn(f fn() T) Handle<T>", "Spawns a thread executing closure f.", Some("spawn($1)")),
+        "channel" => ("fn channel() (Sender<T>, Receiver<T>)", "Creates an MPSC channel pair.", Some("channel()")),
+        "tcp_listen" => ("fn tcp_listen(addr r String) TcpListener!Error", "Binds a TCP listener to addr.", Some("tcp_listen($1)")),
+        "tcp_connect" => ("fn tcp_connect(addr r String) TcpStream!Error", "Connects a TCP stream to addr.", Some("tcp_connect($1)")),
+        "http_get" => ("fn http_get(url r String) String!Error", "Performs an HTTP GET request and returns body.", Some("http_get($1)")),
+        "http_post" => ("fn http_post(url r String, body r String) String!Error", "Performs an HTTP POST request and returns body.", Some("http_post($1, $2)")),
+        "http_request" => ("fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error", "Performs an HTTP request returning status, headers, and body.", Some("http_request($1, $2, $3, $4)")),
+        "path_join" => ("fn path_join(a r String, b r String) String", "Joins two path segments.", Some("path_join($1, $2)")),
+        "path_parent" => ("fn path_parent(p r String) String", "Returns the parent directory of path p.", Some("path_parent($1)")),
+        "path_basename" => ("fn path_basename(p r String) String", "Returns the final component of path p.", Some("path_basename($1)")),
+        "path_ext" => ("fn path_ext(p r String) String", "Returns the file extension of path p.", Some("path_ext($1)")),
+        "copy_file" => ("fn copy_file(src r String, dst r String) int!Error", "Copies file src to dst.", Some("copy_file($1, $2)")),
+        "rename_file" => ("fn rename_file(src r String, dst r String) int!Error", "Renames or moves src to dst.", Some("rename_file($1, $2)")),
+        "env_set" => ("fn env_set(k r String, v r String)", "Sets environment variable k to v.", Some("env_set($1, $2)")),
+        "sha256" => ("fn sha256(s r String) String", "Computes the hex-encoded SHA-256 digest of s.", Some("sha256($1)")),
+        "hex_encode" => ("fn hex_encode(bs r Vec<byte>) String", "Encodes bytes as lowercase hexadecimal.", Some("hex_encode($1)")),
+        "base64_encode" => ("fn base64_encode(s r String) String", "Encodes a string in Base64.", Some("base64_encode($1)")),
+        "base64_decode" => ("fn base64_decode(s r String) String!Error", "Decodes a Base64 string.", Some("base64_decode($1)")),
+        "rand_int" => ("fn rand_int(min r int, max r int) int", "Returns a random integer in [min, max].", Some("rand_int($1, $2)")),
+        "now_iso" => ("fn now_iso() String", "Returns the current UTC timestamp in ISO-8601 format.", Some("now_iso()")),
+        "glob_match" => ("fn glob_match(pat r String, text r String) bool", "Matches text against a glob pattern.", Some("glob_match($1, $2)")),
+        "regex_find" => ("fn regex_find(pat r String, text r String) Option<String>", "Finds the first regex match in text.", Some("regex_find($1, $2)")),
+        "size_of" => ("fn size_of<T>() int", "Returns the byte size of type T.", Some("size_of<$1>()")),
+        "ptr_read" => ("fn ptr_read(ptr r *const T) T", "Unsafe: reads a value from a raw pointer.", Some("ptr_read($1)")),
+        "ptr_write" => ("fn ptr_write(ptr r *mut T, val own T)", "Unsafe: writes a value through a mutable raw pointer.", Some("ptr_write($1, $2)")),
+        "exit" => ("fn exit(code r int)", "Terminates the process with exit code.", Some("exit($1)")),
+        _ => {
+            let sig = builtin_hover(name);
+            return (
+                if sig.is_empty() {
+                    name.to_string()
+                } else {
+                    sig.to_string()
+                },
+                String::new(),
+                None,
+            );
+        }
+    };
+    (sig.to_string(), doc.to_string(), snip)
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **Pylance-grade autocompletion**: Ranked completions (`sortText`), inline parameter snippets (`insertTextFormat: 2`), documentation tooltips, complete `.` method coverage across all stdlib types (`String`, `Vec`, `HashMap`, `HashSet`, `Option`, `Result`, `Json`, `TcpListener`, `TcpStream`, `HttpResponse`, `Sender`, `Receiver`, `Handle`, `Iter`, numerics, fixed arrays), `impl`/`trait` methods, `::` constructors/variants/module items, and full prelude builtins.
+- **Live lint warnings & quick fixes**: `W_UNUSED_VAR` (`Prefix with _`), `W_UNUSED_MUT` (`Remove mut`), `W_UNREACHABLE`, `W_REDUNDANT_BOOL` (`Simplify boolean comparison`), and `W_UNUSED_IMPORT` surfaced as LSP warnings (`severity: 2`).
+- **Debugger (DAP) support**: Added `Korr: Debug` (`korr.debug`) editor title action and `"korr"` launch configuration provider building DWARF debug binaries via `korr build` and launching with CodeLLDB or C/C++.
+- **Syntax grammar**: Added `dyn`, `static`, `HttpResponse`, `r"..."` raw strings, `"""..."""` multi-line strings, and `@repr(C)` support.
+
 ## 0.1.3
 
 - Add extension icon (`icon.png`), dark gallery banner, Marketplace metadata, README, and license.
