@@ -1621,6 +1621,7 @@ fn rustc_json(stdout: &str, src: &Path) -> String {
         let (Some(file), Some(line_no)) =
             (json_str(line, "file_name"), json_num(line, "line_start"))
         else {
+            let msg = json_str(line, "rendered").unwrap_or(msg);
             if n > 0 {
                 body.push(',');
             }
@@ -1709,8 +1710,21 @@ fn json_str(line: &str, key: &str) -> Option<String> {
     let mut chars = rest.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if let Some(n) = chars.next() {
-                out.push(n);
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
             }
         } else if c == '"' {
             break;
@@ -1730,7 +1744,19 @@ fn json_num(line: &str, key: &str) -> Option<u32> {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn cargo_cmd(sub: &str, manifest: &Path, target_dir: &Path) -> Command {
@@ -1770,9 +1796,15 @@ fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     }
     let name = dir_pkg_name(dir);
     let key = if src.is_file() { src } else { dir };
-    let pkg = format!("{}_{:08x}", sanitize_pkg(&name), path_hash(key, None));
+    let prefix: String = sanitize_pkg(&name)
+        .chars()
+        .take(STANDALONE_PACKAGE_PREFIX_LEN)
+        .collect();
+    let pkg = format!("{prefix}_{:08x}", path_hash(key, None));
     (cache_root().join(&pkg), pkg)
 }
+
+const STANDALONE_PACKAGE_PREFIX_LEN: usize = 24;
 
 fn cache_root() -> PathBuf {
     match env::var("XDG_CACHE_HOME") {
@@ -3616,6 +3648,38 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         assert_eq!(
             rustc_json(cargo_out, Path::new(".")),
             "{\"errors\":[{\"code\":\"E_RUST\",\"message\":\"linker unavailable\"}]}"
+        );
+    }
+
+    #[test]
+    fn rustc_json_uses_rendered_text_for_spanless_errors() {
+        let cargo_out = concat!(
+            "{\"reason\":\"compiler-message\",\"message\":{\"rendered\":\"error: linking failed\\n  = note: LNK1104\\n\",",
+            "\"level\":\"error\",\"message\":\"linking failed\",\"children\":[{\"message\":\"link.exe command\"}],\"spans\":[]}}\n"
+        );
+        assert_eq!(
+            rustc_json(cargo_out, Path::new(".")),
+            "{\"errors\":[{\"code\":\"E_RUST\",\"message\":\"error: linking failed\\n  = note: LNK1104\\n\"}]}"
+        );
+    }
+
+    #[test]
+    fn standalone_cache_package_names_are_bounded_and_path_specific() {
+        let dir_a = PathBuf::from(format!("a{}", "a".repeat(200)));
+        let dir_b = PathBuf::from(format!("a{}", "b".repeat(200)));
+        let (cache_a, name_a) = crate_layout(&dir_a, &dir_a.join("main.kr"));
+        let (cache_b, name_b) = crate_layout(&dir_b, &dir_b.join("main.kr"));
+
+        assert_eq!(name_a.len(), 33);
+        assert_eq!(name_b.len(), 33);
+        assert_ne!(name_a, name_b);
+        assert_eq!(
+            cache_a.file_name().and_then(|n| n.to_str()),
+            Some(name_a.as_str())
+        );
+        assert_eq!(
+            cache_b.file_name().and_then(|n| n.to_str()),
+            Some(name_b.as_str())
         );
     }
 }
