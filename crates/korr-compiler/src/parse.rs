@@ -616,6 +616,22 @@ impl P {
             let span = self.span();
             self.bump();
             let mut xs = vec![self.parse_type()];
+            if matches!(self.kind(), Kind::Pipe) {
+                while matches!(self.kind(), Kind::Pipe) && self.errors.is_empty() {
+                    self.bump();
+                    xs.push(self.parse_type());
+                }
+                if matches!(self.kind(), Kind::RParen) {
+                    self.bump();
+                } else {
+                    self.err_here("expected )");
+                }
+                self.pop_nest();
+                return Type {
+                    span,
+                    kind: TypeKind::Union(xs),
+                };
+            }
             while matches!(self.kind(), Kind::Comma) && self.errors.is_empty() {
                 self.bump();
                 if matches!(self.kind(), Kind::RParen) {
@@ -1025,6 +1041,7 @@ impl P {
                 }
             }
             Kind::KwWhile => self.parse_while(span),
+            Kind::KwSelect => self.parse_select(span),
             Kind::KwLoop => {
                 self.bump();
                 self.expect_nl();
@@ -1259,6 +1276,87 @@ impl P {
         Stmt {
             span,
             kind: StmtKind::If { cond, then, els },
+        }
+    }
+
+    fn parse_select(&mut self, span: Span) -> Stmt {
+        if !self.push_nest() {
+            return Stmt {
+                span,
+                kind: StmtKind::Select { arms: vec![] },
+            };
+        }
+        self.bump();
+        self.expect_nl();
+        self.expect_indent();
+        let mut arms = Vec::new();
+        while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
+            let aspan = self.span();
+            let kind = if matches!(self.kind(), Kind::Ident(s) if s == "timeout")
+                && matches!(self.next_kind(), Kind::LParen)
+            {
+                self.bump();
+                self.bump();
+                let ms = self.parse_expr();
+                if matches!(self.kind(), Kind::RParen) {
+                    self.bump();
+                } else {
+                    self.err_here("expected )");
+                }
+                SelectArmKind::Timeout(ms)
+            } else {
+                let at = self.span();
+                let ident = self.expect_ident("expected channel binding or timeout");
+                if matches!(self.kind(), Kind::Eq) {
+                    self.bump();
+                } else {
+                    self.err_here("expected =");
+                }
+                let recv_expr = self.parse_expr();
+                let channel = match recv_expr.kind {
+                    ExprKind::Call { callee, args, .. }
+                        if args.is_empty()
+                            && matches!(&callee.kind, ExprKind::Field { name, .. } if name == "recv") =>
+                    {
+                        match callee.kind {
+                            ExprKind::Field { expr, .. } => *expr,
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {
+                        self.err_here("expected <channel>.recv()");
+                        recv_expr
+                    }
+                };
+                SelectArmKind::Recv { ident, at, channel }
+            };
+            if matches!(self.kind(), Kind::FatArrow) {
+                self.bump();
+            } else {
+                self.err_here("expected =>");
+            }
+            let body = self.parse_select_body();
+            arms.push(SelectArm {
+                span: aspan,
+                kind,
+                body,
+            });
+        }
+        self.expect_dedent();
+        self.pop_nest();
+        Stmt {
+            span,
+            kind: StmtKind::Select { arms },
+        }
+    }
+
+    fn parse_select_body(&mut self) -> Block {
+        if matches!(self.kind(), Kind::Newline) && matches!(self.next_kind(), Kind::Indent) {
+            self.bump();
+            self.parse_block()
+        } else {
+            let st = self.parse_stmt();
+            Block { stmts: vec![st] }
         }
     }
 
@@ -2311,6 +2409,15 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
         StmtKind::Assign { place, expr, .. } => {
             renumber_expr(place, ids);
             renumber_expr(expr, ids);
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &mut arm.kind {
+                    SelectArmKind::Recv { channel, .. } => renumber_expr(channel, ids),
+                    SelectArmKind::Timeout(ms) => renumber_expr(ms, ids),
+                }
+                renumber_block(&mut arm.body, ids);
+            }
         }
         StmtKind::Break | StmtKind::Continue => {}
     }

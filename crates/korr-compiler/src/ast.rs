@@ -86,6 +86,7 @@ pub struct Type {
 pub enum TypeKind {
     Path(Path, Vec<Type>),
     Bang(Box<Type>, Box<Type>),
+    Union(Vec<Type>),
     Tuple(Vec<Type>),
     Array(Box<Type>, usize),
     Fn { params: Vec<Type>, ret: Box<Type> },
@@ -239,7 +240,27 @@ pub enum StmtKind {
         op: AssignOp,
         expr: Expr,
     },
+    Select {
+        arms: Vec<SelectArm>,
+    },
     Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectArm {
+    pub span: Span,
+    pub kind: SelectArmKind,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug)]
+pub enum SelectArmKind {
+    Recv {
+        ident: String,
+        at: Span,
+        channel: Expr,
+    },
+    Timeout(Expr),
 }
 
 #[derive(Clone, Debug)]

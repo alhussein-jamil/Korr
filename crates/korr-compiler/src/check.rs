@@ -26,6 +26,7 @@ pub(crate) enum Ty {
         args: Vec<Ty>,
     },
     Result(Box<Ty>, Box<Ty>),
+    Union(Vec<Ty>),
     Param(String),
     Tuple(Vec<Ty>),
     Iter(Box<Ty>),
@@ -66,6 +67,7 @@ impl Ty {
                 }
             }
             Ty::Result(o, e) => format!("Result<{}, {}>", o.korr(), e.korr()),
+            Ty::Union(ms) => ms.iter().map(Ty::korr).collect::<Vec<_>>().join(" | "),
             Ty::Param(n) => n.clone(),
             Ty::Tuple(xs) => {
                 let inner = xs.iter().map(Ty::korr).collect::<Vec<_>>().join(", ");
@@ -122,6 +124,7 @@ impl Ty {
                 }
             }
             Ty::Result(o, e) => format!("Result<{}, {}>", o.rust(), e.rust()),
+            Ty::Union(ms) => union_rust_name(ms),
             Ty::Param(n) => n.clone(),
             Ty::Tuple(xs) => {
                 let inner = xs.iter().map(Ty::rust).collect::<Vec<_>>().join(", ");
@@ -149,6 +152,96 @@ impl Ty {
     }
 }
 
+pub(crate) fn union_variant_name(ty: &Ty) -> String {
+    match ty {
+        Ty::Named { path, args } if args.is_empty() => {
+            path.last().cloned().unwrap_or_else(|| "Unknown".into())
+        }
+        Ty::String => "String".into(),
+        Ty::Int => "Int".into(),
+        Ty::Long => "Long".into(),
+        Ty::Uint => "Uint".into(),
+        Ty::Ulong => "Ulong".into(),
+        Ty::Float => "Float".into(),
+        Ty::Bool => "Bool".into(),
+        Ty::Byte => "Byte".into(),
+        _ => ty
+            .korr()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_string(),
+    }
+}
+
+pub(crate) fn union_rust_name(members: &[Ty]) -> String {
+    let parts: Vec<String> = members.iter().map(union_variant_name).collect();
+    format!("KorrUnion_{}", parts.join("_"))
+}
+
+pub(crate) fn canonical_union(members: Vec<Ty>) -> Ty {
+    let mut flat = Vec::new();
+    for m in members {
+        match m {
+            Ty::Union(inner) => flat.extend(inner),
+            other => flat.push(other),
+        }
+    }
+    flat.sort_by_key(|t| t.korr());
+    let mut dedup: Vec<Ty> = Vec::new();
+    for m in flat {
+        if !dedup.contains(&m) {
+            dedup.push(m);
+        }
+    }
+    if dedup.len() == 1 {
+        dedup.pop().unwrap()
+    } else {
+        Ty::Union(dedup)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UnionLift {
+    Member {
+        enum_name: String,
+        variant: String,
+    },
+    SubUnion {
+        from_enum: String,
+        to_enum: String,
+        variants: Vec<String>,
+    },
+}
+
+fn union_lift(from: &Ty, members: &[Ty]) -> Option<UnionLift> {
+    let to_enum = union_rust_name(members);
+    if let Ty::Union(sub) = from {
+        if sub.iter().all(|m| members.contains(m)) {
+            return Some(UnionLift::SubUnion {
+                from_enum: union_rust_name(sub),
+                to_enum,
+                variants: sub.iter().map(union_variant_name).collect(),
+            });
+        }
+        return None;
+    }
+    if members.contains(from) {
+        return Some(UnionLift::Member {
+            enum_name: to_enum,
+            variant: union_variant_name(from),
+        });
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ParamInfo {
     pub name: String,
@@ -167,6 +260,8 @@ pub(crate) struct FuncInfo {
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
     pub abi: Option<String>,
+    pub extern_paths: Vec<Vec<String>>,
+    pub is_trait: bool,
     pub test: bool,
     pub is_pub: bool,
     pub body: Option<Block>,
@@ -299,7 +394,10 @@ pub(crate) struct Checked {
     pub resolved_calls: HashMap<u32, Vec<Expr>>,
     pub trait_calls: HashMap<u32, FuncInfo>,
     pub try_coerce: std::collections::HashSet<u32>,
+    pub try_union_lift: HashMap<u32, UnionLift>,
+    pub err_union_wrap: HashMap<u32, UnionLift>,
     pub debug_types: std::collections::HashSet<Vec<String>>,
+    pub union_types: std::collections::HashSet<Vec<String>>,
     pub index: Index,
     pub facts: Vec<Fact>,
 }
@@ -320,7 +418,10 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             resolved_calls: HashMap::new(),
             trait_calls: HashMap::new(),
             try_coerce: std::collections::HashSet::new(),
+            try_union_lift: HashMap::new(),
+            err_union_wrap: HashMap::new(),
             debug_types: std::collections::HashSet::new(),
+            union_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
                 structs: vec![],
@@ -351,7 +452,10 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             resolved_calls: HashMap::new(),
             trait_calls: HashMap::new(),
             try_coerce: std::collections::HashSet::new(),
+            try_union_lift: HashMap::new(),
+            err_union_wrap: HashMap::new(),
             debug_types: std::collections::HashSet::new(),
+            union_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
                 structs: vec![],
@@ -402,7 +506,10 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_calls: HashMap::new(),
         trait_calls: HashMap::new(),
         try_coerce: std::collections::HashSet::new(),
+        try_union_lift: HashMap::new(),
+        err_union_wrap: HashMap::new(),
         debug_types: std::collections::HashSet::new(),
+        union_types: std::collections::HashSet::new(),
         scopes: vec![HashMap::new()],
         loans_r: vec![],
         loans_w: vec![],
@@ -423,6 +530,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     ck.check_defaults(&program.items, &[]);
     ck.record_import_const_fns(&program.items);
     ck.check_items(&program.items, &[]);
+    ck.collect_union_member_types();
     let Ck {
         errors,
         exprs,
@@ -435,7 +543,10 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_calls,
         trait_calls,
         try_coerce,
+        try_union_lift,
+        err_union_wrap,
         debug_types,
+        union_types,
         facts,
         ..
     } = ck;
@@ -452,7 +563,10 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_calls,
         trait_calls,
         try_coerce,
+        try_union_lift,
+        err_union_wrap,
         debug_types,
+        union_types,
         index,
         facts,
     }
@@ -576,7 +690,12 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                 let fns = tr
                     .fns
                     .iter()
-                    .map(|f| build_func_info(f, &path, None, Some(&Ty::Param("Self".into()))))
+                    .map(|f| {
+                        let mut info =
+                            build_func_info(f, &path, None, Some(&Ty::Param("Self".into())));
+                        info.is_trait = true;
+                        info
+                    })
                     .collect();
                 index.traits.push(TraitInfo { path, fns });
             }
@@ -589,7 +708,11 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     let fns = im
                         .fns
                         .iter()
-                        .map(|f| build_func_info(f, &p, None, Some(&ty)))
+                        .map(|f| {
+                            let mut info = build_func_info(f, &p, None, Some(&ty));
+                            info.is_trait = true;
+                            info
+                        })
                         .collect();
                     index.impl_traits.push(ImplTraitInfo {
                         trait_name: trait_name.clone(),
@@ -598,7 +721,7 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     });
                 }
                 for f in &im.fns {
-                    index_fn(f, &p, None, index);
+                    index_fn_with_trait(f, &p, None, im.trait_name.is_some(), index);
                 }
             }
             Item::Extern(ex) => {
@@ -646,6 +769,8 @@ fn build_func_info(
     abi: Option<String>,
     self_override: Option<&Ty>,
 ) -> FuncInfo {
+    let extern_paths = extern_rust_paths(&f.name, abi.as_deref());
+    let abi = abi.map(indexed_abi);
     let visible = if abi.as_deref() == Some("Rust") {
         last_path_seg(&f.name)
     } else {
@@ -685,6 +810,8 @@ fn build_func_info(
         params,
         ret,
         abi,
+        extern_paths,
+        is_trait: false,
         test: f.test,
         is_pub: f.is_pub,
         body: f.body.clone(),
@@ -693,9 +820,19 @@ fn build_func_info(
 }
 
 fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Index) {
-    // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment.
-    let abi = abi.map(indexed_abi);
-    let info = build_func_info(f, prefix, abi, None);
+    index_fn_with_trait(f, prefix, abi, false, index);
+}
+
+fn index_fn_with_trait(
+    f: &FnItem,
+    prefix: &[String],
+    abi: Option<String>,
+    is_trait: bool,
+    index: &mut Index,
+) {
+    // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment or extern_paths.
+    let mut info = build_func_info(f, prefix, abi, None);
+    info.is_trait = is_trait;
     let id = index.funcs.len();
     index.funcs.push(info);
     let sc = scope_mut(&mut index.root, prefix);
@@ -703,6 +840,30 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
     if f.is_pub {
         sc.has_pub = true;
     }
+}
+
+fn extern_rust_paths(name: &str, raw_abi: Option<&str>) -> Vec<Vec<String>> {
+    let Some(abi) = raw_abi else {
+        return vec![];
+    };
+    if abi != "Rust" && !abi.starts_with("Rust\n") {
+        return vec![];
+    }
+    let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+    let mut paths = Vec::new();
+    if segs.len() >= 2 {
+        paths.push(segs.clone());
+    }
+    if let Some(crate_prefix) = abi.strip_prefix("Rust\n") {
+        if !crate_prefix.is_empty() {
+            let mut full: Vec<String> = crate_prefix.split("::").map(str::to_string).collect();
+            full.extend(segs);
+            if full.len() >= 2 && !paths.contains(&full) {
+                paths.push(full);
+            }
+        }
+    }
+    paths
 }
 
 fn ty_impl_key(ty: &Ty) -> String {
@@ -1166,6 +1327,7 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "tcp_listen" => "fn tcp_listen(addr r String) TcpListener!Error",
         "tcp_connect" => "fn tcp_connect(addr r String) TcpStream!Error",
         "http_get" => "fn http_get(url r String) String!Error",
+        "http_post" => "fn http_post(url r String, body r String) String!Error",
         "try_recv" => "try_recv() Option<T>",
         "recv_timeout" => "recv_timeout(ms r int) Option<T>",
         "accept" => "accept() TcpStream!Error",
@@ -1219,6 +1381,7 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
             Box::new(ty_of(ok, generics)),
             Box::new(ty_of(err, generics)),
         ),
+        TypeKind::Union(xs) => canonical_union(xs.iter().map(|t| ty_of(t, generics)).collect()),
         TypeKind::Fn { params, ret } => Ty::Fn {
             params: params.iter().map(|t| ty_of(t, generics)).collect(),
             ret: Box::new(ty_of(ret, generics)),
@@ -1362,6 +1525,12 @@ fn lookup_any(
     if let Some(child) = here.children.get(&path[0]) {
         return lookup_in_child(index, child, &path[1..], path);
     }
+    if let Some(id) = here.funcs.iter().copied().find(|id| {
+        index.funcs[*id].abi.as_deref() == Some("Rust")
+            && index.funcs[*id].extern_paths.iter().any(|ep| ep == path)
+    }) {
+        return Some(Found::Fn(id));
+    }
     if !mod_path.is_empty() {
         return lookup_any(index, scope, &mod_path[..mod_path.len() - 1], path);
     }
@@ -1422,11 +1591,22 @@ fn lookup_in_child(
         }
         return None;
     }
-    let child = scope.children.get(&path[0])?;
-    if scope.has_pub && !child.is_pub {
-        return Some(Found::Private(full_path.join("::")));
+    if let Some(child) = scope.children.get(&path[0]) {
+        if scope.has_pub && !child.is_pub {
+            return Some(Found::Private(full_path.join("::")));
+        }
+        return lookup_in_child(index, child, &path[1..], full_path);
     }
-    lookup_in_child(index, child, &path[1..], full_path)
+    if let Some(id) = scope.funcs.iter().copied().find(|id| {
+        index.funcs[*id].abi.as_deref() == Some("Rust")
+            && index.funcs[*id].extern_paths.iter().any(|ep| ep == path)
+    }) {
+        if scope.has_pub && !index.funcs[id].is_pub {
+            return Some(Found::Private(full_path.join("::")));
+        }
+        return Some(Found::Fn(id));
+    }
+    None
 }
 
 impl Index {
@@ -1506,6 +1686,7 @@ impl Index {
             | Ty::Fn { .. }
             | Ty::Infer => false,
             Ty::Result(a, b) => self.is_copy_seen(a, seen) && self.is_copy_seen(b, seen),
+            Ty::Union(ms) => ms.iter().all(|t| self.is_copy_seen(t, seen)),
             Ty::Tuple(xs) => xs.iter().all(|t| self.is_copy_seen(t, seen)),
             Ty::Array(t, _) => self.is_copy_seen(t, seen),
             Ty::Named { path, args } => {
@@ -1565,6 +1746,13 @@ fn ty_inline_recursive(
             }
             ty_inline_recursive(index, a, structs, tys, depth + 1)
                 || ty_inline_recursive(index, b, structs, tys, depth + 1)
+        }
+        Ty::Union(ms) => {
+            if depth >= MAX_TYPE_DEPTH {
+                return true;
+            }
+            ms.iter()
+                .any(|t| ty_inline_recursive(index, t, structs, tys, depth + 1))
         }
         Ty::Tuple(xs) => {
             if depth >= MAX_TYPE_DEPTH {
@@ -1662,6 +1850,7 @@ fn fix_ty(ty: Ty, canon: &dyn Fn(Vec<String>) -> Vec<String>) -> Ty {
             ret: Box::new(fix_ty(*ret, canon)),
         },
         Ty::Result(a, b) => Ty::Result(Box::new(fix_ty(*a, canon)), Box::new(fix_ty(*b, canon))),
+        Ty::Union(ms) => canonical_union(ms.into_iter().map(|t| fix_ty(t, canon)).collect()),
         Ty::Named { path, args } => Ty::Named {
             path: canon(path),
             args: args.into_iter().map(|t| fix_ty(t, canon)).collect(),
@@ -1690,6 +1879,7 @@ pub(crate) fn apply(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
             ret: Box::new(apply(ret, map)),
         },
         Ty::Result(a, b) => Ty::Result(Box::new(apply(a, map)), Box::new(apply(b, map))),
+        Ty::Union(ms) => canonical_union(ms.iter().map(|t| apply(t, map)).collect()),
         Ty::Named { path, args } => Ty::Named {
             path: path.clone(),
             args: args.iter().map(|t| apply(t, map)).collect(),
@@ -1731,7 +1921,10 @@ struct Ck<'a> {
     resolved_calls: HashMap<u32, Vec<Expr>>,
     trait_calls: HashMap<u32, FuncInfo>,
     try_coerce: std::collections::HashSet<u32>,
+    try_union_lift: HashMap<u32, UnionLift>,
+    err_union_wrap: HashMap<u32, UnionLift>,
     debug_types: std::collections::HashSet<Vec<String>>,
+    union_types: std::collections::HashSet<Vec<String>>,
     scopes: Vec<HashMap<String, Local>>,
     loans_r: Vec<String>,
     loans_w: Vec<String>,
@@ -1810,6 +2003,48 @@ pub(crate) fn is_const_primitive(ty: &Ty) -> bool {
         ty,
         Ty::Bool | Ty::Byte | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float
     )
+}
+
+fn mark_ty_set(index: &Index, ty: &Ty, set: &mut std::collections::HashSet<Vec<String>>) {
+    match ty {
+        Ty::Named { path, args } => {
+            let canon_path = index
+                .structs
+                .iter()
+                .map(|s| &s.path)
+                .chain(index.enums.iter().map(|e| &e.path))
+                .find(|p| *p == path || p.last() == path.last())
+                .cloned()
+                .unwrap_or_else(|| path.clone());
+            if set.insert(canon_path.clone()) {
+                if let Some(st) = index.structs.iter().find(|s| s.path == canon_path) {
+                    for (_, ft) in &st.fields {
+                        mark_ty_set(index, ft, set);
+                    }
+                } else if let Some(en) = index.enums.iter().find(|e| e.path == canon_path) {
+                    for (_, ts) in &en.variants {
+                        for vt in ts {
+                            mark_ty_set(index, vt, set);
+                        }
+                    }
+                }
+            }
+            for a in args {
+                mark_ty_set(index, a, set);
+            }
+        }
+        Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => mark_ty_set(index, t, set),
+        Ty::Result(a, b) => {
+            mark_ty_set(index, a, set);
+            mark_ty_set(index, b, set);
+        }
+        Ty::Union(ms) | Ty::Tuple(ms) => {
+            for m in ms {
+                mark_ty_set(index, m, set);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Ck<'_> {
@@ -2451,6 +2686,43 @@ impl Ck<'_> {
                 }
                 Ty::Unit
             }
+            StmtKind::Select { arms } => {
+                let before = self.moved_set();
+                let mut union: Vec<(usize, String)> = Vec::new();
+                for arm in arms {
+                    self.mark(arm.span);
+                    self.set_moved(&before);
+                    self.loans_r.clear();
+                    self.loans_w.clear();
+                    self.push_scope();
+                    match &arm.kind {
+                        SelectArmKind::Recv { ident, at, channel } => {
+                            let ch_ty = self.check_expr(channel, None, Need::R);
+                            let elem_ty = match named_arg(&ch_ty, "Receiver") {
+                                Some(t) => t,
+                                None => {
+                                    self.err(
+                                        channel.span,
+                                        "E_TYPE",
+                                        format!("expected Receiver, found {}", ch_ty.korr()),
+                                    );
+                                    Ty::Unit
+                                }
+                            };
+                            self.bind_local(ident, elem_ty, Mode::Own, false, *at);
+                        }
+                        SelectArmKind::Timeout(ms) => {
+                            let t = self.check_expr(ms, Some(&Ty::Int), Need::Read);
+                            self.unify(&Ty::Int, &t, ms.span, "timeout");
+                        }
+                    }
+                    self.check_block(&arm.body, &Ty::Unit);
+                    self.pop_scope();
+                    union.extend(self.moved_set());
+                }
+                self.set_moved(&union);
+                Ty::Unit
+            }
             StmtKind::Expr(e) => self.check_expr(e, Some(expected), Need::Own),
         }
     }
@@ -2622,6 +2894,25 @@ impl Ck<'_> {
                             Ty::Result(_, want) if **want == Ty::String => {
                                 self.try_coerce.insert(e.id);
                                 self.mark_debug_ty(&err);
+                            }
+                            Ty::Result(_, want) => {
+                                if let Ty::Union(members) = want.as_ref() {
+                                    if let Some(lift) = union_lift(&err, members) {
+                                        self.try_union_lift.insert(e.id, lift);
+                                    } else {
+                                        self.err(
+                                            e.span,
+                                            "E_TYPE",
+                                            format!("? in function returning {}", self.ret.korr()),
+                                        );
+                                    }
+                                } else {
+                                    self.err(
+                                        e.span,
+                                        "E_TYPE",
+                                        format!("? in function returning {}", self.ret.korr()),
+                                    );
+                                }
                             }
                             _ => self.err(
                                 e.span,
@@ -3014,8 +3305,8 @@ impl Ck<'_> {
                 if args.len() != 2 {
                     self.err(span, "E_TYPE", "assert_eq takes two arguments".into());
                 } else {
-                    let left = self.check_expr(&args[0], None, Need::Read);
-                    let right = self.check_expr(&args[1], Some(&left), Need::Read);
+                    let left = self.check_expr(&args[0], None, Need::R);
+                    let right = self.check_expr(&args[1], Some(&left), Need::R);
                     self.unify(&left, &right, args[1].span, "assert_eq");
                 }
                 self.exprs.insert(callee.id, Ty::Unit);
@@ -3065,6 +3356,7 @@ impl Ck<'_> {
                         | "tcp_listen"
                         | "tcp_connect"
                         | "http_get"
+                        | "http_post"
                 )
             {
                 self.reject_named_args(arg_names, span);
@@ -3086,7 +3378,7 @@ impl Ck<'_> {
             }
             if path.segs.len() == 1 {
                 let name = &path.segs[0].name;
-                if let Some(ty) = self.ctor(None, name, args, expected, span) {
+                if let Some(ty) = self.ctor(None, name, args, expected, span, call_id) {
                     self.reject_named_args(arg_names, span);
                     self.exprs.insert(callee.id, ty.clone());
                     return ty;
@@ -3126,6 +3418,7 @@ impl Ck<'_> {
                         args,
                         expected,
                         span,
+                        call_id,
                     ) {
                         self.reject_named_args(arg_names, span);
                         self.exprs.insert(callee.id, ty.clone());
@@ -3289,6 +3582,7 @@ impl Ck<'_> {
                     "tcp_listen",
                     "tcp_connect",
                     "http_get",
+                    "http_post",
                 ];
                 let user_fns = self
                     .index
@@ -3559,6 +3853,7 @@ impl Ck<'_> {
         args: &[Expr],
         expected: Option<&Ty>,
         span: Span,
+        call_id: u32,
     ) -> Option<Ty> {
         if enum_name.is_none() {
             if let Some(Ty::Result(ok, err)) = expected {
@@ -3572,6 +3867,19 @@ impl Ck<'_> {
                         self.err(span, "E_TYPE", format!("{name} takes one argument"));
                     }
                     if let Some(a) = args.first() {
+                        if name == "Err" {
+                            if let Ty::Union(members) = want {
+                                let got = self.check_expr(a, None, Need::Own);
+                                if got != *want {
+                                    if let Some(lift) = union_lift(&got, members) {
+                                        self.err_union_wrap.insert(call_id, lift);
+                                    } else {
+                                        self.unify(want, &got, a.span, name);
+                                    }
+                                }
+                                return Some(Ty::Result(ok.clone(), err.clone()));
+                            }
+                        }
                         let got = self.check_expr(a, Some(want), Need::Own);
                         self.unify(want, &got, a.span, name);
                     }
@@ -3877,6 +4185,15 @@ impl Ck<'_> {
                 if self.expect_args(args, 1, span, name) {
                     let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
                     self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
+            }
+            "http_post" => {
+                if self.expect_args(args, 2, span, name) {
+                    let u = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &u, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[1].span, name);
                 }
                 Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
             }
@@ -5251,6 +5568,8 @@ impl Ck<'_> {
                             params: rest,
                             ret: m.ret.clone(),
                             abi: None,
+                            extern_paths: vec![],
+                            is_trait: true,
                             test: false,
                             is_pub: false,
                             body: None,
@@ -5310,6 +5629,8 @@ impl Ck<'_> {
                     params: rest,
                     ret: func.ret.clone(),
                     abi: None,
+                    extern_paths: vec![],
+                    is_trait: func.is_trait,
                     test: false,
                     is_pub: func.is_pub,
                     body: None,
@@ -5499,6 +5820,17 @@ impl Ck<'_> {
         match ty {
             Ty::Result(ok, err) if name == "Ok" => vec![(**ok).clone()],
             Ty::Result(_, err) if name == "Err" => vec![(**err).clone()],
+            Ty::Union(members) => {
+                if let Some(m) = members
+                    .iter()
+                    .find(|m| union_variant_name(m) == name || m.korr() == name)
+                {
+                    vec![m.clone()]
+                } else {
+                    self.err(span, "E_TYPE", format!("no variant {name}"));
+                    vec![]
+                }
+            }
             Ty::Named { path, args } => {
                 if let Some(en) = self
                     .index
@@ -5832,6 +6164,7 @@ impl Ck<'_> {
             Ty::Infer => true,
             Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => Self::has_infer(t),
             Ty::Result(a, b) => Self::has_infer(a) || Self::has_infer(b),
+            Ty::Union(ms) => ms.iter().any(Self::has_infer),
             Ty::Tuple(xs) => xs.iter().any(Self::has_infer),
             Ty::Named { args, .. } => args.iter().any(Self::has_infer),
             Ty::Fn { params, ret } => params.iter().any(Self::has_infer) || Self::has_infer(ret),
@@ -5855,6 +6188,9 @@ impl Ck<'_> {
             (Ty::Array(a, na), Ty::Array(b, nb)) => na == nb && Self::ty_matches(a, b),
             (Ty::Result(ao, ae), Ty::Result(bo, be)) => {
                 Self::ty_matches(ao, bo) && Self::ty_matches(ae, be)
+            }
+            (Ty::Union(a), Ty::Union(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Self::ty_matches(x, y))
             }
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Self::ty_matches(x, y))
@@ -6072,9 +6408,78 @@ impl Ck<'_> {
                 self.mark_debug_ty(a);
                 self.mark_debug_ty(b);
             }
+            Ty::Union(ms) | Ty::Tuple(ms) => {
+                for m in ms {
+                    self.mark_debug_ty(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_union_member_types(&mut self) {
+        let mut tys: Vec<Ty> = Vec::new();
+        for f in &self.index.funcs {
+            for p in &f.params {
+                tys.push(p.ty.clone());
+            }
+            tys.push(f.ret.clone());
+        }
+        for s in &self.index.structs {
+            for (_, t) in &s.fields {
+                tys.push(t.clone());
+            }
+        }
+        for e in &self.index.enums {
+            for (_, fs) in &e.variants {
+                tys.extend(fs.iter().cloned());
+            }
+        }
+        for t in self.const_types.values() {
+            tys.push(t.clone());
+        }
+        for t in self.exprs.values() {
+            tys.push(t.clone());
+        }
+        for ty in &tys {
+            self.scan_for_unions(ty);
+        }
+    }
+
+    fn scan_for_unions(&mut self, ty: &Ty) {
+        match ty {
+            Ty::Union(ms) => {
+                for m in ms {
+                    mark_ty_set(self.index, m, &mut self.union_types);
+                }
+            }
+            Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => self.scan_for_unions(t),
+            Ty::Result(a, b) => {
+                self.scan_for_unions(a);
+                self.scan_for_unions(b);
+            }
             Ty::Tuple(xs) => {
                 for x in xs {
-                    self.mark_debug_ty(x);
+                    self.scan_for_unions(x);
+                }
+            }
+            Ty::Named { args, .. } => {
+                for a in args {
+                    self.scan_for_unions(a);
+                }
+            }
+            Ty::Fn { params, ret } => {
+                for p in params {
+                    self.scan_for_unions(p);
+                }
+                self.scan_for_unions(ret);
+            }
+            Ty::Closure { params, ret } => {
+                for p in params {
+                    self.scan_for_unions(p);
+                }
+                if let Some(r) = ret {
+                    self.scan_for_unions(r);
                 }
             }
             _ => {}
@@ -6254,6 +6659,13 @@ fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
             if let Ty::Result(c, d) = got {
                 bind_subst(a, c, subst);
                 bind_subst(b, d, subst);
+            }
+        }
+        Ty::Union(ms) => {
+            if let Ty::Union(gs) = got {
+                for (p, g) in ms.iter().zip(gs.iter()) {
+                    bind_subst(p, g, subst);
+                }
             }
         }
         Ty::Named { args, .. } => {

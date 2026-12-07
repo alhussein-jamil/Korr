@@ -12,17 +12,40 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 
 use crate::ast::{
-    self, AssignOp, BinOp, Block as AstBlock, Else, Expr, ExprKind, Pat, Stmt, StmtKind, UnOp,
+    self, AssignOp, BinOp, Block as AstBlock, Else, Expr, ExprKind, Pat, SelectArmKind, Stmt,
+    StmtKind, UnOp,
 };
 use crate::check::{apply, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
 
+fn ty_has_union(ty: &Ty) -> bool {
+    match ty {
+        Ty::Union(_) => true,
+        Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => ty_has_union(t),
+        Ty::Result(a, b) => ty_has_union(a) || ty_has_union(b),
+        Ty::Tuple(xs) => xs.iter().any(ty_has_union),
+        Ty::Named { args, .. } => args.iter().any(ty_has_union),
+        Ty::Fn { params, ret } => params.iter().any(ty_has_union) || ty_has_union(ret),
+        Ty::Closure { params, ret } => {
+            params.iter().any(ty_has_union) || ret.as_ref().is_some_and(|r| ty_has_union(r))
+        }
+        _ => false,
+    }
+}
+
 fn supports_jit(ck: &Checked) -> bool {
-    if !ck.index.traits.is_empty() || !ck.index.impl_traits.is_empty() {
+    if !ck.index.traits.is_empty()
+        || !ck.index.impl_traits.is_empty()
+        || !ck.try_union_lift.is_empty()
+        || !ck.err_union_wrap.is_empty()
+    {
         return false;
     }
     for f in &ck.index.funcs {
-        if !f.generic_bounds.is_empty() {
+        if !f.generic_bounds.is_empty()
+            || f.params.iter().any(|p| ty_has_union(&p.ty))
+            || ty_has_union(&f.ret)
+        {
             return false;
         }
         if let Some(body) = &f.body {
@@ -41,7 +64,10 @@ fn block_jit_ok(ck: &Checked, b: &AstBlock) -> bool {
 fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_, _)) && expr_jit_ok(ck, init),
-        StmtKind::Const { .. } | StmtKind::Defer(_) | StmtKind::Unsafe { .. } => false,
+        StmtKind::Const { .. }
+        | StmtKind::Defer(_)
+        | StmtKind::Unsafe { .. }
+        | StmtKind::Select { .. } => false,
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
         StmtKind::Loop { body } => block_jit_ok(ck, body),
@@ -65,17 +91,19 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
 
 fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
     if let Some(ty) = ck.exprs.get(&e.id) {
-        if matches!(
-            ty,
-            Ty::Tuple(_)
-                | Ty::Iter(_)
-                | Ty::Closure { .. }
-                | Ty::Fn { .. }
-                | Ty::Byte
-                | Ty::Json
-                | Ty::Array(_, _)
-                | Ty::Infer
-        ) {
+        if ty_has_union(ty)
+            || matches!(
+                ty,
+                Ty::Tuple(_)
+                    | Ty::Iter(_)
+                    | Ty::Closure { .. }
+                    | Ty::Fn { .. }
+                    | Ty::Byte
+                    | Ty::Json
+                    | Ty::Array(_, _)
+                    | Ty::Infer
+            )
+        {
             return false;
         }
         if let Ty::Named { path, .. } = ty {
@@ -162,6 +190,7 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "tcp_listen"
                             | "tcp_connect"
                             | "http_get"
+                            | "http_post"
                     )
                 {
                     return false;
@@ -455,6 +484,15 @@ fn walk_stmt(
         StmtKind::ForIn { iter, body, .. } => {
             walk_expr(ck, iter, subst, out);
             walk_block(ck, body, subst, out);
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &arm.kind {
+                    SelectArmKind::Recv { channel, .. } => walk_expr(ck, channel, subst, out),
+                    SelectArmKind::Timeout(ms) => walk_expr(ck, ms, subst, out),
+                }
+                walk_block(ck, &arm.body, subst, out);
+            }
         }
     }
 }
@@ -847,7 +885,7 @@ fn gen_stmt(
                 None
             }
         }
-        StmtKind::Unsafe { .. } => None,
+        StmtKind::Unsafe { .. } | StmtKind::Select { .. } => None,
     }
 }
 

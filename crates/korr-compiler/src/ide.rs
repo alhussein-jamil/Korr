@@ -840,6 +840,15 @@ fn walk_stmt<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
             walk_expr(place, visit);
             walk_expr(expr, visit);
         }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                match &arm.kind {
+                    crate::ast::SelectArmKind::Recv { channel, .. } => walk_expr(channel, visit),
+                    crate::ast::SelectArmKind::Timeout(ms) => walk_expr(ms, visit),
+                }
+                walk_block(&arm.body, visit);
+            }
+        }
         StmtKind::Break | StmtKind::Continue => {}
     }
 }
@@ -969,6 +978,13 @@ fn visit_stmt(stmt: &Stmt, visit: &mut dyn FnMut(&Stmt)) {
                 }
             } else if let Some(Else::If(s)) = els {
                 visit_stmt(s, visit);
+            }
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                for stmt in &arm.body.stmts {
+                    visit_stmt(stmt, visit);
+                }
             }
         }
         _ => {}
@@ -1150,6 +1166,11 @@ fn stmt_end(stmt: &Stmt) -> u32 {
                 end = end.max(block_end(b));
             } else if let Some(Else::If(s)) = els {
                 end = end.max(stmt_end(s));
+            }
+        }
+        StmtKind::Select { arms } => {
+            for arm in arms {
+                end = end.max(block_end(&arm.body));
             }
         }
         _ => {}
