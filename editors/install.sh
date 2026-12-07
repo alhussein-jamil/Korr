@@ -34,12 +34,13 @@ print("theme", icons / "korr-seti.json")
 PY
 
 ver=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$src/package.json")
-folder=korr.korr-$ver
+pub=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publisher"])' "$src/package.json")
+folder=$pub.korr-$ver
 
 install_one() {
   dest=$1
   mkdir -p "$dest"
-  rm -rf "$dest"/korr.korr-*
+  rm -rf "$dest"/korr.korr-* "$dest"/"$pub".korr-*
   mkdir -p "$dest/$folder"
   cp -a "$src/." "$dest/$folder/"
 }
@@ -48,27 +49,28 @@ install_one "$HOME/.cursor/extensions"
 mkdir -p "$HOME/.vscode/extensions"
 install_one "$HOME/.vscode/extensions"
 
-KORR_EXT_VER=$ver python3 - << 'PY'
+KORR_EXT_VER=$ver KORR_EXT_PUB=$pub python3 - << 'PY'
 import json, os
 from pathlib import Path
 ver = os.environ["KORR_EXT_VER"]
+pub = os.environ["KORR_EXT_PUB"]
 ext = Path.home() / ".cursor/extensions/extensions.json"
-folder = Path.home() / ".cursor/extensions" / f"korr.korr-{ver}"
+folder = Path.home() / ".cursor/extensions" / f"{pub}.korr-{ver}"
 entry = {
-    "identifier": {"id": "korr.korr"},
+    "identifier": {"id": f"{pub}.korr"},
     "version": ver,
     "location": {"$mid": 1, "path": str(folder), "scheme": "file"},
-    "relativeLocation": f"korr.korr-{ver}",
+    "relativeLocation": f"{pub}.korr-{ver}",
     "metadata": {
         "installedTimestamp": 1790000000000,
         "pinned": True,
         "source": "local",
         "id": "f3a1c0de-4b17-4a11-9e2d-6b8c0ffee001",
-        "publisherDisplayName": "korr",
+        "publisherDisplayName": pub,
     },
 }
 rows = json.loads(ext.read_text()) if ext.is_file() else []
-rows = [r for r in rows if r.get("identifier", {}).get("id") != "korr.korr"]
+rows = [r for r in rows if r.get("identifier", {}).get("id") not in ("korr.korr", f"{pub}.korr")]
 rows.append(entry)
 ext.write_text(json.dumps(rows, indent=2) + "\n")
 

@@ -331,7 +331,8 @@ fn doctor() -> i32 {
                     .flatten()
                     .flatten()
                     .any(|e| {
-                        e.file_name().to_string_lossy().starts_with("korr.korr-")
+                        let name = e.file_name().to_string_lossy().to_string();
+                        (name.starts_with("korr.korr-") || name.starts_with("alhusseinjamil.korr-"))
                             && e.path().is_dir()
                     })
             });

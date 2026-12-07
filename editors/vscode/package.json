@@ -3,7 +3,7 @@
   "displayName": "Korr",
   "description": "Language support for Korr (.kr): syntax highlighting, diagnostics, completion, formatting, and test runner.",
   "version": "0.1.3",
-  "publisher": "korr",
+  "publisher": "alhusseinjamil",
   "license": "MIT",
   "icon": "icon.png",
   "galleryBanner": {
