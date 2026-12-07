@@ -20,8 +20,8 @@
     ["\"", "\""]
   ],
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|else|loop|while|for|match|select|unsafe)\\b.*$",
-    "decreaseIndentPattern": "^\\s*else\\b"
+    "increaseIndentPattern": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|elif|else|loop|while|for|match|select|unsafe)\\b.*$",
+    "decreaseIndentPattern": "^\\s*(?:elif|else)\\b"
   },
   "folding": {
     "offSide": true
@@ -29,7 +29,7 @@
   "wordPattern": "[A-Za-z_][A-Za-z0-9_]*",
   "onEnterRules": [
     {
-      "beforeText": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|else|loop|while|for|match|select|unsafe)\\b.*$",
+      "beforeText": "^\\s*(?:pub\\s+)?(fn|struct|enum|trait|impl|mod|extern|if|elif|else|loop|while|for|match|select|unsafe)\\b.*$",
       "action": { "indent": "indent" }
     }
   ]

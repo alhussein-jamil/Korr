@@ -99,6 +99,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ "$removed" -eq 0 ]; then
     say "korr not found in $bindir"
   fi
+  if [ -f "$HOME/.local/share/korr/completion.bash" ]; then
+    rm -f "$HOME/.local/share/korr/completion.bash"
+    say "removed $HOME/.local/share/korr/completion.bash"
+  fi
   exit 0
 fi
 
@@ -246,6 +250,37 @@ if [ -x "$bindir/$name" ]; then
   say "installed $bindir/$name${ver:+ ($ver)}"
 else
   die "installation completed but $bindir/$name is not executable"
+fi
+
+if [ "${SHELL:-}" != "" ]; then
+  case "$SHELL" in
+    */bash)
+      completion_dir="$HOME/.local/share/korr"
+      completion_file="$completion_dir/completion.bash"
+      bashrc="$HOME/.bashrc"
+      if mkdir -p "$completion_dir"; then
+        completion_tmp="$completion_file.tmp.$$"
+        if "$bindir/$name" completions bash > "$completion_tmp" && [ -s "$completion_tmp" ]; then
+          if mv "$completion_tmp" "$completion_file"; then
+            if [ ! -f "$bashrc" ] || ! grep -Fq '. "$HOME/.local/share/korr/completion.bash"' "$bashrc"; then
+              if ! printf '\nif [ -r "$HOME/.local/share/korr/completion.bash" ]; then\n  . "$HOME/.local/share/korr/completion.bash"\nfi\n' >> "$bashrc"; then
+                warn "could not enable Bash completion in $bashrc"
+              fi
+            fi
+            say "installed Bash completion ($completion_file)"
+          else
+            rm -f "$completion_tmp"
+            warn "could not install Bash completion; compiler installation is unaffected"
+          fi
+        else
+          rm -f "$completion_tmp"
+          warn "installed compiler does not provide Bash completions; skipping completion setup"
+        fi
+      else
+        warn "could not create Bash completion directory; compiler installation is unaffected"
+      fi
+      ;;
+  esac
 fi
 
 in_path=0

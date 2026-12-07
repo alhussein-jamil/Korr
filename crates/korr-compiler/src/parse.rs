@@ -1311,7 +1311,15 @@ impl P {
         let cond = self.parse_cond();
         self.expect_nl();
         let then = self.parse_block();
-        let els = if matches!(self.kind(), Kind::KwElse) {
+        let els = self.parse_if_else();
+        Stmt {
+            span,
+            kind: StmtKind::If { cond, then, els },
+        }
+    }
+
+    fn parse_if_else(&mut self) -> Option<Else> {
+        if matches!(self.kind(), Kind::KwElse) {
             self.bump();
             self.expect_nl();
             if matches!(self.kind(), Kind::KwIf) {
@@ -1320,9 +1328,20 @@ impl P {
             } else {
                 Some(Else::Block(self.parse_block()))
             }
+        } else if matches!(self.kind(), Kind::KwElif) {
+            Some(Else::If(Box::new(self.parse_elif())))
         } else {
             None
-        };
+        }
+    }
+
+    fn parse_elif(&mut self) -> Stmt {
+        let span = self.span();
+        self.bump();
+        let cond = self.parse_cond();
+        self.expect_nl();
+        let then = self.parse_block();
+        let els = self.parse_if_else();
         Stmt {
             span,
             kind: StmtKind::If { cond, then, els },

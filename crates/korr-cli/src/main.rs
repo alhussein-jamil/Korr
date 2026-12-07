@@ -25,7 +25,7 @@ Modes in fn params ONLY: r (shared loan; r String -> &str, r Vec<T> -> &[T] zero
 Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> [T;N] (A,B,...) n-ary tuples (2+; (A) groups) fn(A) B T!E T!(E1|E2) Error Handle<T> Sender<T> Receiver<T> TcpListener TcpStream
 Errors: return Ok(v) / Err(e); ? auto-lifts into T!(E1|E2) (match variants) or T!Error. Unused T!E is an error.
 Decls: [pub] fn f<T: B+C>(x r T = def) int | call(x: val) | [@repr(C)] [pub] struct S | [pub] enum E (auto-boxed) | [pub] trait Tr | [pub] const C [T] = e | impl [Tr for] S | extern \"C\"/\"Rust\" (bare or crate::fn) | [pub] mod m | use p
-Control: if / if let / else if / else (also exprs), loop, while / while let, for i in a..b / a..=b, for x in xs, match e (Pat [if guard] => expr | block), select (x = rx.recv() => ...; timeout(ms) => ...), defer e (LIFO), unsafe block, break, continue, return e
+Control: if / if let / elif / else if / else (also exprs), loop, while / while let, for i in a..b / a..=b, for x in xs, match e (Pat [if guard] => expr | block), select (x = rx.recv() => ...; timeout(ms) => ...), defer e (LIFO), unsafe block, break, continue, return e
 Literals & bindings: let [mut] x = e, const C = e, let [mut] (a,b,c) = tuple, [1,2,3], [0;N], {\"k\":v} HashMap<String,V> string keys (Name{f:e} is struct), [] / HashMap::new() / HashSet::new() (inferred), \"hi {x}\" (escape {{}})
 Ops: + - * / % << >> ^ == != < > <= >= && || ?? ! as, assign = += -= *= /= %=; ?? lazy, looser than ||, Option<T> or T!E yields T; bit_and bit_or bit_not
 Closures & iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
@@ -64,6 +64,7 @@ Commands:
   init                       Initialize a Korr project in the current directory
   add <crate> [options]      Add or update a dependency in korr.toml
   remove <crate>             Remove a dependency from korr.toml
+  completions bash          Print Bash shell completions
   check [path|-]             Typecheck and print compact JSON diagnostics (default: .)
   test [path] [name]         Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [path] [-- args...]  Build and execute a Korr program (default: .)
@@ -103,6 +104,7 @@ fn main() {
         "init" => init_project(Path::new(".")),
         "add" => add_cmd(args),
         "remove" => remove_cmd(args),
+        "completions" => completions(args),
         "check" => {
             let path = opt_path(args.next());
             if path == Path::new("-") {
@@ -152,6 +154,16 @@ fn main() {
 
 fn usage() {
     eprintln!("{USAGE}");
+}
+
+fn completions(mut args: impl Iterator<Item = String>) -> i32 {
+    if args.next().as_deref() == Some("bash") && args.next().is_none() {
+        print!("{}", include_str!("../../../completions/korr.bash"));
+        0
+    } else {
+        eprintln!("usage: korr completions bash");
+        2
+    }
 }
 
 fn opt_path(arg: Option<String>) -> PathBuf {

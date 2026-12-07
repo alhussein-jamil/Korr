@@ -47,9 +47,9 @@ const ENUM_MEM: u32 = 11;
 const METHOD: u32 = 12;
 
 const KEYWORDS: &[&str] = &[
-    "as", "break", "continue", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
-    "let", "match", "mod", "move", "mut", "own", "r", "return", "self", "struct", "trait", "true",
-    "unsafe", "use", "w", "while",
+    "as", "break", "continue", "else", "elif", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "match", "mod", "move", "mut", "own", "r", "return", "self", "struct",
+    "trait", "true", "unsafe", "use", "w", "while",
 ];
 
 const BUILTINS: &[&str] = &[
@@ -1356,6 +1356,7 @@ fn token_ty(kind: &Kind) -> Option<u32> {
         | Kind::KwLet
         | Kind::KwMut
         | Kind::KwIf
+        | Kind::KwElif
         | Kind::KwElse
         | Kind::KwWhile
         | Kind::KwLoop

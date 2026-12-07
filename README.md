@@ -59,6 +59,10 @@ sh install.sh --uninstall                # remove installed binary
 cargo install --git https://github.com/alhussein-jamil/Korr korr-cli
 ```
 
+On Bash, the installer also enables CLI completion for commands and flags.
+After installing, open a new terminal or run `source ~/.bashrc`; then type
+`korr ` and press Tab to complete commands.
+
 ### Editor support (VS Code / Cursor)
 
 ```sh
@@ -280,6 +284,7 @@ korr check - < main.kr
 | `korr run [--release] [path] [-- args]` | Build and run a Korr program (default: `.`) |
 | `korr build [--release] [path]` | Compile a binary (incremental dev cache or `--release` LLVM/LTO) |
 | `korr fmt [--check] [path]` | Format `.kr` files in place or verify formatting (default: `.`) |
+| `korr completions bash` | Print Bash completions for CLI commands and flags |
 | `korr repl` | Start an interactive Korr REPL |
 | `korr clean [path]` | Remove cached build artifacts |
 | `korr doctor` | Verify `korr`, `rustc`/`cargo`, cache directory, and editor setup |
@@ -290,6 +295,6 @@ korr check - < main.kr
 
 - **Getting Started:** [`docs/getting-started.md`](docs/getting-started.md)
 - **Formal Grammar:** [`spec/korr.ebnf`](spec/korr.ebnf)
-- **Examples:** [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer)
+- **Examples:** [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer), [`examples/snake`](examples/snake)
 - **Editor:** [`editors/vscode`](editors/vscode), installed with `./editors/install.sh`
 - **Verify:** `./scripts/verify.sh`

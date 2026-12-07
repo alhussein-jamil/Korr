@@ -1,0 +1,24 @@
+_korr_complete() {
+  local current command
+  current=${COMP_WORDS[COMP_CWORD]}
+  COMPREPLY=()
+
+  if (( COMP_CWORD == 1 )); then
+    COMPREPLY=($(compgen -W "new init add remove check test run build fmt repl clean doctor lsp completions --spec --version -V --help -h" -- "$current"))
+    return
+  fi
+
+  command=${COMP_WORDS[1]}
+  if [[ $current == -* ]]; then
+    case $command in
+      run|build)
+        COMPREPLY=($(compgen -W "--release" -- "$current"))
+        ;;
+      fmt)
+        COMPREPLY=($(compgen -W "--check" -- "$current"))
+        ;;
+    esac
+  fi
+}
+
+complete -o default -F _korr_complete korr

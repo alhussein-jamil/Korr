@@ -1,0 +1,157 @@
+const WIDTH int = 24
+const HEIGHT int = 12
+
+fn spawn_food(snake r Vec<int>, start r int) int
+  let cells = WIDTH*HEIGHT
+  if snake.len()>=cells
+    return -1
+  let mut cell = start%cells
+  if cell<0
+    cell = cell+cells
+  let mut checked = 0
+  while checked<cells
+    if !snake.contains(cell)
+      return cell
+    cell = (cell+1)%cells
+    checked = checked+1
+  -1
+
+fn draw(snake r Vec<int>, food r int, score r int) int!Error
+  let clear = exec("printf", ["%b", "\\033[2J\\033[H"])?
+  println(clear+"Score: " + to_string(score))
+  let mut border = "+"
+  let mut x = 0
+  while x<WIDTH
+    border.push_str("-")
+    x = x+1
+  println(border+"+")
+
+  let head = snake[0]
+  let mut y = 0
+  while y<HEIGHT
+    let mut row = "|"
+    x = 0
+    while x<WIDTH
+      let cell = y*WIDTH+x
+      if cell==head
+        row.push_str("@")
+      elif cell==food
+        row.push_str("*")
+      elif snake.contains(cell)
+        row.push_str("o")
+      else
+        row.push_str(" ")
+      x = x+1
+    println(row+"|")
+    y = y+1
+
+  println(border+"+")
+  println("Arrows/WASD: steer | Q: quit")
+  Ok(0)
+
+fn read_key() String!Error
+  let script = [
+    r"exec 3</dev/tty || exit 2",
+    r"IFS= read -r -s -n 1 -t 0.1 key <&3",
+    r"if [[ $key == $'\e' ]]; then IFS= read -r -s -n 2 -t 0.05 tail <&3; case $tail in '[A'|'OA') key=w;; '[B'|'OB') key=s;; '[C'|'OC') key=d;; '[D'|'OD') key=a;; *) key=;; esac; fi",
+    r"sleep 0.1",
+    r"printf %s $key",
+  ].join("; ")
+  exec("bash", ["-c", script])
+
+fn play() int!Error
+  let head = (HEIGHT/2)*WIDTH+WIDTH/2
+  let mut snake = [head, head-1, head-2]
+  let mut dx = 1
+  let mut dy = 0
+  let mut score = 0
+  let mut food = spawn_food(snake, rand_int(0, WIDTH*HEIGHT))
+  let mut over = false
+  let mut quit = false
+  let mut won = false
+
+  while !over && !quit && !won
+    draw(snake, food, score)?
+    let command = read_key()?.to_lower()
+
+    if command=="q"
+      quit = true
+    elif command=="w"
+      if dy!=1
+        dx = 0
+        dy = 0-1
+    elif command=="s"
+      if dy!=(0-1)
+        dx = 0
+        dy = 1
+    elif command=="a"
+      if dx!=1
+        dx = 0-1
+        dy = 0
+    elif command=="d"
+      if dx!=(0-1)
+        dx = 1
+        dy = 0
+
+    if !quit
+      let current = snake[0]
+      let next_x = current%WIDTH+dx
+      let next_y = current/WIDTH+dy
+      if next_x<0 || next_x>=WIDTH || next_y<0 || next_y>=HEIGHT
+        over = true
+      else
+        let next = next_y*WIDTH+next_x
+        let eating = next==food
+        let mut body_len = snake.len()
+        if !eating
+          body_len = body_len-1
+
+        let mut hit = false
+        let mut i = 0
+        while i<body_len
+          if snake[i]==next
+            hit = true
+          i = i+1
+
+        if hit
+          over = true
+        else
+          snake.insert(0, next)
+          if eating
+            score = score+1
+            food = spawn_food(snake, rand_int(0, WIDTH*HEIGHT))
+            if food<0
+              won = true
+          else
+            snake.remove(snake.len()-1)
+
+  draw(snake, food, score)?
+  if won
+    println("You win! You filled the whole board.")
+  elif over
+    println("Game over! Final score: " + to_string(score))
+  else
+    println("Thanks for playing! Final score: " + to_string(score))
+  Ok(score)
+
+@test
+fn food_placement_handles_free_cells_and_full_board()
+  let mut snake = []
+  let mut cell = 0
+  while cell<WIDTH*HEIGHT
+    if cell!=17
+      snake.push(cell)
+    cell = cell+1
+  assert(spawn_food(snake, 0)==17)
+  assert(spawn_food(snake, -1)==17)
+  snake.push(17)
+  assert(spawn_food(snake, 0)==-1)
+
+fn main() int!Error
+  let mut again = true
+  while again
+    let score = play()?
+    println("Play again? (y/n), score " + to_string(score) + ":")
+    let answer = read_line()?.trim().to_lower()
+    again = answer=="y"
+  Ok(0)

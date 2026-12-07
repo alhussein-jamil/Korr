@@ -52,6 +52,14 @@ fn complete_fields_keywords_and_parse_error() {
 }
 
 #[test]
+fn completion_matches_typed_prefix() {
+    let src = "fn main()\n  pri\n";
+    let session = IdeSession::from_source(src);
+    let items = session.complete(2, 6);
+    assert!(items.iter().any(|item| item.label == "print"), "{items:?}");
+}
+
+#[test]
 fn symbols_folds_tokens_hints_and_lenses() {
     let src = "struct Point\n  x int\n\n@test\nfn checks()\n  let n = 1\n  assert(n==1)\n";
     let session = IdeSession::from_source(src);

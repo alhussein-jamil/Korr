@@ -9,7 +9,7 @@ Language support for [Korr](https://github.com/alhussein-jamil/Korr) (`.kr`) pow
 - **Syntax highlighting & semantic tokens** — TextMate grammar plus compiler-backed semantic tokens and `.kr` file icons (`Seti (Korr)` icon theme).
 - **Live diagnostics & quick fixes** — Instant type, ownership mode (`r` / `w` / `own`), and syntax checks as you type, with one-click quick-fix code actions.
 - **Navigation & refactoring** — Hover signatures, go to definition, find all references, workspace/document symbols, and rename.
-- **Authoring ergonomics** — Dot-completion, signature help, toggleable inlay hints, offside folding, formatting (`korr fmt`), and snippets.
+- **Authoring ergonomics** — Prefix completions while typing, dot-completion, signature help, toggleable inlay hints, offside folding, formatting (`korr fmt`), and snippets.
 - **Built-in Run & Test** — Editor title **Run** and **Test** buttons, `@test` CodeLens actions, and a dedicated **Korr** Output channel.
 
 ### Live Diagnostics & Quick Fixes

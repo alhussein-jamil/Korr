@@ -398,6 +398,31 @@ fn project_build_from_other_cwd_does_not_pollute_cwd() {
 }
 
 #[test]
+fn bash_completions_are_available_from_cli() {
+    let output = korr()
+        .args(["completions", "bash"])
+        .output()
+        .expect("completions");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let script = String::from_utf8(output.stdout).expect("UTF-8 completion script");
+    assert!(script.contains("complete -o default -F _korr_complete korr"));
+    assert!(script.contains(
+        "new init add remove check test run build fmt repl clean doctor lsp completions"
+    ));
+
+    let invalid = korr()
+        .args(["completions", "zsh"])
+        .output()
+        .expect("invalid shell");
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("usage: korr completions bash"));
+}
+
+#[test]
 fn spec_check_run_and_test() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

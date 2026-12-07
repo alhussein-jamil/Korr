@@ -431,6 +431,38 @@ fn f(a w int = 1)
 }
 
 #[test]
+fn elif_chain_selects_each_branch() {
+    let src = "\
+fn label(n r int) String
+  if n<0
+    return \"negative\"
+  elif n==0
+    return \"zero\"
+  elif n<10
+    return \"small\"
+  else
+    return \"large\"
+
+fn expression_label(n r int) String
+  return if n==0
+    \"zero\"
+  elif n<0
+    \"negative\"
+  else
+    \"nonzero\"
+
+fn main()
+  println(label(-1))
+  println(label(0))
+  println(label(7))
+  println(label(10))
+  println(expression_label(0))
+";
+    let out = compile_and_run_bin("elif_chain", src);
+    assert_eq!(out, "negative\nzero\nsmall\nlarge\nzero\n");
+}
+
+#[test]
 fn try_auto_coerce_to_error() {
     let src = "\
 struct Detail
