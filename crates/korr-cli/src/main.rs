@@ -882,28 +882,49 @@ enum Project {
     },
 }
 
+fn load_siblings(dir: &Path, skip_stem: &str) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return files;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.extension().is_some_and(|e| e == "kr") {
+            continue;
+        }
+        let Some(stem) = p.file_stem() else { continue };
+        let name = stem.to_string_lossy().to_string();
+        if name == skip_stem {
+            continue;
+        }
+        if let Ok(src) = fs::read_to_string(&p) {
+            files.push((name, src));
+        }
+    }
+    files
+}
+
 fn load(path: &Path) -> Result<Project, String> {
     if path.is_dir() {
         let entry = fs::read_to_string(path.join("main.kr")).map_err(|e| e.to_string())?;
-        let mut files = Vec::new();
-        for ent in fs::read_dir(path).map_err(|e| e.to_string())? {
-            let ent = ent.map_err(|e| e.to_string())?;
-            let p = ent.path();
-            if !p.extension().is_some_and(|e| e == "kr") {
-                continue;
-            }
-            let Some(stem) = p.file_stem() else { continue };
-            if stem == "main" {
-                continue;
-            }
-            let name = stem.to_string_lossy().to_string();
-            let src = fs::read_to_string(&p).map_err(|e| e.to_string())?;
-            files.push((name, src));
-        }
+        let files = load_siblings(path, "main");
         Ok(Project::Dir { entry, files })
     } else {
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        Ok(Project::File(src))
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let files = load_siblings(parent, &stem);
+        if files.is_empty() {
+            Ok(Project::File(src))
+        } else {
+            Ok(Project::Dir { entry: src, files })
+        }
     }
 }
 
