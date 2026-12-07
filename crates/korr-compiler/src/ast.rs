@@ -16,6 +16,7 @@ pub enum Item {
     Fn(FnItem),
     Struct(StructItem),
     Enum(EnumItem),
+    Trait(TraitItem),
     Const(ConstItem),
     Impl(ImplItem),
     Extern(ExternItem),
@@ -39,6 +40,7 @@ pub struct FnItem {
     pub test: bool,
     pub name: String,
     pub generics: Vec<String>,
+    pub generic_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
     pub body: Option<Block>,
@@ -85,6 +87,7 @@ pub enum TypeKind {
     Path(Path, Vec<Type>),
     Bang(Box<Type>, Box<Type>),
     Tuple(Vec<Type>),
+    Array(Box<Type>, usize),
     Fn { params: Vec<Type>, ret: Box<Type> },
 }
 
@@ -104,6 +107,7 @@ pub struct Seg {
 #[derive(Clone, Debug)]
 pub struct StructItem {
     pub is_pub: bool,
+    pub repr_c: bool,
     pub name: String,
     pub generics: Vec<String>,
     pub fields: Vec<Field>,
@@ -136,7 +140,17 @@ pub struct Variant {
 }
 
 #[derive(Clone, Debug)]
+pub struct TraitItem {
+    pub is_pub: bool,
+    pub name: String,
+    pub fns: Vec<FnItem>,
+    pub span: Span,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct ImplItem {
+    pub trait_name: Option<String>,
     pub ty: Type,
     pub fns: Vec<FnItem>,
 }
@@ -195,6 +209,9 @@ pub enum StmtKind {
         body: Block,
     },
     Loop {
+        body: Block,
+    },
+    Unsafe {
         body: Block,
     },
     For {

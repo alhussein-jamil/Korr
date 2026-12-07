@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::check::{
     self, builtin_hover, Fact, F_BUILTIN, F_CONST, F_ENUM, F_FIELD, F_FUNC, F_LOCAL, F_MODULE,
-    F_PARAM, F_STRUCT, F_VARIANT,
+    F_PARAM, F_STRUCT, F_TRAIT, F_VARIANT,
 };
 use crate::lex::{self, Kind};
 
@@ -42,8 +42,8 @@ const METHOD: u32 = 12;
 
 const KEYWORDS: &[&str] = &[
     "as", "break", "continue", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
-    "let", "match", "mod", "move", "mut", "own", "r", "return", "self", "struct", "true", "use",
-    "w", "while",
+    "let", "match", "mod", "move", "mut", "own", "r", "return", "self", "struct", "trait", "true",
+    "unsafe", "use", "w", "while",
 ];
 
 const BUILTINS: &[&str] = &[
@@ -78,6 +78,9 @@ const BUILTINS: &[&str] = &[
     "json_stringify",
     "spawn",
     "channel",
+    "tcp_listen",
+    "tcp_connect",
+    "http_get",
     "exit",
 ];
 
@@ -603,6 +606,7 @@ fn kind_name(kind: u8) -> &'static str {
         F_VARIANT => "enumMember",
         F_MODULE => "module",
         F_CONST => "constant",
+        F_TRAIT => "interface",
         _ => "text",
     }
 }
@@ -811,7 +815,7 @@ fn walk_stmt<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
             walk_expr(cond, visit);
             walk_block(body, visit);
         }
-        StmtKind::Loop { body } => walk_block(body, visit),
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => walk_block(body, visit),
         StmtKind::For {
             start, end, body, ..
         } => {
@@ -948,6 +952,7 @@ fn visit_stmt(stmt: &Stmt, visit: &mut dyn FnMut(&Stmt)) {
     match &stmt.kind {
         StmtKind::While { body, .. }
         | StmtKind::Loop { body }
+        | StmtKind::Unsafe { body }
         | StmtKind::For { body, .. }
         | StmtKind::ForIn { body, .. } => {
             for stmt in &body.stmts {
@@ -1049,6 +1054,19 @@ fn outline_items(items: &[Item], file: &str) -> Vec<IdeSymbol> {
                     children,
                 });
             }
+            Item::Trait(tr) => {
+                let children = tr.fns.iter().map(|f| fn_symbol(f, file)).collect();
+                out.push(IdeSymbol {
+                    name: tr.name.clone(),
+                    kind: "interface".into(),
+                    file: file.to_string(),
+                    line: tr.name_span.line,
+                    col: tr.name_span.col,
+                    end_line: tr.span.line,
+                    end_col: tr.name_span.col + tr.name.chars().count() as u32,
+                    children,
+                });
+            }
             Item::Impl(im) => {
                 for f in &im.fns {
                     out.push(fn_symbol(f, file));
@@ -1121,6 +1139,7 @@ fn stmt_end(stmt: &Stmt) -> u32 {
     match &stmt.kind {
         StmtKind::While { body, .. }
         | StmtKind::Loop { body }
+        | StmtKind::Unsafe { body }
         | StmtKind::For { body, .. }
         | StmtKind::ForIn { body, .. } => {
             end = end.max(block_end(body));
@@ -1233,7 +1252,7 @@ fn fact_token(fact: &Fact) -> u32 {
     match fact.kind {
         F_FUNC => FN,
         F_PARAM => PARAM,
-        F_STRUCT => TY,
+        F_STRUCT | F_TRAIT => TY,
         F_FIELD => PROP,
         F_ENUM => ENUM_TY,
         F_VARIANT => ENUM_MEM,
@@ -1274,7 +1293,10 @@ fn token_ty(kind: &Kind) -> Option<u32> {
         | Kind::KwPub
         | Kind::KwConst
         | Kind::KwDefer
-        | Kind::AtTest => Some(KW),
+        | Kind::KwTrait
+        | Kind::KwUnsafe
+        | Kind::AtTest
+        | Kind::AtRepr => Some(KW),
         Kind::Indent | Kind::Dedent | Kind::Newline | Kind::Eof => None,
         _ => Some(OP),
     }

@@ -152,12 +152,15 @@ impl P {
 
     fn parse_item(&mut self) -> Item {
         let mut test = false;
+        let mut repr_c = false;
         if matches!(self.kind(), Kind::AtTest) {
             test = true;
             self.bump();
             if matches!(self.kind(), Kind::Newline) {
                 self.bump();
             }
+        } else if matches!(self.kind(), Kind::AtRepr) {
+            repr_c = self.parse_repr_c();
         }
         let is_pub = if matches!(self.kind(), Kind::KwPub) {
             self.bump();
@@ -165,43 +168,59 @@ impl P {
         } else {
             false
         };
-        if !test && matches!(self.kind(), Kind::AtTest) {
+        if !test && !repr_c && matches!(self.kind(), Kind::AtTest) {
             test = true;
             self.bump();
             if matches!(self.kind(), Kind::Newline) {
                 self.bump();
             }
+        } else if !test && !repr_c && matches!(self.kind(), Kind::AtRepr) {
+            repr_c = self.parse_repr_c();
         }
         match self.kind() {
-            Kind::KwFn => Item::Fn(self.parse_fn(is_pub, test, true, false)),
+            Kind::KwFn => {
+                self.reject_repr_c(repr_c);
+                Item::Fn(self.parse_fn(is_pub, test, true, false))
+            }
             Kind::KwStruct => {
                 self.reject_test(test);
-                Item::Struct(self.parse_struct(is_pub))
+                Item::Struct(self.parse_struct(is_pub, repr_c))
             }
             Kind::KwEnum => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 Item::Enum(self.parse_enum(is_pub))
+            }
+            Kind::KwTrait => {
+                self.reject_test(test);
+                self.reject_repr_c(repr_c);
+                Item::Trait(self.parse_trait(is_pub))
             }
             Kind::KwConst => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 Item::Const(self.parse_const_item(is_pub))
             }
             Kind::KwImpl => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 self.reject_pub(is_pub);
                 Item::Impl(self.parse_impl())
             }
             Kind::KwExtern => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 self.reject_pub(is_pub);
                 Item::Extern(self.parse_extern())
             }
             Kind::KwMod => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 Item::Mod(self.parse_mod(is_pub))
             }
             Kind::KwUse => {
                 self.reject_test(test);
+                self.reject_repr_c(repr_c);
                 self.reject_pub(is_pub);
                 Item::Use(self.parse_use())
             }
@@ -218,9 +237,39 @@ impl P {
         }
     }
 
+    fn parse_repr_c(&mut self) -> bool {
+        self.bump();
+        if matches!(self.kind(), Kind::LParen) {
+            self.bump();
+        } else {
+            self.err_here("expected (C)");
+        }
+        match self.kind() {
+            Kind::Ident(s) if s == "C" => {
+                self.bump();
+            }
+            _ => self.err_here("expected C in @repr(C)"),
+        }
+        if matches!(self.kind(), Kind::RParen) {
+            self.bump();
+        } else {
+            self.err_here("expected )");
+        }
+        if matches!(self.kind(), Kind::Newline) {
+            self.bump();
+        }
+        true
+    }
+
     fn reject_test(&mut self, test: bool) {
         if test {
             self.err_here("expected function after @test");
+        }
+    }
+
+    fn reject_repr_c(&mut self, repr_c: bool) {
+        if repr_c {
+            self.err_here("expected struct after @repr(C)");
         }
     }
 
@@ -292,7 +341,7 @@ impl P {
                 name.push_str(&self.expect_ident("expected name"));
             }
         }
-        let generics = self.parse_generics();
+        let (generics, generic_bounds) = self.parse_generics_bounded();
         if !matches!(self.kind(), Kind::LParen) {
             self.err_here("expected (");
         } else {
@@ -356,6 +405,7 @@ impl P {
             test,
             name,
             generics,
+            generic_bounds,
             params,
             ret,
             body,
@@ -425,6 +475,52 @@ impl P {
         }
     }
 
+    fn parse_generics_bounded(&mut self) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+        let mut g = Vec::new();
+        let mut bounds = Vec::new();
+        if !matches!(self.kind(), Kind::Lt) {
+            return (g, bounds);
+        }
+        self.bump();
+        if let Kind::Ident(n) = self.kind() {
+            self.bump();
+            let bs = self.parse_bound_list();
+            if !bs.is_empty() {
+                bounds.push((n.clone(), bs));
+            }
+            g.push(n);
+            while matches!(self.kind(), Kind::Comma) {
+                self.bump();
+                let name = self.expect_ident("expected type parameter");
+                let bs = self.parse_bound_list();
+                if !bs.is_empty() {
+                    bounds.push((name.clone(), bs));
+                }
+                g.push(name);
+            }
+        }
+        if matches!(self.kind(), Kind::Gt) {
+            self.bump();
+        } else {
+            self.err_here("expected >");
+        }
+        (g, bounds)
+    }
+
+    fn parse_bound_list(&mut self) -> Vec<String> {
+        let mut bs = Vec::new();
+        if !matches!(self.kind(), Kind::Colon) {
+            return bs;
+        }
+        self.bump();
+        bs.push(self.expect_ident("expected trait bound"));
+        while matches!(self.kind(), Kind::Plus) {
+            self.bump();
+            bs.push(self.expect_ident("expected trait bound"));
+        }
+        bs
+    }
+
     fn parse_generics(&mut self) -> Vec<String> {
         let mut g = Vec::new();
         if !matches!(self.kind(), Kind::Lt) {
@@ -448,7 +544,10 @@ impl P {
     }
 
     fn type_start(&self) -> bool {
-        matches!(self.kind(), Kind::Ident(_) | Kind::KwFn | Kind::LParen)
+        matches!(
+            self.kind(),
+            Kind::Ident(_) | Kind::KwFn | Kind::LParen | Kind::LBracket
+        )
     }
 
     fn parse_type(&mut self) -> Type {
@@ -471,6 +570,44 @@ impl P {
         }
         if matches!(self.kind(), Kind::KwFn) {
             return self.parse_fn_type();
+        }
+        if matches!(self.kind(), Kind::LBracket) {
+            if !self.push_nest() {
+                return self.dummy_type();
+            }
+            let span = self.span();
+            self.bump();
+            let elem = self.parse_type();
+            if matches!(self.kind(), Kind::Semi) {
+                self.bump();
+            } else {
+                self.err_here("expected ;");
+            }
+            let len = match self.kind() {
+                Kind::Int(n) => {
+                    self.bump();
+                    if n < 0 {
+                        self.err_here("array length must be non-negative");
+                        0
+                    } else {
+                        n as usize
+                    }
+                }
+                _ => {
+                    self.err_here("expected integer array length");
+                    0
+                }
+            };
+            if matches!(self.kind(), Kind::RBracket) {
+                self.bump();
+            } else {
+                self.err_here("expected ]");
+            }
+            self.pop_nest();
+            return Type {
+                span,
+                kind: TypeKind::Array(Box::new(elem), len),
+            };
         }
         if matches!(self.kind(), Kind::LParen) {
             if !self.push_nest() {
@@ -610,7 +747,7 @@ impl P {
         tys
     }
 
-    fn parse_struct(&mut self, is_pub: bool) -> StructItem {
+    fn parse_struct(&mut self, is_pub: bool, repr_c: bool) -> StructItem {
         let span = self.span();
         self.bump();
         let name_span = self.span();
@@ -633,6 +770,7 @@ impl P {
         self.expect_dedent();
         StructItem {
             is_pub,
+            repr_c,
             name,
             generics,
             fields,
@@ -690,9 +828,54 @@ impl P {
         }
     }
 
+    fn parse_trait(&mut self, is_pub: bool) -> TraitItem {
+        let span = self.span();
+        self.bump();
+        let name_span = self.span();
+        let name = self.expect_ident("expected trait name");
+        self.expect_nl();
+        self.expect_indent();
+        let mut fns = Vec::new();
+        while !matches!(self.kind(), Kind::Dedent | Kind::Eof) && self.errors.is_empty() {
+            if matches!(self.kind(), Kind::KwFn) {
+                let f = self.parse_fn(false, false, false, false);
+                if f.body.is_some() {
+                    self.err_here("trait methods cannot have a body");
+                }
+                fns.push(f);
+            } else {
+                self.err_here("expected fn");
+                break;
+            }
+        }
+        self.expect_dedent();
+        TraitItem {
+            is_pub,
+            name,
+            fns,
+            span,
+            name_span,
+        }
+    }
+
     fn parse_impl(&mut self) -> ImplItem {
         self.bump();
-        let ty = self.parse_type();
+        let first = self.parse_type();
+        let (trait_name, ty) = if matches!(self.kind(), Kind::KwFor) {
+            let tname = match &first.kind {
+                TypeKind::Path(p, args) if args.is_empty() && p.segs.len() == 1 => {
+                    p.segs[0].name.clone()
+                }
+                _ => {
+                    self.err_here("expected trait name");
+                    String::new()
+                }
+            };
+            self.bump();
+            (Some(tname), self.parse_type())
+        } else {
+            (None, first)
+        };
         self.expect_nl();
         self.expect_indent();
         let mut fns = Vec::new();
@@ -711,7 +894,11 @@ impl P {
             }
         }
         self.expect_dedent();
-        ImplItem { ty, fns }
+        ImplItem {
+            trait_name,
+            ty,
+            fns,
+        }
     }
 
     fn parse_extern(&mut self) -> ExternItem {
@@ -845,6 +1032,15 @@ impl P {
                 Stmt {
                     span,
                     kind: StmtKind::Loop { body },
+                }
+            }
+            Kind::KwUnsafe => {
+                self.bump();
+                self.expect_nl();
+                let body = self.parse_block();
+                Stmt {
+                    span,
+                    kind: StmtKind::Unsafe { body },
                 }
             }
             Kind::KwFor => self.parse_for(span),
@@ -1794,7 +1990,7 @@ impl P {
             while !matches!(self.kind(), Kind::Pipe | Kind::Eof) && self.errors.is_empty() {
                 let pspan = self.span();
                 let name = self.expect_ident("expected parameter");
-                let ty = if matches!(self.kind(), Kind::Ident(_) | Kind::LParen) {
+                let ty = if matches!(self.kind(), Kind::Ident(_) | Kind::LParen | Kind::LBracket) {
                     Some(self.parse_type())
                 } else {
                     None
@@ -2051,6 +2247,11 @@ fn renumber_item_list(items: &mut [Item], ids: &mut u32) {
                     renumber_item_list(nested, ids);
                 }
             }
+            Item::Trait(tr) => {
+                for f in &mut tr.fns {
+                    renumber_fn(f, ids);
+                }
+            }
             Item::Struct(_) | Item::Enum(_) | Item::Use(_) => {}
         }
     }
@@ -2085,7 +2286,7 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
             renumber_expr(cond, ids);
             renumber_block(body, ids);
         }
-        StmtKind::Loop { body } => renumber_block(body, ids),
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => renumber_block(body, ids),
         StmtKind::For {
             start, end, body, ..
         } => {

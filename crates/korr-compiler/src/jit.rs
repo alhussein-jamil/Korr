@@ -18,7 +18,13 @@ use crate::check::{apply, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
 
 fn supports_jit(ck: &Checked) -> bool {
+    if !ck.index.traits.is_empty() || !ck.index.impl_traits.is_empty() {
+        return false;
+    }
     for f in &ck.index.funcs {
+        if !f.generic_bounds.is_empty() {
+            return false;
+        }
         if let Some(body) = &f.body {
             if !block_jit_ok(ck, body) {
                 return false;
@@ -35,7 +41,7 @@ fn block_jit_ok(ck: &Checked, b: &AstBlock) -> bool {
 fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Let { pat, init, .. } => matches!(pat, Pat::Bind(_, _)) && expr_jit_ok(ck, init),
-        StmtKind::Const { .. } | StmtKind::Defer(_) => false,
+        StmtKind::Const { .. } | StmtKind::Defer(_) | StmtKind::Unsafe { .. } => false,
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_jit_ok(ck, e),
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
         StmtKind::Loop { body } => block_jit_ok(ck, body),
@@ -67,13 +73,16 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                 | Ty::Fn { .. }
                 | Ty::Byte
                 | Ty::Json
+                | Ty::Array(_, _)
                 | Ty::Infer
         ) {
             return false;
         }
         if let Ty::Named { path, .. } = ty {
             match path.last().map(String::as_str) {
-                Some("HashSet") => return false,
+                Some(
+                    "HashSet" | "TcpListener" | "TcpStream" | "Handle" | "Sender" | "Receiver",
+                ) => return false,
                 Some("Option") if !vec_pop_or_get_call(ck, e) && !map_get_or_remove_call(ck, e) => {
                     return false;
                 }
@@ -108,6 +117,9 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         }
         ExprKind::Interp(_) => false,
         ExprKind::Call { callee, args, .. } => {
+            if ck.trait_calls.contains_key(&e.id) {
+                return false;
+            }
             let args = ck
                 .resolved_calls
                 .get(&e.id)
@@ -147,6 +159,9 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "spawn"
                             | "channel"
                             | "exec"
+                            | "tcp_listen"
+                            | "tcp_connect"
+                            | "http_get"
                     )
                 {
                     return false;
@@ -242,10 +257,22 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
                 && matches!(name, "insert" | "get" | "contains_key" | "remove" | "len")
         }
         Some(Ty::Named { path, .. })
-            if matches!(path.last().map(String::as_str), Some("HashSet" | "Option")) =>
+            if matches!(
+                path.last().map(String::as_str),
+                Some(
+                    "HashSet"
+                        | "Option"
+                        | "TcpListener"
+                        | "TcpStream"
+                        | "Handle"
+                        | "Sender"
+                        | "Receiver"
+                )
+            ) =>
         {
             false
         }
+        Some(Ty::Array(_, _) | Ty::Param(_)) => false,
         _ => true,
     }
 }
@@ -403,7 +430,7 @@ fn walk_stmt(
             walk_expr(ck, cond, subst, out);
             walk_block(ck, body, subst, out);
         }
-        StmtKind::Loop { body } => walk_block(ck, body, subst, out),
+        StmtKind::Loop { body } | StmtKind::Unsafe { body } => walk_block(ck, body, subst, out),
         StmtKind::For {
             start, end, body, ..
         } => {
@@ -820,6 +847,7 @@ fn gen_stmt(
                 None
             }
         }
+        StmtKind::Unsafe { .. } => None,
     }
 }
 

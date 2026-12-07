@@ -20,6 +20,7 @@ pub(crate) enum Ty {
     String,
     Json,
     Vec(Box<Ty>),
+    Array(Box<Ty>, usize),
     Named {
         path: Vec<String>,
         args: Vec<Ty>,
@@ -54,6 +55,7 @@ impl Ty {
             Ty::String => "String".into(),
             Ty::Json => "Json".into(),
             Ty::Vec(t) => format!("Vec<{}>", t.korr()),
+            Ty::Array(t, n) => format!("[{}; {n}]", t.korr()),
             Ty::Named { path, args } => {
                 let n = path.last().cloned().unwrap_or_default();
                 if args.is_empty() {
@@ -93,6 +95,7 @@ impl Ty {
             Ty::String => "String".into(),
             Ty::Json => "KorrJson".into(),
             Ty::Vec(t) => format!("Vec<{}>", t.rust()),
+            Ty::Array(t, n) => format!("[{}; {n}]", t.rust()),
             Ty::Named { path, args } => {
                 let args_s = args.iter().map(Ty::rust).collect::<Vec<_>>().join(", ");
                 if path.last().map(String::as_str) == Some("HashMap") {
@@ -107,6 +110,11 @@ impl Ty {
                     format!("std::sync::mpsc::Sender<{args_s}>")
                 } else if path.last().map(String::as_str) == Some("Receiver") {
                     format!("std::sync::mpsc::Receiver<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("TcpListener") && args.is_empty()
+                {
+                    "KorrTcpListener".into()
+                } else if path.last().map(String::as_str) == Some("TcpStream") && args.is_empty() {
+                    "KorrTcpStream".into()
                 } else if args.is_empty() {
                     path.join("::")
                 } else {
@@ -155,6 +163,7 @@ pub(crate) struct ParamInfo {
 pub(crate) struct FuncInfo {
     pub path: Vec<String>,
     pub generics: Vec<String>,
+    pub generic_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
     pub abi: Option<String>,
@@ -162,6 +171,19 @@ pub(crate) struct FuncInfo {
     pub is_pub: bool,
     pub body: Option<Block>,
     pub fact: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TraitInfo {
+    pub path: Vec<String>,
+    pub fns: Vec<FuncInfo>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImplTraitInfo {
+    pub trait_name: String,
+    pub target_ty: Ty,
+    pub fns: Vec<FuncInfo>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +250,8 @@ pub(crate) struct Index {
     pub structs: Vec<StructInfo>,
     pub enums: Vec<EnumInfo>,
     pub consts: Vec<ConstInfo>,
+    pub traits: Vec<TraitInfo>,
+    pub impl_traits: Vec<ImplTraitInfo>,
     root: ModScope,
 }
 
@@ -241,6 +265,7 @@ pub(crate) const F_VARIANT: u8 = 7;
 pub(crate) const F_MODULE: u8 = 8;
 pub(crate) const F_BUILTIN: u8 = 9;
 pub(crate) const F_CONST: u8 = 10;
+pub(crate) const F_TRAIT: u8 = 11;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Fact {
@@ -272,6 +297,7 @@ pub(crate) struct Checked {
     pub const_is_fn: std::collections::HashSet<u32>,
     pub import_const_fns: std::collections::HashSet<Vec<String>>,
     pub resolved_calls: HashMap<u32, Vec<Expr>>,
+    pub trait_calls: HashMap<u32, FuncInfo>,
     pub try_coerce: std::collections::HashSet<u32>,
     pub debug_types: std::collections::HashSet<Vec<String>>,
     pub index: Index,
@@ -292,6 +318,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             const_is_fn: std::collections::HashSet::new(),
             import_const_fns: std::collections::HashSet::new(),
             resolved_calls: HashMap::new(),
+            trait_calls: HashMap::new(),
             try_coerce: std::collections::HashSet::new(),
             debug_types: std::collections::HashSet::new(),
             index: Index {
@@ -299,6 +326,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
                 structs: vec![],
                 enums: vec![],
                 consts: vec![],
+                traits: vec![],
+                impl_traits: vec![],
                 root: ModScope::new(),
             },
             facts: Vec::new(),
@@ -320,6 +349,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             const_is_fn: std::collections::HashSet::new(),
             import_const_fns: std::collections::HashSet::new(),
             resolved_calls: HashMap::new(),
+            trait_calls: HashMap::new(),
             try_coerce: std::collections::HashSet::new(),
             debug_types: std::collections::HashSet::new(),
             index: Index {
@@ -327,6 +357,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
                 structs: vec![],
                 enums: vec![],
                 consts: vec![],
+                traits: vec![],
+                impl_traits: vec![],
                 root: ModScope::new(),
             },
             facts: Vec::new(),
@@ -337,6 +369,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         structs: vec![],
         enums: vec![],
         consts: vec![],
+        traits: vec![],
+        impl_traits: vec![],
         root: ModScope::new(),
     };
     index_items(&program.items, &[], None, &mut index);
@@ -366,6 +400,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         import_const_fns: std::collections::HashSet::new(),
         checking_consts: std::collections::HashSet::new(),
         resolved_calls: HashMap::new(),
+        trait_calls: HashMap::new(),
         try_coerce: std::collections::HashSet::new(),
         debug_types: std::collections::HashSet::new(),
         scopes: vec![HashMap::new()],
@@ -373,6 +408,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         loans_w: vec![],
         ret: Ty::Unit,
         generics: vec![],
+        generic_bounds: vec![],
         mod_path: vec![],
         loop_depth: 0,
         capture: None,
@@ -397,6 +433,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         const_is_fn,
         import_const_fns,
         resolved_calls,
+        trait_calls,
         try_coerce,
         debug_types,
         facts,
@@ -413,6 +450,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         const_is_fn,
         import_const_fns,
         resolved_calls,
+        trait_calls,
         try_coerce,
         debug_types,
         index,
@@ -533,14 +571,32 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
                     sc.has_pub = true;
                 }
             }
+            Item::Trait(tr) => {
+                let path = join(prefix, &tr.name);
+                let fns = tr
+                    .fns
+                    .iter()
+                    .map(|f| build_func_info(f, &path, None, Some(&Ty::Param("Self".into()))))
+                    .collect();
+                index.traits.push(TraitInfo { path, fns });
+            }
             Item::Impl(im) => {
                 let ty = ty_of(&im.ty, &[]);
-                let tname = match &ty {
-                    Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-                    _ => String::new(),
-                };
+                let tname = ty_impl_key(&ty);
                 let mut p = prefix.to_vec();
                 p.push(tname);
+                if let Some(trait_name) = &im.trait_name {
+                    let fns = im
+                        .fns
+                        .iter()
+                        .map(|f| build_func_info(f, &p, None, Some(&ty)))
+                        .collect();
+                    index.impl_traits.push(ImplTraitInfo {
+                        trait_name: trait_name.clone(),
+                        target_ty: ty.clone(),
+                        fns,
+                    });
+                }
                 for f in &im.fns {
                     index_fn(f, &p, None, index);
                 }
@@ -584,9 +640,12 @@ fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, index: &mut
     }
 }
 
-fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Index) {
-    // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment.
-    let abi = abi.map(indexed_abi);
+fn build_func_info(
+    f: &FnItem,
+    prefix: &[String],
+    abi: Option<String>,
+    self_override: Option<&Ty>,
+) -> FuncInfo {
     let visible = if abi.as_deref() == Some("Rust") {
         last_path_seg(&f.name)
     } else {
@@ -598,7 +657,7 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
         .iter()
         .map(|p| {
             let ty = if p.is_self {
-                self_ty(prefix)
+                self_override.cloned().unwrap_or_else(|| self_ty(prefix))
             } else {
                 p.ty.as_ref()
                     .map(|t| ty_of(t, &f.generics))
@@ -619,10 +678,10 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
         .as_ref()
         .map(|t| ty_of(t, &f.generics))
         .unwrap_or(Ty::Unit);
-    let id = index.funcs.len();
-    index.funcs.push(FuncInfo {
+    FuncInfo {
         path,
         generics: f.generics.clone(),
+        generic_bounds: f.generic_bounds.clone(),
         params,
         ret,
         abi,
@@ -630,7 +689,15 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
         is_pub: f.is_pub,
         body: f.body.clone(),
         fact: u32::MAX,
-    });
+    }
+}
+
+fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Index) {
+    // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment.
+    let abi = abi.map(indexed_abi);
+    let info = build_func_info(f, prefix, abi, None);
+    let id = index.funcs.len();
+    index.funcs.push(info);
     let sc = scope_mut(&mut index.root, prefix);
     sc.funcs.push(id);
     if f.is_pub {
@@ -638,14 +705,39 @@ fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Inde
     }
 }
 
+fn ty_impl_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
+        Ty::Bool => "bool".into(),
+        Ty::Byte => "byte".into(),
+        Ty::Int => "int".into(),
+        Ty::Long => "long".into(),
+        Ty::Uint => "uint".into(),
+        Ty::Ulong => "ulong".into(),
+        Ty::Float => "float".into(),
+        Ty::String => "String".into(),
+        _ => ty.korr(),
+    }
+}
+
 fn self_ty(prefix: &[String]) -> Ty {
     // prefix ends with the type name for impl methods.
-    if prefix.is_empty() {
+    let Some(last) = prefix.last() else {
         return Ty::Unit;
-    }
-    Ty::Named {
-        path: vec![prefix.last().cloned().unwrap()],
-        args: vec![],
+    };
+    match last.as_str() {
+        "bool" => Ty::Bool,
+        "byte" => Ty::Byte,
+        "int" => Ty::Int,
+        "long" => Ty::Long,
+        "uint" => Ty::Uint,
+        "ulong" => Ty::Ulong,
+        "float" => Ty::Float,
+        "String" => Ty::String,
+        _ => Ty::Named {
+            path: vec![last.clone()],
+            args: vec![],
+        },
     }
 }
 
@@ -721,6 +813,7 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             "push", "pop", "len", "is_empty", "get", "insert", "remove", "contains", "sort",
             "sort_by", "reverse", "extend", "iter", "join", "first", "last", "clear", "slice",
         ],
+        Ty::Array(_, _) => vec!["len"],
         Ty::Json => vec![
             "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
         ],
@@ -754,7 +847,9 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             Some("Option") => vec!["unwrap_or", "is_some", "is_none", "ok_or"],
             Some("Handle") => vec!["join"],
             Some("Sender") => vec!["send"],
-            Some("Receiver") => vec!["recv"],
+            Some("Receiver") => vec!["recv", "try_recv", "recv_timeout"],
+            Some("TcpListener") => vec!["accept", "local_addr"],
+            Some("TcpStream") => vec!["write", "read_line", "read_all", "peer_addr"],
             _ => vec![],
         },
         Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
@@ -799,18 +894,6 @@ fn push_fact(
         test,
     });
     id
-}
-
-fn type_label(ty: &Type) -> String {
-    match &ty.kind {
-        TypeKind::Path(path, _) => path
-            .segs
-            .last()
-            .map(|seg| seg.name.clone())
-            .unwrap_or_default(),
-        TypeKind::Bang(ok, _) => type_label(ok),
-        _ => String::new(),
-    }
 }
 
 fn stamp_items(
@@ -930,8 +1013,24 @@ fn stamp_items(
                     index.consts[pos].fact = id;
                 }
             }
+            Item::Trait(tr) => {
+                let path = join(prefix, &tr.name);
+                let owner = path.join("::");
+                push_fact(
+                    facts,
+                    &tr.name,
+                    file,
+                    tr.name_span,
+                    &tr.name,
+                    None,
+                    F_TRAIT,
+                    format!("trait {}", tr.name),
+                    &owner,
+                    false,
+                );
+            }
             Item::Impl(im) => {
-                let tname = type_label(&im.ty);
+                let tname = ty_impl_key(&ty_of(&im.ty, &[]));
                 let mut next = prefix.to_vec();
                 next.push(tname);
                 for f in &im.fns {
@@ -1064,6 +1163,16 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "json_stringify" => "fn json_stringify(value r Json) String",
         "spawn" => "fn spawn(f fn() ) Handle",
         "channel" => "fn channel() (Sender<T>, Receiver<T>)",
+        "tcp_listen" => "fn tcp_listen(addr r String) TcpListener!Error",
+        "tcp_connect" => "fn tcp_connect(addr r String) TcpStream!Error",
+        "http_get" => "fn http_get(url r String) String!Error",
+        "try_recv" => "try_recv() Option<T>",
+        "recv_timeout" => "recv_timeout(ms r int) Option<T>",
+        "accept" => "accept() TcpStream!Error",
+        "local_addr" => "local_addr() String!Error",
+        "write" => "write(data r String) int!Error",
+        "read_all" => "read_all() String!Error",
+        "peer_addr" => "peer_addr() String!Error",
         "exit" => "fn exit(code r int)",
         "len" => "len() int",
         "push" => "push(value)",
@@ -1105,6 +1214,7 @@ fn scope_ref<'a>(root: &'a ModScope, prefix: &[String]) -> Option<&'a ModScope> 
 pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
     match &ty.kind {
         TypeKind::Tuple(xs) => Ty::Tuple(xs.iter().map(|t| ty_of(t, generics)).collect()),
+        TypeKind::Array(t, n) => Ty::Array(Box::new(ty_of(t, generics)), *n),
         TypeKind::Bang(ok, err) => Ty::Result(
             Box::new(ty_of(ok, generics)),
             Box::new(ty_of(err, generics)),
@@ -1353,6 +1463,23 @@ impl Index {
                 }
             }
         }
+        for tr in &mut self.traits {
+            for f in &mut tr.fns {
+                for p in &mut f.params {
+                    p.ty = fix(p.ty.clone());
+                }
+                f.ret = fix(f.ret.clone());
+            }
+        }
+        for im in &mut self.impl_traits {
+            im.target_ty = fix(im.target_ty.clone());
+            for f in &mut im.fns {
+                for p in &mut f.params {
+                    p.ty = fix(p.ty.clone());
+                }
+                f.ret = fix(f.ret.clone());
+            }
+        }
     }
 
     pub fn is_copy(&self, ty: &Ty) -> bool {
@@ -1380,6 +1507,7 @@ impl Index {
             | Ty::Infer => false,
             Ty::Result(a, b) => self.is_copy_seen(a, seen) && self.is_copy_seen(b, seen),
             Ty::Tuple(xs) => xs.iter().all(|t| self.is_copy_seen(t, seen)),
+            Ty::Array(t, _) => self.is_copy_seen(t, seen),
             Ty::Named { path, args } => {
                 if seen.iter().any(|p| p == path || p.last() == path.last()) {
                     return false;
@@ -1444,6 +1572,12 @@ fn ty_inline_recursive(
             }
             xs.iter()
                 .any(|t| ty_inline_recursive(index, t, structs, tys, depth + 1))
+        }
+        Ty::Array(t, _) => {
+            if depth >= MAX_TYPE_DEPTH {
+                return true;
+            }
+            ty_inline_recursive(index, t, structs, tys, depth + 1)
         }
         Ty::Named { path, args } => {
             if matches!(path.last().map(String::as_str), Some("HashMap" | "HashSet")) {
@@ -1516,6 +1650,7 @@ fn enum_field_boxed(enum_name: Option<&str>, ty: &Ty) -> bool {
 fn fix_ty(ty: Ty, canon: &dyn Fn(Vec<String>) -> Vec<String>) -> Ty {
     match ty {
         Ty::Vec(t) => Ty::Vec(Box::new(fix_ty(*t, canon))),
+        Ty::Array(t, n) => Ty::Array(Box::new(fix_ty(*t, canon)), n),
         Ty::Tuple(xs) => Ty::Tuple(xs.into_iter().map(|t| fix_ty(t, canon)).collect()),
         Ty::Iter(t) => Ty::Iter(Box::new(fix_ty(*t, canon))),
         Ty::Closure { params, ret } => Ty::Closure {
@@ -1543,6 +1678,7 @@ pub(crate) fn apply(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(n) => map.get(n).cloned().unwrap_or_else(|| ty.clone()),
         Ty::Vec(t) => Ty::Vec(Box::new(apply(t, map))),
+        Ty::Array(t, n) => Ty::Array(Box::new(apply(t, map)), *n),
         Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|t| apply(t, map)).collect()),
         Ty::Iter(t) => Ty::Iter(Box::new(apply(t, map))),
         Ty::Closure { params, ret } => Ty::Closure {
@@ -1593,6 +1729,7 @@ struct Ck<'a> {
     import_const_fns: std::collections::HashSet<Vec<String>>,
     checking_consts: std::collections::HashSet<Vec<String>>,
     resolved_calls: HashMap<u32, Vec<Expr>>,
+    trait_calls: HashMap<u32, FuncInfo>,
     try_coerce: std::collections::HashSet<u32>,
     debug_types: std::collections::HashSet<Vec<String>>,
     scopes: Vec<HashMap<String, Local>>,
@@ -1600,6 +1737,7 @@ struct Ck<'a> {
     loans_w: Vec<String>,
     ret: Ty,
     generics: Vec<String>,
+    generic_bounds: Vec<(String, Vec<String>)>,
     mod_path: Vec<String>,
     loop_depth: u32,
     capture: Option<Need>,
@@ -1788,10 +1926,7 @@ impl Ck<'_> {
                 Item::Fn(f) => self.check_fn_defaults(f, prefix),
                 Item::Impl(im) => {
                     let ty = ty_of(&im.ty, &[]);
-                    let tname = match &ty {
-                        Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-                        _ => String::new(),
-                    };
+                    let tname = ty_impl_key(&ty);
                     let mut p = prefix.to_vec();
                     p.push(tname);
                     for f in &im.fns {
@@ -1821,8 +1956,10 @@ impl Ck<'_> {
             return;
         };
         let generics = info.generics.clone();
+        let generic_bounds = info.generic_bounds.clone();
         let params = info.params.clone();
         self.generics = generics;
+        self.generic_bounds = generic_bounds;
         self.mod_path = prefix.to_vec();
         self.scopes = vec![HashMap::new()];
         self.loans_r.clear();
@@ -1871,17 +2008,18 @@ impl Ck<'_> {
             match item {
                 Item::Fn(f) => self.check_fn(f, prefix),
                 Item::Impl(im) => {
+                    if let Some(trait_name) = &im.trait_name {
+                        self.check_impl_trait(trait_name, im, prefix);
+                    }
                     let ty = ty_of(&im.ty, &[]);
-                    let tname = match &ty {
-                        Ty::Named { path, .. } => path.last().cloned().unwrap_or_default(),
-                        _ => String::new(),
-                    };
+                    let tname = ty_impl_key(&ty);
                     let mut p = prefix.to_vec();
                     p.push(tname);
                     for f in &im.fns {
                         self.check_fn(f, &p);
                     }
                 }
+                Item::Trait(_) => {}
                 Item::Mod(m) => {
                     let saved = self.file.clone();
                     if !m.origin.is_empty() {
@@ -1896,6 +2034,107 @@ impl Ck<'_> {
                 }
                 Item::Struct(s) => self.check_struct_finite(s, prefix),
                 Item::Const(_) | Item::Extern(_) | Item::Enum(_) | Item::Use(_) => {}
+            }
+        }
+    }
+
+    fn check_impl_trait(&mut self, trait_name: &str, im: &ImplItem, prefix: &[String]) {
+        let Some(tr) = self
+            .index
+            .traits
+            .iter()
+            .find(|t| t.path.last().map(String::as_str) == Some(trait_name))
+            .cloned()
+        else {
+            self.err(
+                im.ty.span,
+                "E_UNDEF",
+                format!("undefined trait {trait_name}"),
+            );
+            return;
+        };
+        let target_ty = ty_of(&im.ty, &[]);
+        let tname = ty_impl_key(&target_ty);
+        let mut p = prefix.to_vec();
+        p.push(tname);
+        for req in &tr.fns {
+            let mname = req.path.last().map(String::as_str).unwrap_or("");
+            let Some(impl_ast) = im.fns.iter().find(|f| f.name == mname) else {
+                self.err(
+                    im.ty.span,
+                    "E_TYPE",
+                    format!(
+                        "missing method {mname} in impl {trait_name} for {}",
+                        target_ty.korr()
+                    ),
+                );
+                continue;
+            };
+            let impl_info = build_func_info(impl_ast, &p, None, Some(&target_ty));
+            if impl_info.params.len() != req.params.len() {
+                self.err(
+                    impl_ast.span,
+                    "E_TYPE",
+                    format!(
+                        "method {mname} has {} parameters, trait {trait_name} expects {}",
+                        impl_info.params.len(),
+                        req.params.len()
+                    ),
+                );
+                continue;
+            }
+            for (i, (rp, ip)) in req.params.iter().zip(impl_info.params.iter()).enumerate() {
+                if rp.mode != ip.mode {
+                    self.err(
+                        impl_ast.span,
+                        "E_TYPE",
+                        format!(
+                            "method {mname} parameter {} mode mismatch: expected {}, found {}",
+                            i + 1,
+                            mode_word(rp.mode),
+                            mode_word(ip.mode)
+                        ),
+                    );
+                }
+                if rp.name != "self" && rp.ty != ip.ty {
+                    self.err(
+                        impl_ast.span,
+                        "E_TYPE",
+                        format!(
+                            "method {mname} parameter {} expects {}, found {}",
+                            i + 1,
+                            rp.ty.korr(),
+                            ip.ty.korr()
+                        ),
+                    );
+                }
+            }
+            if impl_info.ret != req.ret {
+                self.err(
+                    impl_ast.span,
+                    "E_TYPE",
+                    format!(
+                        "method {mname} returns {}, trait {trait_name} expects {}",
+                        impl_info.ret.korr(),
+                        req.ret.korr()
+                    ),
+                );
+            }
+        }
+        for impl_ast in &im.fns {
+            if !tr
+                .fns
+                .iter()
+                .any(|req| req.path.last().map(String::as_str) == Some(impl_ast.name.as_str()))
+            {
+                self.err(
+                    impl_ast.span,
+                    "E_TYPE",
+                    format!(
+                        "method {} is not a member of trait {trait_name}",
+                        impl_ast.name
+                    ),
+                );
             }
         }
     }
@@ -1920,12 +2159,32 @@ impl Ck<'_> {
             .funcs
             .iter()
             .find(|fn_| fn_.path == path)
-            .map(|info| (info.ret.clone(), info.generics.clone(), info.params.clone()));
-        let Some((ret, generics, params)) = info else {
+            .map(|info| {
+                (
+                    info.ret.clone(),
+                    info.generics.clone(),
+                    info.generic_bounds.clone(),
+                    info.params.clone(),
+                )
+            });
+        let Some((ret, generics, generic_bounds, params)) = info else {
             return;
         };
+        for (_, bounds) in &generic_bounds {
+            for b in bounds {
+                if !self
+                    .index
+                    .traits
+                    .iter()
+                    .any(|t| t.path.last().map(String::as_str) == Some(b.as_str()))
+                {
+                    self.err(f.span, "E_UNDEF", format!("undefined trait {b}"));
+                }
+            }
+        }
         self.ret = ret.clone();
         self.generics = generics;
+        self.generic_bounds = generic_bounds;
         self.mod_path = prefix.to_vec();
         self.scopes = vec![HashMap::new()];
         self.scope_facts = vec![Vec::new()];
@@ -2066,6 +2325,7 @@ impl Ck<'_> {
                 self.loop_depth -= 1;
                 Ty::Unit
             }
+            StmtKind::Unsafe { body } => self.check_block(body, expected),
             StmtKind::For {
                 name,
                 at,
@@ -2091,7 +2351,7 @@ impl Ck<'_> {
             StmtKind::ForIn { pat, iter, body } => {
                 let iter_ty = self.check_expr(iter, None, Need::Own);
                 let elem = match iter_ty {
-                    Ty::Vec(t) | Ty::Iter(t) => *t,
+                    Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => *t,
                     other => {
                         self.err(
                             iter.span,
@@ -2158,7 +2418,12 @@ impl Ck<'_> {
                 ty
             }
             StmtKind::Assign { place, op, expr } => {
-                let rhs = self.check_expr(expr, None, Need::Read);
+                let hint = if *op == AssignOp::Eq {
+                    self.assign_place_hint(place)
+                } else {
+                    None
+                };
+                let rhs = self.check_expr(expr, hint.as_ref(), Need::Read);
                 self.loans_r.clear();
                 self.loans_w.clear();
                 if *op == AssignOp::Eq {
@@ -2385,6 +2650,26 @@ impl Ck<'_> {
                 Ty::Bool
             }
             ExprKind::Repeat { value, count } => {
+                if let Some(Ty::Array(elem_ty, n)) = expected {
+                    let t = self.check_expr(value, Some(elem_ty), Need::Own);
+                    self.unify(elem_ty, &t, value.span, "array");
+                    let c = self.check_expr(count, Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &c, count.span, "repeat");
+                    match const_int(count) {
+                        Some(cnt) if cnt >= 0 && cnt as usize == *n => {}
+                        Some(cnt) => self.err(
+                            count.span,
+                            "E_TYPE",
+                            format!("expected array length {n}, found {cnt}"),
+                        ),
+                        None => self.err(
+                            count.span,
+                            "E_TYPE",
+                            "fixed-size array length must be constant".into(),
+                        ),
+                    }
+                    return Ty::Array(elem_ty.clone(), *n);
+                }
                 let want = match expected {
                     Some(Ty::Vec(t)) => Some((**t).clone()),
                     _ => None,
@@ -2395,6 +2680,20 @@ impl Ck<'_> {
                 Ty::Vec(Box::new(t))
             }
             ExprKind::List(items) => {
+                if let Some(Ty::Array(elem_ty, n)) = expected {
+                    for it in items {
+                        let t = self.check_expr(it, Some(elem_ty), Need::Own);
+                        self.unify(elem_ty, &t, it.span, "array");
+                    }
+                    if items.len() != *n {
+                        self.err(
+                            e.span,
+                            "E_TYPE",
+                            format!("expected array of length {n}, found {}", items.len()),
+                        );
+                    }
+                    return Ty::Array(elem_ty.clone(), *n);
+                }
                 let want = match expected {
                     Some(Ty::Vec(t)) => Some((**t).clone()),
                     _ => None,
@@ -2763,6 +3062,9 @@ impl Ck<'_> {
                         | "bit_not"
                         | "json_parse"
                         | "json_stringify"
+                        | "tcp_listen"
+                        | "tcp_connect"
+                        | "http_get"
                 )
             {
                 self.reject_named_args(arg_names, span);
@@ -2984,6 +3286,9 @@ impl Ck<'_> {
                     "json_stringify",
                     "spawn",
                     "channel",
+                    "tcp_listen",
+                    "tcp_connect",
+                    "http_get",
                 ];
                 let user_fns = self
                     .index
@@ -3149,7 +3454,49 @@ impl Ck<'_> {
                 self.refine_local(a, want);
             }
         }
+        for (tvar, bounds) in &func.generic_bounds {
+            let Some(concrete) = subst.get(tvar) else {
+                continue;
+            };
+            if matches!(concrete, Ty::Infer | Ty::Never) {
+                continue;
+            }
+            for trait_name in bounds {
+                if !self.type_implements_trait(concrete, trait_name) {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        format!("{} does not implement {trait_name}", concrete.korr()),
+                    );
+                }
+            }
+        }
         subst
+    }
+
+    fn type_implements_trait(&self, ty: &Ty, trait_name: &str) -> bool {
+        if let Ty::Param(tvar) = ty {
+            return self
+                .generic_bounds
+                .iter()
+                .find(|(n, _)| n == tvar)
+                .is_some_and(|(_, bs)| bs.iter().any(|b| b == trait_name));
+        }
+        self.index
+            .impl_traits
+            .iter()
+            .any(|it| it.trait_name == trait_name && Self::impl_target_matches(&it.target_ty, ty))
+    }
+
+    fn impl_target_matches(target: &Ty, concrete: &Ty) -> bool {
+        match (target, concrete) {
+            (Ty::Named { path: p1, args: a1 }, Ty::Named { path: p2, args: a2 }) => {
+                (p1 == p2 || p1.last() == p2.last())
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2).all(|(x, y)| Self::ty_matches(x, y))
+            }
+            _ => target == concrete,
+        }
     }
 
     fn call_value(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
@@ -3499,6 +3846,39 @@ impl Ck<'_> {
                     self.unify(&Ty::Json, &t, args[0].span, name);
                 }
                 Ty::String
+            }
+            "tcp_listen" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["TcpListener".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                )
+            }
+            "tcp_connect" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["TcpStream".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                )
+            }
+            "http_get" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
             }
             "keys" => {
                 if let Some(a) = args.first() {
@@ -3940,6 +4320,14 @@ impl Ck<'_> {
         if let Ty::Vec(inner) = base {
             return self.vec_method(inner, recv, name, args, span);
         }
+        if let Ty::Array(_, _) = base {
+            if name == "len" {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                return Some(Ty::Int);
+            }
+            return None;
+        }
         if base == &Ty::String {
             return self.string_method(recv, name, args, span);
         }
@@ -3967,6 +4355,12 @@ impl Ck<'_> {
             }
             if path.last().map(String::as_str) == Some("Receiver") && targs.len() == 1 {
                 return self.receiver_method(&targs[0], recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("TcpListener") && targs.is_empty() {
+                return self.tcp_listener_method(recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("TcpStream") && targs.is_empty() {
+                return self.tcp_stream_method(recv, name, args, span);
             }
         }
         if let Ty::Result(ok, err) = base {
@@ -4734,12 +5128,75 @@ impl Ck<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<Ty> {
-        if name != "recv" {
-            return None;
+        match name {
+            "recv" | "try_recv" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(self.option_of(elem.clone()))
+            }
+            "recv_timeout" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Some(self.option_of(elem.clone()))
+            }
+            _ => None,
         }
-        self.reborrow(recv, Need::R);
-        self.expect_args(args, 0, span, name);
-        Some(self.option_of(elem.clone()))
+    }
+
+    fn tcp_listener_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "accept" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["TcpStream".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                ))
+            }
+            "local_addr" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            _ => None,
+        }
+    }
+
+    fn tcp_stream_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "write" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &got, args[0].span, name);
+                }
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+            }
+            "read_line" | "read_all" | "peer_addr" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4759,8 +5216,74 @@ impl Ck<'_> {
             self.exprs.insert(callee_id, ty.clone());
             return ty;
         }
-        if let Ty::Named { path, .. } = base {
-            let tname = path.last().map(String::as_str).unwrap_or("");
+        if let Ty::Param(tvar) = base {
+            let bounds: Vec<String> = self
+                .generic_bounds
+                .iter()
+                .find(|(n, _)| n == tvar)
+                .map(|(_, bs)| bs.clone())
+                .unwrap_or_default();
+            for b in bounds {
+                if let Some(tr) = self
+                    .index
+                    .traits
+                    .iter()
+                    .find(|t| t.path.last().map(String::as_str) == Some(b.as_str()))
+                {
+                    if let Some(m) = tr
+                        .fns
+                        .iter()
+                        .find(|f| f.path.last().map(String::as_str) == Some(name))
+                        .cloned()
+                    {
+                        let self_mode = m.params.first().map(|p| p.mode).unwrap_or(Mode::R);
+                        let need = match self_mode {
+                            Mode::W => Need::W,
+                            Mode::Own => Need::Own,
+                            Mode::R => Need::R,
+                        };
+                        self.reborrow(recv, need);
+                        let rest: Vec<ParamInfo> = m.params.iter().skip(1).cloned().collect();
+                        let dummy = FuncInfo {
+                            path: m.path.clone(),
+                            generics: m.generics.clone(),
+                            generic_bounds: m.generic_bounds.clone(),
+                            params: rest,
+                            ret: m.ret.clone(),
+                            abi: None,
+                            test: false,
+                            is_pub: false,
+                            body: None,
+                            fact: m.fact,
+                        };
+                        let ret = if let Some(resolved) =
+                            self.resolve_call_args(&dummy, args, arg_names, span)
+                        {
+                            let subst = self.infer_call_resolved(&dummy, &resolved, span);
+                            self.resolved_calls
+                                .insert(call_id, resolved.into_iter().map(|(e, _)| e).collect());
+                            apply(&m.ret, &subst)
+                        } else {
+                            m.ret.clone()
+                        };
+                        self.trait_calls.insert(call_id, m);
+                        self.exprs.insert(callee_id, ret.clone());
+                        return ret;
+                    }
+                }
+            }
+        }
+        if let Ty::Named { .. }
+        | Ty::Int
+        | Ty::Long
+        | Ty::Uint
+        | Ty::Ulong
+        | Ty::Byte
+        | Ty::Bool
+        | Ty::Float
+        | Ty::String = base
+        {
+            let tname = ty_impl_key(base);
             if let Some(func) = self
                 .index
                 .funcs
@@ -4783,6 +5306,7 @@ impl Ck<'_> {
                 let dummy = FuncInfo {
                     path: func.path.clone(),
                     generics: func.generics.clone(),
+                    generic_bounds: func.generic_bounds.clone(),
                     params: rest,
                     ret: func.ret.clone(),
                     abi: None,
@@ -5003,7 +5527,7 @@ impl Ck<'_> {
         let idx = self.check_expr(index, Some(&Ty::Int), Need::Read);
         self.unify(&Ty::Int, &idx, index.span, "index");
         match base {
-            Ty::Vec(inner) => *inner,
+            Ty::Vec(inner) | Ty::Array(inner, _) => *inner,
             other => {
                 self.err(
                     span,
@@ -5044,6 +5568,35 @@ impl Ck<'_> {
                 self.err(span, "E_TYPE", format!("no field {name}"));
                 Ty::Unit
             }
+        }
+    }
+
+    fn assign_place_hint(&self, place: &Expr) -> Option<Ty> {
+        match &place.kind {
+            ExprKind::Path(p) if p.segs.len() == 1 => {
+                self.lookup_local(&p.segs[0].name).map(|l| l.ty.clone())
+            }
+            ExprKind::Field { expr, name, .. } => {
+                let base = self.assign_place_hint(expr)?;
+                let Ty::Named { path, args } = base else {
+                    return None;
+                };
+                let s = self
+                    .index
+                    .structs
+                    .iter()
+                    .find(|s| s.path == path || s.path.last() == path.last())?;
+                let map = subst_map(&s.generics, &args);
+                s.fields
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, t)| apply(t, &map))
+            }
+            ExprKind::Index { expr, .. } => match self.assign_place_hint(expr)? {
+                Ty::Vec(inner) | Ty::Array(inner, _) => Some(*inner),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -5277,7 +5830,7 @@ impl Ck<'_> {
     fn has_infer(ty: &Ty) -> bool {
         match ty {
             Ty::Infer => true,
-            Ty::Vec(t) | Ty::Iter(t) => Self::has_infer(t),
+            Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => Self::has_infer(t),
             Ty::Result(a, b) => Self::has_infer(a) || Self::has_infer(b),
             Ty::Tuple(xs) => xs.iter().any(Self::has_infer),
             Ty::Named { args, .. } => args.iter().any(Self::has_infer),
@@ -5299,6 +5852,7 @@ impl Ck<'_> {
         }
         match (want, got) {
             (Ty::Vec(a), Ty::Vec(b)) | (Ty::Iter(a), Ty::Iter(b)) => Self::ty_matches(a, b),
+            (Ty::Array(a, na), Ty::Array(b, nb)) => na == nb && Self::ty_matches(a, b),
             (Ty::Result(ao, ae), Ty::Result(bo, be)) => {
                 Self::ty_matches(ao, bo) && Self::ty_matches(ae, be)
             }
@@ -5513,7 +6067,7 @@ impl Ck<'_> {
                     self.mark_debug_ty(a);
                 }
             }
-            Ty::Vec(t) | Ty::Iter(t) => self.mark_debug_ty(t),
+            Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => self.mark_debug_ty(t),
             Ty::Result(a, b) => {
                 self.mark_debug_ty(a);
                 self.mark_debug_ty(b);
@@ -5687,6 +6241,13 @@ fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
         Ty::Vec(p) => {
             if let Ty::Vec(g) = got {
                 bind_subst(p, g, subst);
+            }
+        }
+        Ty::Array(p, np) => {
+            if let Ty::Array(g, ng) = got {
+                if np == ng {
+                    bind_subst(p, g, subst);
+                }
             }
         }
         Ty::Result(a, b) => {

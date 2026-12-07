@@ -49,7 +49,7 @@ pub(crate) fn emit_checked(checked: &Checked) -> Result<String, String> {
         &mut files,
         "main.rs",
     );
-    if out.buf.contains("korr_") {
+    if out.buf.contains("korr_") || out.buf.contains("Korr") {
         Ok(format!("{PRELUDE}{}", out.buf))
     } else {
         Ok(out.buf)
@@ -270,6 +270,122 @@ pub fn korr_exec(cmd: &str, args: &[String]) -> Result<String, String> {
 #[allow(dead_code)]
 pub fn korr_channel<T>() -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Receiver<T>) {
     std::sync::mpsc::channel()
+}
+#[allow(dead_code)]
+pub struct KorrTcpListener(pub std::net::TcpListener);
+#[allow(dead_code)]
+impl KorrTcpListener {
+    pub fn accept(&self) -> Result<KorrTcpStream, String> {
+        self.0
+            .accept()
+            .map(|(s, _)| KorrTcpStream(s))
+            .map_err(|e| e.to_string())
+    }
+    pub fn local_addr(&self) -> Result<String, String> {
+        self.0
+            .local_addr()
+            .map(|a| a.to_string())
+            .map_err(|e| e.to_string())
+    }
+}
+#[allow(dead_code)]
+pub struct KorrTcpStream(pub std::net::TcpStream);
+#[allow(dead_code)]
+impl KorrTcpStream {
+    pub fn write(&self, data: &str) -> Result<i32, String> {
+        use std::io::Write;
+        let mut s = &self.0;
+        s.write_all(data.as_bytes())
+            .map(|_| data.len() as i32)
+            .map_err(|e| e.to_string())
+    }
+    pub fn read_line(&self) -> Result<String, String> {
+        use std::io::Read;
+        let mut s = &self.0;
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 1];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    bytes.push(buf[0]);
+                    if buf[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if bytes.ends_with(b"\n") {
+            bytes.pop();
+            if bytes.ends_with(b"\r") {
+                bytes.pop();
+            }
+        }
+        String::from_utf8(bytes).map_err(|e| e.to_string())
+    }
+    pub fn read_all(&self) -> Result<String, String> {
+        use std::io::Read;
+        let mut s = &self.0;
+        let mut out = String::new();
+        s.read_to_string(&mut out)
+            .map(|_| out)
+            .map_err(|e| e.to_string())
+    }
+    pub fn peer_addr(&self) -> Result<String, String> {
+        self.0
+            .peer_addr()
+            .map(|a| a.to_string())
+            .map_err(|e| e.to_string())
+    }
+}
+#[allow(dead_code)]
+pub fn korr_tcp_listen(addr: &str) -> Result<KorrTcpListener, String> {
+    std::net::TcpListener::bind(addr)
+        .map(KorrTcpListener)
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_tcp_connect(addr: &str) -> Result<KorrTcpStream, String> {
+    std::net::TcpStream::connect(addr)
+        .map(KorrTcpStream)
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_http_get(url: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "unsupported url scheme".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let has_port = if let Some(after) = authority.strip_prefix('[') {
+        after.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    let addr = if has_port {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let mut stream = std::net::TcpStream::connect(&addr).map_err(|e| e.to_string())?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        Ok(String::from_utf8_lossy(&resp[pos + 4..]).into_owned())
+    } else if let Some(pos) = resp.windows(2).position(|w| w == b"\n\n") {
+        Ok(String::from_utf8_lossy(&resp[pos + 2..]).into_owned())
+    } else {
+        Err("invalid http response".into())
+    }
 }
 
 #[allow(dead_code)]
@@ -680,6 +796,7 @@ fn emit_items(
         match item {
             Item::Struct(s) => emit_struct(out, ck, s, prefix),
             Item::Enum(e) => emit_enum(out, ck, e, prefix),
+            Item::Trait(tr) => emit_trait(out, ck, tr, prefix),
             Item::Const(c) => emit_const_item(out, ck, c, prefix),
             Item::Fn(f) => emit_fn(out, ck, f, prefix, f.is_pub || !prefix.is_empty(), None),
             Item::Impl(im) => emit_impl(out, ck, im, prefix),
@@ -774,6 +891,9 @@ fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
         || s.fields
             .iter()
             .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics)));
+    if s.repr_c {
+        out.line("#[repr(C)]");
+    }
     let need_debug = ck.debug_types.contains(&join_path(prefix, &s.name));
     match (is_copy, need_debug) {
         (true, true) => out.line("#[derive(Clone, Copy, Debug)]"),
@@ -848,6 +968,39 @@ fn gen_list(g: &[String]) -> String {
     }
 }
 
+fn gen_list_bounded(g: &[String], bounds: &[(String, Vec<String>)]) -> String {
+    if g.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = g
+        .iter()
+        .map(|name| {
+            if let Some((_, bs)) = bounds.iter().find(|(n, _)| n == name) {
+                if !bs.is_empty() {
+                    return format!("{name}: {}", bs.join(" + "));
+                }
+            }
+            name.clone()
+        })
+        .collect();
+    format!("<{}>", parts.join(", "))
+}
+
+fn emit_trait(out: &mut Out, ck: &Checked, tr: &TraitItem, prefix: &[String]) {
+    let vis = if tr.is_pub || !prefix.is_empty() {
+        "pub "
+    } else {
+        ""
+    };
+    out.line(&format!("{vis}trait {} {{", tr.name));
+    out.level += 1;
+    for f in &tr.fns {
+        emit_fn(out, ck, f, prefix, false, None);
+    }
+    out.level -= 1;
+    out.line("}");
+}
+
 fn emit_fn(
     out: &mut Out,
     ck: &Checked,
@@ -881,7 +1034,7 @@ fn emit_fn(
     }
     sig.push_str("fn ");
     sig.push_str(if entry { "korr_entry" } else { f.name.as_str() });
-    sig.push_str(&gen_list(&f.generics));
+    sig.push_str(&gen_list_bounded(&f.generics, &f.generic_bounds));
     sig.push('(');
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {
@@ -942,10 +1095,19 @@ fn emit_param(ck: &Checked, p: &Param, generics: &[String]) -> String {
 
 fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
     let ty = ty_of(&im.ty, &[]).rust();
-    out.line(&format!("impl {ty} {{"));
+    if let Some(trait_name) = &im.trait_name {
+        out.line(&format!("impl {trait_name} for {ty} {{"));
+    } else {
+        out.line(&format!("impl {ty} {{"));
+    }
     out.level += 1;
     for f in &im.fns {
-        emit_fn(out, ck, f, prefix, f.is_pub || !prefix.is_empty(), None);
+        let public = if im.trait_name.is_some() {
+            false
+        } else {
+            f.is_pub || !prefix.is_empty()
+        };
+        emit_fn(out, ck, f, prefix, public, None);
     }
     out.level -= 1;
     out.line("}");
@@ -1138,6 +1300,13 @@ fn emit_stmt(out: &mut Out, ck: &Checked, s: &Stmt, prefix: &[String], tail: boo
             out.line("loop {");
             out.level += 1;
             emit_block(out, ck, body, prefix, false);
+            out.level -= 1;
+            out.line("}");
+        }
+        StmtKind::Unsafe { body } => {
+            out.line("unsafe {");
+            out.level += 1;
+            emit_block(out, ck, body, prefix, tail);
             out.level -= 1;
             out.line("}");
         }
@@ -1459,11 +1628,15 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
             format!("{kw}|{ps}| {}", emit_expr(ck, body, prefix))
         }
         ExprKind::Repeat { value, count } => {
-            format!(
-                "vec![{}; ({}) as usize]",
-                emit_expr(ck, value, prefix),
-                emit_expr(ck, count, prefix)
-            )
+            if let Some(Ty::Array(_, n)) = ck.exprs.get(&e.id) {
+                format!("[{}; {n}]", emit_expr(ck, value, prefix))
+            } else {
+                format!(
+                    "vec![{}; ({}) as usize]",
+                    emit_expr(ck, value, prefix),
+                    emit_expr(ck, count, prefix)
+                )
+            }
         }
         ExprKind::List(items) => {
             let xs = items
@@ -1471,7 +1644,11 @@ fn emit_expr(ck: &Checked, e: &Expr, prefix: &[String]) -> String {
                 .map(|i| emit_expr(ck, i, prefix))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("vec![{xs}]")
+            if matches!(ck.exprs.get(&e.id), Some(Ty::Array(_, _))) {
+                format!("[{xs}]")
+            } else {
+                format!("vec![{xs}]")
+            }
         }
         ExprKind::Let { pat, expr } => {
             format!(
@@ -1658,6 +1835,7 @@ fn emit_std_method(
         }
         (Ty::Vec(_), "reverse") => format!("{r}.reverse()"),
         (Ty::Vec(_), "extend") => format!("{r}.extend({a0})"),
+        (Ty::Array(_, _), "len") => format!("({r}.len() as i32)"),
         (Ty::Named { path, .. }, "get") if path.last().map(String::as_str) == Some("HashMap") => {
             format!("{r}.get(&{a0}).cloned()")
         }
@@ -1783,6 +1961,46 @@ fn emit_std_method(
         }
         (Ty::Named { path, .. }, "recv") if path.last().map(String::as_str) == Some("Receiver") => {
             format!("{r}.recv().ok()")
+        }
+        (Ty::Named { path, .. }, "try_recv")
+            if path.last().map(String::as_str) == Some("Receiver") =>
+        {
+            format!("{r}.try_recv().ok()")
+        }
+        (Ty::Named { path, .. }, "recv_timeout")
+            if path.last().map(String::as_str) == Some("Receiver") =>
+        {
+            format!("{r}.recv_timeout(std::time::Duration::from_millis(({a0}).max(0) as u64)).ok()")
+        }
+        (Ty::Named { path, .. }, "accept")
+            if path.last().map(String::as_str) == Some("TcpListener") =>
+        {
+            format!("{r}.accept()")
+        }
+        (Ty::Named { path, .. }, "local_addr")
+            if path.last().map(String::as_str) == Some("TcpListener") =>
+        {
+            format!("{r}.local_addr()")
+        }
+        (Ty::Named { path, .. }, "write")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.write(&{a0})")
+        }
+        (Ty::Named { path, .. }, "read_line")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.read_line()")
+        }
+        (Ty::Named { path, .. }, "read_all")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.read_all()")
+        }
+        (Ty::Named { path, .. }, "peer_addr")
+            if path.last().map(String::as_str) == Some("TcpStream") =>
+        {
+            format!("{r}.peer_addr()")
         }
         _ => return None,
     };
@@ -1912,6 +2130,18 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
                     rendered.first().cloned().unwrap_or_default()
                 )),
                 "channel" => Some(format!("korr_channel::<{}>()", channel_type_arg(ck, call))),
+                "tcp_listen" => Some(format!(
+                    "korr_tcp_listen(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "tcp_connect" => Some(format!(
+                    "korr_tcp_connect(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
+                "http_get" => Some(format!(
+                    "korr_http_get(&{})",
+                    rendered.first().cloned().unwrap_or_default()
+                )),
                 _ => None,
             };
             if let Some(text) = builtin {
@@ -1937,7 +2167,7 @@ fn emit_call(ck: &Checked, callee: &Expr, args: &[Expr], call: &Expr, prefix: &[
     let args_s = args
         .iter()
         .enumerate()
-        .map(|(i, a)| emit_arg(ck, callee, i, a, prefix))
+        .map(|(i, a)| emit_arg(ck, callee, call.id, i, a, prefix))
         .collect::<Vec<_>>()
         .join(", ");
     let mut callee_s = emit_expr(ck, callee, prefix);
@@ -2014,8 +2244,17 @@ fn emit_variant_call(
     Some(format!("{qual}({rendered})"))
 }
 
-fn emit_arg(ck: &Checked, callee: &Expr, index: usize, arg: &Expr, prefix: &[String]) -> String {
-    let mode = arg_mode(ck, callee, index, prefix);
+fn emit_arg(
+    ck: &Checked,
+    callee: &Expr,
+    call_id: u32,
+    index: usize,
+    arg: &Expr,
+    prefix: &[String],
+) -> String {
+    let info = arg_param_info(ck, callee, call_id, index);
+    let mode = info.map(|(m, _)| m);
+    let is_param = info.is_some_and(|(_, p)| p);
     let text = if matches!(mode, Some(Mode::R | Mode::W)) {
         emit_place(ck, arg, prefix)
     } else {
@@ -2030,24 +2269,37 @@ fn emit_arg(ck: &Checked, callee: &Expr, index: usize, arg: &Expr, prefix: &[Str
             }
         }
         Some(Mode::R) => {
-            if ck.place_mode.get(&arg.id) == Some(&Mode::R)
+            let ty = ck.exprs.get(&arg.id);
+            if is_param {
+                let already_ref = ck.place_mode.get(&arg.id) == Some(&Mode::W)
+                    || (ck.place_mode.get(&arg.id) == Some(&Mode::R)
+                        && ty.is_some_and(|t| !ck.index.is_copy(t)));
+                if already_ref {
+                    text
+                } else {
+                    format!("&{text}")
+                }
+            } else if ck.place_mode.get(&arg.id) == Some(&Mode::R)
                 || ck.place_mode.get(&arg.id) == Some(&Mode::W)
             {
                 text
+            } else if ty.is_some_and(|t| !ck.index.is_copy(t)) {
+                format!("&{text}")
             } else {
-                let ty = ck.exprs.get(&arg.id);
-                if ty.is_some_and(|t| !ck.index.is_copy(t)) {
-                    format!("&{text}")
-                } else {
-                    text
-                }
+                text
             }
         }
         _ => text,
     }
 }
 
-fn arg_mode(ck: &Checked, callee: &Expr, index: usize, _prefix: &[String]) -> Option<Mode> {
+fn arg_param_info(ck: &Checked, callee: &Expr, call_id: u32, index: usize) -> Option<(Mode, bool)> {
+    if let Some(func) = ck.trait_calls.get(&call_id) {
+        return func
+            .params
+            .get(index + 1)
+            .map(|p| (p.mode, matches!(p.ty, Ty::Param(_))));
+    }
     if let ExprKind::Field { expr, name, .. } = &callee.kind {
         if let Some(Ty::Named { path, .. }) = ck.exprs.get(&expr.id) {
             let tname = path.last().map(String::as_str)?;
@@ -2056,7 +2308,10 @@ fn arg_mode(ck: &Checked, callee: &Expr, index: usize, _prefix: &[String]) -> Op
                     && f.path[f.path.len() - 2] == tname
                     && f.path.last().map(String::as_str) == Some(name.as_str())
             })?;
-            return func.params.get(index + 1).map(|p| p.mode);
+            return func
+                .params
+                .get(index + 1)
+                .map(|p| (p.mode, matches!(p.ty, Ty::Param(_))));
         }
         return None;
     }
@@ -2065,7 +2320,9 @@ fn arg_mode(ck: &Checked, callee: &Expr, index: usize, _prefix: &[String]) -> Op
     };
     let names: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
     let func = ck.funcs_named(&names)?;
-    func.params.get(index).map(|p| p.mode)
+    func.params
+        .get(index)
+        .map(|p| (p.mode, matches!(p.ty, Ty::Param(_))))
 }
 
 fn is_extern_c(ck: &Checked, callee: &Expr, _prefix: &[String]) -> bool {

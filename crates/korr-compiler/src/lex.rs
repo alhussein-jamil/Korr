@@ -14,6 +14,7 @@ pub(crate) enum Kind {
     /// String with interpolation holes. Hole text is raw source, not yet parsed.
     Template(Vec<TplPart>),
     AtTest,
+    AtRepr,
     Indent,
     Dedent,
     Newline,
@@ -85,6 +86,8 @@ pub(crate) enum Kind {
     KwPub,
     KwConst,
     KwDefer,
+    KwTrait,
+    KwUnsafe,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -377,18 +380,22 @@ fn lex_one(
             *col += 1;
         }
         let name = std::str::from_utf8(&b[begin..*i]).unwrap();
-        if name != "test" {
-            return Err(Diag {
-                code: "E_PARSE",
-                line: *line,
-                col: start_col,
-                message: "expected @test".into(),
-                fix: None,
-                file: String::new(),
-            });
-        }
+        let kind = match name {
+            "test" => Kind::AtTest,
+            "repr" => Kind::AtRepr,
+            _ => {
+                return Err(Diag {
+                    code: "E_PARSE",
+                    line: *line,
+                    col: start_col,
+                    message: "expected @test or @repr".into(),
+                    fix: None,
+                    file: String::new(),
+                });
+            }
+        };
         return Ok(Tok {
-            kind: Kind::AtTest,
+            kind,
             line: *line,
             col: start_col,
             width: 0,
@@ -845,6 +852,8 @@ fn keyword(name: &str) -> Option<Kind> {
         "pub" => Kind::KwPub,
         "const" => Kind::KwConst,
         "defer" => Kind::KwDefer,
+        "trait" => Kind::KwTrait,
+        "unsafe" => Kind::KwUnsafe,
         _ => return None,
     })
 }
