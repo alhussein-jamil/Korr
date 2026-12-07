@@ -1,0 +1,93 @@
+name: publish-extension
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Generate icon theme fallback if Seti is absent
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, shutil
+          from pathlib import Path
+
+          icons = Path("editors/vscode/icons")
+          icons.mkdir(parents=True, exist_ok=True)
+          seti_json = Path("/usr/share/cursor/resources/app/extensions/theme-seti/icons/vs-seti-icon-theme.json")
+          seti_font = Path("/usr/share/cursor/resources/app/extensions/theme-seti/icons/seti.woff")
+
+          if seti_json.is_file() and seti_font.is_file():
+              theme = json.loads(seti_json.read_text())
+              shutil.copyfile(seti_font, icons / "seti.woff")
+              theme.setdefault("iconDefinitions", {})["_korr"] = {"iconPath": "./korr.svg"}
+              theme.setdefault("fileExtensions", {})["kr"] = "_korr"
+              theme.setdefault("languageIds", {})["korr"] = "_korr"
+              theme["showLanguageModeIcons"] = True
+          else:
+              theme = {
+                  "iconDefinitions": {"_korr": {"iconPath": "./korr.svg"}},
+                  "fileExtensions": {"kr": "_korr"},
+                  "languageIds": {"korr": "_korr"},
+                  "showLanguageModeIcons": True,
+              }
+
+          (icons / "korr-seti.json").write_text(json.dumps(theme, separators=(",", ":")))
+          print("Generated", icons / "korr-seti.json")
+          PY
+
+      - name: Validate editor package layout
+        run: ./editors/package.sh
+
+      - name: Install @vscode/vsce and ovsx
+        run: npm install -g @vscode/vsce ovsx
+
+      - name: Package korr.vsix
+        run: |
+          set -euo pipefail
+          (cd editors/vscode && npx @vscode/vsce package --out ../../korr.vsix)
+          ls -lh korr.vsix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: korr-vsix
+          path: korr.vsix
+          if-no-files-found: error
+
+      - name: Publish to VS Code Marketplace
+        if: ${{ secrets.VSCE_PAT != '' }}
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx @vscode/vsce publish --packagePath korr.vsix -p "$VSCE_PAT"
+
+      - name: Skip VS Code Marketplace publish (no secret)
+        if: ${{ secrets.VSCE_PAT == '' }}
+        run: echo "::notice::VSCE_PAT secret is not set; skipping VS Code Marketplace publish."
+
+      - name: Publish to Open VSX
+        if: ${{ secrets.OVSX_PAT != '' }}
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx ovsx publish korr.vsix -p "$OVSX_PAT"
+
+      - name: Skip Open VSX publish (no secret)
+        if: ${{ secrets.OVSX_PAT == '' }}
+        run: echo "::notice::OVSX_PAT secret is not set; skipping Open VSX publish."

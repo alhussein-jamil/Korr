@@ -55,3 +55,27 @@ jobs:
               exit 1
             fi
           done
+
+  cross-platform:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        shell: bash
+        run: cargo build -p korr-cli --release
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace
+      - name: Smoke check examples/e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          json=$(./target/release/korr check examples/e2e)
+          test "$json" = '{"errors":[]}'
+          ./target/release/korr test examples/e2e

@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Korr — Token-Efficient Systems Language for Humans &amp; Agents</title>
+  <meta name="description" content="Korr (.kr): 2-space indentation, explicit r/w/own ownership, T!(E1|E2) error unions, colorless select, Cranelift JIT tests, and native Rust + LLVM lowering.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23E0913A' d='M7 4h4.2v9.1L22.2 4H27L14.8 16 27 28h-4.8L11.2 18.7V28H7V4z'/%3E%3Cpath fill='%237EB8C9' d='M5 6h1.4v20H5V6z'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #141921;
+      --bg-elev: #1A212C;
+      --bg-code: #0F131A;
+      --border: #283242;
+      --text: #E6ECF4;
+      --muted: #93A1B5;
+      --copper: #E0913A;
+      --copper-dim: rgba(224, 145, 58, 0.14);
+      --teal: #7EB8C9;
+      --teal-dim: rgba(126, 184, 201, 0.14);
+      --ok: #6FCF97;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--teal); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Nav */
+    header.nav {
+      border-bottom: 1px solid var(--border);
+      background: rgba(20, 25, 33, 0.9);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.08rem;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--copper);
+      background: var(--copper-dim);
+      border: 1px solid rgba(224, 145, 58, 0.3);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+    nav.links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+      font-size: 0.92rem;
+    }
+    nav.links a { color: var(--muted); }
+    nav.links a:hover { color: var(--text); text-decoration: none; }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 40px;
+      border-bottom: 1px solid var(--border);
+      background:
+        radial-gradient(600px 260px at 15% 0%, rgba(224, 145, 58, 0.09), transparent 70%),
+        radial-gradient(560px 260px at 85% 10%, rgba(126, 184, 201, 0.08), transparent 70%);
+    }
+    .hero-top {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--teal);
+      background: var(--teal-dim);
+      border: 1px solid rgba(126, 184, 201, 0.3);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2rem, 4.4vw, 3.1rem);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+    }
+    .hero h1 .copper { color: var(--copper); }
+    .hero h1 .teal { color: var(--teal); }
+    .hero p.lead {
+      margin: 0 0 28px;
+      max-width: 680px;
+      font-size: 1.08rem;
+      color: var(--muted);
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-top: 28px;
+    }
+    .metric {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .metric strong {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.96rem;
+      color: var(--copper);
+      margin-bottom: 4px;
+    }
+    .metric span {
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+
+    /* Sections */
+    section {
+      padding: 48px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    section:last-of-type { border-bottom: none; }
+    h2 {
+      margin: 0 0 8px;
+      font-size: 1.48rem;
+      letter-spacing: -0.015em;
+    }
+    .section-sub {
+      margin: 0 0 22px;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+
+    /* Tabs */
+    .panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 10px 12px 0;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 19, 26, 0.55);
+    }
+    .tab-btn {
+      appearance: none;
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: none;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      padding: 9px 14px;
+      border-radius: 8px 8px 0 0;
+      cursor: pointer;
+      transition: color 0.15s, background 0.15s, border-color 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn[aria-selected="true"] {
+      color: var(--copper);
+      background: var(--bg-code);
+      border-color: var(--border);
+      position: relative;
+    }
+    .tab-btn[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -1px;
+      height: 1px;
+      background: var(--bg-code);
+    }
+
+    .tab-pane {
+      display: none;
+      background: var(--bg-code);
+      padding: 20px;
+    }
+    .tab-pane.active { display: block; }
+
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #0A0D12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      overflow-x: auto;
+    }
+    .cmd-row code {
+      font-family: var(--mono);
+      font-size: 0.9rem;
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .copy-btn {
+      flex: 0 0 auto;
+      appearance: none;
+      background: var(--bg-elev);
+      color: var(--teal);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover {
+      border-color: var(--teal);
+      background: var(--teal-dim);
+    }
+    .copy-btn.copied {
+      color: var(--ok);
+      border-color: var(--ok);
+    }
+    .pane-note {
+      margin: 12px 0 0;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+    .pane-note code {
+      font-family: var(--mono);
+      color: var(--teal);
+      font-size: 0.84rem;
+    }
+
+    /* Code blocks */
+    pre {
+      margin: 0;
+      padding: 16px;
+      background: #0A0D12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.86rem;
+      line-height: 1.55;
+      color: var(--text);
+    }
+    .tour-grid {
+      display: grid;
+      grid-template-columns: 1.45fr 0.85fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 820px) {
+      .tour-grid { grid-template-columns: 1fr; }
+    }
+    .tour-notes h3 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+      color: var(--copper);
+    }
+    .tour-notes p {
+      margin: 0 0 12px;
+      font-size: 0.91rem;
+      color: var(--muted);
+    }
+    .tour-notes ul {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 0.89rem;
+    }
+    .tour-notes li { margin-bottom: 6px; }
+    .tour-notes code {
+      font-family: var(--mono);
+      color: var(--teal);
+      font-size: 0.83rem;
+    }
+
+    /* Architecture & Cards */
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      display: block;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      transition: border-color 0.15s, transform 0.15s;
+    }
+    .card:hover {
+      border-color: var(--copper);
+      transform: translateY(-1px);
+      text-decoration: none;
+    }
+    .card .path {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--copper);
+      margin-bottom: 6px;
+    }
+    .card h3 {
+      margin: 0 0 6px;
+      font-size: 1.02rem;
+      color: var(--text);
+    }
+    .card p {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .tier-box {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .tier {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .tier .label {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--teal);
+      margin-bottom: 6px;
+    }
+    .tier h3 { margin: 0 0 8px; font-size: 1.05rem; }
+    .tier p { margin: 0; font-size: 0.9rem; color: var(--muted); }
+
+    /* CLI table */
+    table.cli {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      font-size: 0.9rem;
+    }
+    table.cli th, table.cli td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    table.cli tr:last-child td { border-bottom: none; }
+    table.cli th {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: var(--bg-code);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    table.cli td:first-child {
+      font-family: var(--mono);
+      color: var(--copper);
+      white-space: nowrap;
+    }
+
+    /* Syntax tinting */
+    .kw { color: #E0913A; }
+    .ty { color: #7EB8C9; }
+    .str { color: #9ECE6A; }
+    .num { color: #D19A66; }
+    .cmt { color: #6B778D; font-style: italic; }
+
+    footer {
+      padding: 28px 0 42px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top">
+        <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path fill="#E0913A" d="M7 4h4.2v9.1L22.2 4H27L14.8 16 27 28h-4.8L11.2 18.7V28H7V4z"/>
+          <path fill="#7EB8C9" d="M5 6h1.4v20H5V6z"/>
+        </svg>
+        <span>Korr</span>
+        <span class="brand-tag">v0.2.0</span>
+      </a>
+      <nav class="links" aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#tour">Tour</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#docs">Docs</a>
+        <a href="https://github.com/alhussein-jamil/Korr">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="wrap">
+    <section class="hero">
+      <div class="hero-top">
+        <span class="pill">copper mark &middot; teal stem &middot; MIT</span>
+      </div>
+      <h1>
+        <span class="copper">Rust-grade systems safety.</span><br>
+        <span class="teal">Half the tokens.</span> Millisecond JIT tests.
+      </h1>
+      <p class="lead">
+        Korr (<code>.kr</code>) is a compact systems language built for humans and AI coding agents:
+        2-space offside blocks with zero braces or semicolons, explicit <code>r</code> / <code>w</code> / <code>own</code>
+        ownership modes without call-site <code>&amp;</code> noise, typed error unions, and deterministic
+        Rust + LLVM native builds.
+      </p>
+
+      <div class="metrics">
+        <div class="metric">
+          <strong>2-space offside</strong>
+          <span>No braces, no semicolons, no call-site <code>&amp;</code> or lifetimes.</span>
+        </div>
+        <div class="metric">
+          <strong>Tier 1: Cranelift JIT</strong>
+          <span>In-process <code>@test</code> feedback in milliseconds.</span>
+        </div>
+        <div class="metric">
+          <strong>Tier 2: Rust + LLVM</strong>
+          <span>Zero-overhead native binaries with full Cargo crate interop.</span>
+        </div>
+        <div class="metric">
+          <strong>Agent-ready CLI &amp; LSP</strong>
+          <span><code>korr --spec</code> card, JSON diagnostics with fixes, DAP debugger.</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="install">
+      <h2>Install Korr</h2>
+      <p class="section-sub">Prebuilt binaries verify <code>SHA256SUMS</code> automatically on Linux, macOS Apple Silicon, and Windows.</p>
+
+      <div class="panel" data-tab-group="install">
+        <div class="tabs" role="tablist" aria-label="Install methods">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="unix">Linux / macOS</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="windows">Windows (PowerShell)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="cargo">Cargo</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="vscode">VS Code / Cursor</button>
+        </div>
+
+        <div class="tab-pane active" role="tabpanel" data-pane="unix">
+          <div class="cmd-row">
+            <code id="cmd-unix">curl -fsSL https://raw.githubusercontent.com/alhussein-jamil/Korr/master/install.sh | sh</code>
+            <button class="copy-btn" data-copy="cmd-unix">Copy</button>
+          </div>
+          <p class="pane-note">
+            Flags: <code>--prefix DIR</code>, <code>--version v0.2.0</code>, <code>--from-source</code>, <code>--uninstall</code>.
+            Auto-configures Bash completions via <code>korr completions bash</code>.
+          </p>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="windows">
+          <div class="cmd-row">
+            <code id="cmd-win">irm https://raw.githubusercontent.com/alhussein-jamil/Korr/master/install.ps1 | iex</code>
+            <button class="copy-btn" data-copy="cmd-win">Copy</button>
+          </div>
+          <p class="pane-note">
+            Verifies <code>korr-x86_64-pc-windows-msvc.zip</code> against <code>SHA256SUMS</code> via <code>Get-FileHash</code>,
+            extracts <code>korr.exe</code> to <code>$env:LOCALAPPDATA\korr\bin</code>, and updates User <code>PATH</code>.
+            Supports <code>-Prefix</code>, <code>-Version</code>, and <code>-Uninstall</code>.
+          </p>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="cargo">
+          <div class="cmd-row">
+            <code id="cmd-cargo">cargo install --git https://github.com/alhussein-jamil/Korr korr-cli</code>
+            <button class="copy-btn" data-copy="cmd-cargo">Copy</button>
+          </div>
+          <p class="pane-note">
+            Builds directly from source with Rust stable. Verify your toolchain anytime with <code>korr doctor</code>.
+          </p>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="vscode">
+          <div class="cmd-row">
+            <code id="cmd-vscode">code --install-extension alhusseinjamil.korr</code>
+            <button class="copy-btn" data-copy="cmd-vscode">Copy</button>
+          </div>
+          <p class="pane-note">
+            Marketplace ID: <code>alhusseinjamil.korr</code> (or run <code>./editors/install.sh</code> from source).
+            Includes TextMate syntax, smart LSP diagnostics &amp; quick fixes, inlay hints, DAP debugger, and <code>@test</code> code lenses.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="tour">
+      <h2>Language Tour</h2>
+      <p class="section-sub">Explore Korr's core semantics in five bite-sized examples.</p>
+
+      <div class="panel" data-tab-group="tour">
+        <div class="tabs" role="tablist" aria-label="Language tour">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="ownership">Ownership</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="errors">Errors &amp; Unions</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="select">Concurrency select</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="systems">Traits &amp; Systems</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="crates">Rust Crates</button>
+        </div>
+
+        <div class="tab-pane active" role="tabpanel" data-pane="ownership">
+          <div class="tour-grid">
+            <pre><code><span class="kw">struct</span> <span class="ty">Point</span>
+  x <span class="ty">int</span>
+  y <span class="ty">int</span>
+
+<span class="kw">fn</span> dist2(a <span class="kw">r</span> <span class="ty">Point</span>, b <span class="kw">r</span> <span class="ty">Point</span>) <span class="ty">int</span>
+  <span class="kw">let</span> dx = a.x - b.x
+  <span class="kw">let</span> dy = a.y - b.y
+  dx * dx + dy * dy
+
+<span class="kw">fn</span> bump(p <span class="kw">w</span> <span class="ty">Point</span>)
+  p.x += <span class="num">1</span>
+
+<span class="kw">fn</span> label(name <span class="kw">r</span> <span class="ty">String</span>) <span class="ty">String</span>
+  <span class="str">"point:{name}"</span>
+
+<span class="kw">fn</span> main()
+  <span class="kw">let</span> <span class="kw">mut</span> p = <span class="ty">Point</span>{x: <span class="num">3</span>, y: <span class="num">4</span>}
+  bump(p)
+  println(label(<span class="str">"origin"</span>))
+  println(dist2(p, p))</code></pre>
+            <div class="tour-notes">
+              <h3>Modes live in signatures</h3>
+              <p>Call sites pass arguments by name — never <code>&amp;</code> or <code>&amp;mut</code>.</p>
+              <ul>
+                <li><code>r</code>: shared loan (pass-by-value for <code>Copy</code> primitives; zero-copy <code>&amp;str</code> / <code>&amp;[T]</code> for <code>String</code> / <code>Vec&lt;T&gt;</code>).</li>
+                <li><code>w</code>: exclusive mutable loan.</li>
+                <li><code>own</code>: moves ownership into callee.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="errors">
+          <div class="tour-grid">
+            <pre><code><span class="kw">struct</span> <span class="ty">IoErr</span>
+  msg <span class="ty">String</span>
+
+<span class="kw">struct</span> <span class="ty">ParseErr</span>
+  line <span class="ty">int</span>
+
+<span class="kw">fn</span> parse_num(raw <span class="kw">r</span> <span class="ty">String</span>) <span class="ty">int</span>!<span class="ty">ParseErr</span>
+  <span class="kw">match</span> raw.parse_int()
+    Ok(n) =&gt; Ok(n)
+    Err(_) =&gt; Err(<span class="ty">ParseErr</span>{line: <span class="num">1</span>})
+
+<span class="kw">fn</span> load_port(raw <span class="kw">r</span> <span class="ty">String</span>) <span class="ty">int</span>!(<span class="ty">IoErr</span> | <span class="ty">ParseErr</span>)
+  <span class="kw">if</span> raw.is_empty()
+    <span class="kw">return</span> Err(<span class="ty">IoErr</span>{msg: <span class="str">"empty"</span>})
+  <span class="kw">let</span> n = parse_num(raw)?
+  Ok(n)
+
+<span class="kw">fn</span> main()
+  <span class="kw">let</span> cfg = {<span class="str">"port"</span>: <span class="str">"8080"</span>}
+  <span class="kw">let</span> fallback = load_port(cfg.get(<span class="str">"port"</span>) ?? <span class="str">""</span>) ?? <span class="num">80</span>
+  <span class="kw">match</span> load_port(<span class="str">"bad"</span>)
+    Ok(p) =&gt; println(<span class="str">"port {p}"</span>)
+    Err(<span class="ty">IoErr</span>(e)) =&gt; eprintln(<span class="str">"io: {e.msg}"</span>)
+    Err(<span class="ty">ParseErr</span>(e)) =&gt; eprintln(<span class="str">"line {e.line}, fallback {fallback}"</span>)</code></pre>
+            <div class="tour-notes">
+              <h3>Typed Unions &amp; <code>??</code></h3>
+              <p>Unused <code>T!E</code> values are compile errors — errors cannot be silently dropped.</p>
+              <ul>
+                <li><code>T!(E1 | E2)</code> generates a typed union enum; <code>?</code> auto-lifts sub-unions and constituent errors.</li>
+                <li><code>??</code> lazily evaluates fallbacks for both <code>Option&lt;T&gt;</code> and <code>T!E</code>.</li>
+                <li><code>match</code> enforces variant exhaustiveness.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="select">
+          <div class="tour-grid">
+            <pre><code><span class="kw">fn</span> worker(name <span class="kw">own</span> <span class="ty">String</span>, tx <span class="kw">own</span> <span class="ty">Sender</span>&lt;<span class="ty">String</span>&gt;)
+  sleep_ms(<span class="num">15</span>)
+  <span class="kw">let</span> _ = tx.send(<span class="str">"{name}:ok"</span>)
+
+<span class="kw">fn</span> main()
+  <span class="kw">let</span> (tx1, rx1) = channel&lt;<span class="ty">String</span>&gt;()
+  <span class="kw">let</span> (tx2, rx2) = channel&lt;<span class="ty">String</span>&gt;()
+  <span class="kw">let</span> h1 = spawn(<span class="kw">move</span> || worker(<span class="str">"alpha"</span>, tx1))
+  <span class="kw">let</span> h2 = spawn(<span class="kw">move</span> || worker(<span class="str">"beta"</span>, tx2))
+
+  <span class="kw">let</span> <span class="kw">mut</span> winner = <span class="str">""</span>
+  <span class="kw">select</span>
+    msg = rx1.recv() =&gt;
+      winner = msg
+    msg = rx2.recv() =&gt;
+      winner = msg
+    timeout(<span class="num">200</span>) =&gt;
+      winner = <span class="str">"timeout"</span>
+
+  println(winner)
+  h1.join()
+  h2.join()</code></pre>
+            <div class="tour-notes">
+              <h3>Colorless Concurrency</h3>
+              <p>No <code>async</code>/<code>await</code> viral function coloring.</p>
+              <ul>
+                <li><code>spawn(move || ...)</code> runs OS threads returning <code>Handle&lt;T&gt;</code>.</li>
+                <li><code>select</code> multiplexes typed <code>Receiver&lt;T&gt;</code> arms with an optional <code>timeout(ms)</code> deadline.</li>
+                <li>Non-blocking <code>try_recv()</code> and <code>recv_timeout(ms)</code> included in prelude.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="systems">
+          <div class="tour-grid">
+            <pre><code><span class="kw">pub</span> <span class="kw">trait</span> <span class="ty">Summary</span>
+  <span class="kw">fn</span> summarize(<span class="kw">self</span> <span class="kw">r</span>) <span class="ty">String</span>
+
+<span class="kw">@repr</span>(C)
+<span class="kw">pub</span> <span class="kw">struct</span> <span class="ty">Frame</span>
+  magic [<span class="ty">byte</span>; <span class="num">4</span>]
+  len <span class="ty">uint</span>
+
+<span class="kw">impl</span> <span class="ty">Summary</span> <span class="kw">for</span> <span class="ty">Frame</span>
+  <span class="kw">pub</span> <span class="kw">fn</span> summarize(<span class="kw">self</span> <span class="kw">r</span>) <span class="ty">String</span>
+    <span class="str">"frame({self.len}B)"</span>
+
+<span class="kw">impl</span> <span class="ty">Drop</span> <span class="kw">for</span> <span class="ty">Frame</span>
+  <span class="kw">fn</span> drop(<span class="kw">self</span> <span class="kw">w</span>)
+    println(<span class="str">"dropping frame"</span>)
+
+<span class="kw">fn</span> main()
+  <span class="kw">defer</span> println(<span class="str">"cleanup"</span>)
+  <span class="kw">let</span> f = <span class="ty">Frame</span>{magic: [<span class="num">75</span>, <span class="num">79</span>, <span class="num">82</span>, <span class="num">82</span>], len: <span class="num">4</span>}
+  <span class="kw">let</span> obj <span class="kw">dyn</span> <span class="ty">Summary</span> = f
+  <span class="kw">unsafe</span>
+    println(<span class="str">"{obj.summarize()} sizeof={size_of&lt;Frame&gt;()}"</span>)</code></pre>
+            <div class="tour-notes">
+              <h3>Traits, Drop &amp; Low-Level</h3>
+              <p>Full systems control when you need it, high-level ergonomics everywhere else.</p>
+              <ul>
+                <li>Bounded generics <code>&lt;T: A + B&gt;</code>, <code>dyn Trait</code>, default &amp; named args.</li>
+                <li><code>defer</code> (LIFO block exit) and deterministic <code>impl Drop for T</code>.</li>
+                <li><code>@repr(C)</code>, stack arrays <code>[T; N]</code>, <code>*const T</code> / <code>*mut T</code>, <code>ptr_read</code> / <code>ptr_write</code>.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-pane" role="tabpanel" data-pane="crates">
+          <div class="tour-grid">
+            <pre><code><span class="cmt"># korr.toml</span>
+[package]
+name = <span class="str">"my_app"</span>
+version = <span class="str">"0.1.0"</span>
+
+[deps]
+addlib = { path = <span class="str">"../addlib"</span> }
+
+<span class="cmt">// main.kr</span>
+<span class="kw">extern</span> <span class="str">"Rust"</span>
+  <span class="kw">fn</span> addlib::add_ten(x <span class="kw">r</span> <span class="ty">int</span>) <span class="ty">int</span>
+
+<span class="kw">fn</span> main()
+  println(<span class="str">"{addlib::add_ten(32)} == {add_ten(32)}"</span>)</code></pre>
+            <div class="tour-notes">
+              <h3>Direct Rust Crate Bridge</h3>
+              <p>Use the entire Cargo ecosystem without writing glue crates.</p>
+              <ul>
+                <li><code>[package]</code> and <code>[deps]</code> in <code>korr.toml</code> forward straight to Tier 2 <code>Cargo.toml</code>.</li>
+                <li>Supports crates.io versions, <code>features</code>, and local <code>{ path = "..." }</code> dependencies.</li>
+                <li>Both qualified (<code>addlib::add_ten</code>) and bare (<code>add_ten</code>) calls resolve cleanly.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2>Two-Tier Compiler &amp; CLI</h2>
+      <p class="section-sub">Fast JIT feedback during iteration, zero-overhead native Rust binaries when shipping.</p>
+
+      <div class="tier-box">
+        <div class="tier">
+          <div class="label">Tier 1 &middot; Development Loop</div>
+          <h3>Cranelift JIT (<code>korr test</code>)</h3>
+          <p>Compiles and executes <code>@test</code> suites in-process via <code>cranelift-jit</code> + <code>korr-rt</code> in milliseconds, keeping agent edit-test loops instant.</p>
+        </div>
+        <div class="tier">
+          <div class="label">Tier 2 &middot; Production Binary</div>
+          <h3>Rust + LLVM/LTO (<code>korr run</code> / <code>korr build --release</code>)</h3>
+          <p>Lowers Korr deterministically to idiomatic Rust (<code>&amp;str</code>, <code>&amp;[T]</code>, <code>Result</code>, <code>#[repr(C)]</code>) and compiles via incremental cache or full LTO.</p>
+        </div>
+      </div>
+
+      <div style="margin-top: 20px;">
+        <table class="cli">
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>korr doctor</td><td>Verify <code>korr</code>, <code>rustc</code>/<code>cargo</code>, build cache, and editor setup</td></tr>
+            <tr><td>korr new &lt;name&gt;</td><td>Scaffold a project with <code>korr.toml</code>, <code>main.kr</code>, and <code>.gitignore</code></td></tr>
+            <tr><td>korr check [path|-]</td><td>Emit compact JSON diagnostics with machine-applicable <code>fix</code> hints</td></tr>
+            <tr><td>korr test [path] [name]</td><td>Run <code>@test</code> functions via Tier 1 Cranelift JIT</td></tr>
+            <tr><td>korr run [--release]</td><td>Build and execute via Tier 2 native Rust lowering</td></tr>
+            <tr><td>korr build --release</td><td>Emit an optimized native LLVM/LTO executable</td></tr>
+            <tr><td>korr doc [path]</td><td>Generate Markdown API docs from <code>pub</code> items</td></tr>
+            <tr><td>korr --spec</td><td>Print the entire Korr language card in under 580 words</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="docs">
+      <h2>Documentation &amp; Specification</h2>
+      <p class="section-sub">Everything needed to learn Korr, look up prelude APIs, and verify grammar rules.</p>
+
+      <div class="cards">
+        <a class="card" href="getting-started.md">
+          <span class="path">docs/getting-started.md</span>
+          <h3>Getting Started</h3>
+          <p>First project walkthrough, ownership modes, error unions, traits, networking, and <code>korr.toml</code>.</p>
+        </a>
+        <a class="card" href="stdlib.md">
+          <span class="path">docs/stdlib.md</span>
+          <h3>Standard Library &amp; Prelude</h3>
+          <p>Complete reference of built-in types, methods, TCP/UDP/HTTP, crypto, FS/OS, and regex/glob helpers.</p>
+        </a>
+        <a class="card" href="cookbook.md">
+          <span class="path">docs/cookbook.md</span>
+          <h3>Korr Cookbook</h3>
+          <p>6 practical recipes: CLI app, HTTP/JSON client, TCP/UDP server, <code>select</code> workers, Rust crates, and <code>@repr(C)</code> FFI.</p>
+        </a>
+        <a class="card" href="https://github.com/alhussein-jamil/Korr/blob/master/spec/korr.ebnf">
+          <span class="path">spec/korr.ebnf</span>
+          <h3>Formal EBNF Grammar</h3>
+          <p>Complete context-free grammar after offside <code>INDENT</code>/<code>DEDENT</code> lexing and prelude summary.</p>
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>Korr Programming Language &middot; MIT License</span>
+    <span>
+      <a href="https://github.com/alhussein-jamil/Korr">Repository</a> &middot;
+      <a href="https://github.com/alhussein-jamil/Korr/releases">Releases</a> &middot;
+      <a href="https://marketplace.visualstudio.com/items?itemName=alhusseinjamil.korr">VS Code Marketplace</a>
+    </span>
+  </footer>
+
+  <script>
+    (function () {
+      document.querySelectorAll('[data-tab-group]').forEach(function (group) {
+        var buttons = group.querySelectorAll('[role="tab"]');
+        var panes = group.querySelectorAll('[role="tabpanel"]');
+        buttons.forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var target = btn.getAttribute('data-tab');
+            buttons.forEach(function (b) {
+              b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+            });
+            panes.forEach(function (p) {
+              p.classList.toggle('active', p.getAttribute('data-pane') === target);
+            });
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-copy');
+          var el = document.getElementById(id);
+          if (!el) return;
+          var text = el.textContent.trim();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              markCopied(btn);
+            });
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            markCopied(btn);
+          }
+        });
+      });
+
+      function markCopied(btn) {
+        var orig = btn.textContent;
+        btn.textContent = 'Copied';
+        btn.classList.add('copied');
+        setTimeout(function () {
+          btn.textContent = orig;
+          btn.classList.remove('copied');
+        }, 1400);
+      }
+    })();
+  </script>
+</body>
+</html>
