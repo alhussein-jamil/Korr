@@ -1720,8 +1720,21 @@ fn json_str(line: &str, key: &str) -> Option<String> {
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    let high = json_u16(&mut chars)?;
+                    let code = if (0xd800..=0xdbff).contains(&high) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = json_u16(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        0x1_0000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(low) - 0xdc00)
+                    } else if (0xdc00..=0xdfff).contains(&high) {
+                        return None;
+                    } else {
+                        u32::from(high)
+                    };
                     out.push(char::from_u32(code)?);
                 }
                 _ => return None,
@@ -1733,6 +1746,14 @@ fn json_str(line: &str, key: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn json_u16(chars: &mut std::str::Chars<'_>) -> Option<u16> {
+    let mut value = 0u16;
+    for _ in 0..4 {
+        value = (value << 4) | u16::try_from(chars.next()?.to_digit(16)?).ok()?;
+    }
+    Some(value)
 }
 
 fn json_num(line: &str, key: &str) -> Option<u32> {
@@ -1788,7 +1809,10 @@ fn parent_dir(path: &Path) -> PathBuf {
 // dependency artifacts; standalone `.kr` files get a hashed scratch crate in cache.
 fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     if let Some((manifest_dir, manifest)) = load_manifest(dir) {
-        let name = sanitize_pkg(&manifest.name);
+        let mut name = sanitize_pkg(&manifest.name);
+        if name.len() > MAX_GENERATED_PACKAGE_NAME_LEN {
+            name = hashed_package_name(&name, dir);
+        }
         if Path::new("Cargo.toml").is_file() {
             return (PathBuf::from("target/korr-out").join(&name), name);
         }
@@ -1796,15 +1820,20 @@ fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     }
     let name = dir_pkg_name(dir);
     let key = if src.is_file() { src } else { dir };
-    let prefix: String = sanitize_pkg(&name)
-        .chars()
-        .take(STANDALONE_PACKAGE_PREFIX_LEN)
-        .collect();
-    let pkg = format!("{prefix}_{:08x}", path_hash(key, None));
+    let pkg = hashed_package_name(&name, key);
     (cache_root().join(&pkg), pkg)
 }
 
-const STANDALONE_PACKAGE_PREFIX_LEN: usize = 24;
+const PACKAGE_NAME_PREFIX_LEN: usize = 12;
+const MAX_GENERATED_PACKAGE_NAME_LEN: usize = PACKAGE_NAME_PREFIX_LEN + 9;
+
+fn hashed_package_name(name: &str, key: &Path) -> String {
+    let prefix: String = sanitize_pkg(name)
+        .chars()
+        .take(PACKAGE_NAME_PREFIX_LEN)
+        .collect();
+    format!("{prefix}_{:08x}", path_hash(key, None))
+}
 
 fn cache_root() -> PathBuf {
     match env::var("XDG_CACHE_HOME") {
@@ -3664,14 +3693,22 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
     }
 
     #[test]
-    fn standalone_cache_package_names_are_bounded_and_path_specific() {
+    fn json_str_decodes_surrogate_pairs() {
+        assert_eq!(
+            json_str(r#"{"message":"\ud83d\ude00"}"#, "message"),
+            Some("😀".into())
+        );
+    }
+
+    #[test]
+    fn generated_package_names_are_bounded_and_path_specific() {
         let dir_a = PathBuf::from(format!("a{}", "a".repeat(200)));
         let dir_b = PathBuf::from(format!("a{}", "b".repeat(200)));
         let (cache_a, name_a) = crate_layout(&dir_a, &dir_a.join("main.kr"));
         let (cache_b, name_b) = crate_layout(&dir_b, &dir_b.join("main.kr"));
 
-        assert_eq!(name_a.len(), 33);
-        assert_eq!(name_b.len(), 33);
+        assert_eq!(name_a.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
+        assert_eq!(name_b.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
         assert_ne!(name_a, name_b);
         assert_eq!(
             cache_a.file_name().and_then(|n| n.to_str()),
@@ -3681,5 +3718,23 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
             cache_b.file_name().and_then(|n| n.to_str()),
             Some(name_b.as_str())
         );
+
+        let manifest_dir = env::temp_dir().join(format!(
+            "korr-long-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+        fs::write(
+            manifest_dir.join("korr.toml"),
+            format!("[package]\nname = \"{}\"\n", "a".repeat(200)),
+        )
+        .expect("write korr.toml");
+        let (_, manifest_name) = crate_layout(&manifest_dir, &manifest_dir.join("main.kr"));
+        assert_eq!(manifest_name.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
+        let _ = fs::remove_dir_all(&manifest_dir);
     }
 }
