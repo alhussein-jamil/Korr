@@ -373,14 +373,142 @@ pub fn korr_tcp_connect(addr: &str) -> Result<KorrTcpStream, String> {
         .map_err(|e| e.to_string())
 }
 #[allow(dead_code)]
-fn korr_http_req(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
+#[derive(Clone)]
+pub struct KorrHttpResponse {
+    pub status: i32,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+#[allow(dead_code)]
+impl KorrHttpResponse {
+    pub fn status(&self) -> i32 {
+        self.status
+    }
+    pub fn body(&self) -> String {
+        self.body.clone()
+    }
+    pub fn header(&self, k: &str) -> Option<String> {
+        let needle = k.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(hk, _)| *hk == needle)
+            .map(|(_, v)| v.clone())
+    }
+}
+fn korr_find_hdr_end(raw: &[u8]) -> Option<(usize, usize)> {
+    let crlf = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+    let lf = raw.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+fn korr_decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let Some(nl) = data.iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line = std::str::from_utf8(&data[..nl])
+            .unwrap_or("")
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(len) = usize::from_str_radix(line, 16) else {
+            break;
+        };
+        data = &data[nl + 1..];
+        if len == 0 || data.len() < len {
+            break;
+        }
+        out.extend_from_slice(&data[..len]);
+        data = &data[len..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        } else if data.starts_with(b"\n") {
+            data = &data[1..];
+        }
+    }
+    out
+}
+fn korr_parse_http_response(mut raw: &[u8]) -> Result<KorrHttpResponse, String> {
+    loop {
+        let (pos, sep) = korr_find_hdr_end(raw).ok_or_else(|| "invalid http response".to_string())?;
+        let head = String::from_utf8_lossy(&raw[..pos]);
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap_or("").trim_end_matches('\r');
+        let status: i32 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "invalid http response".to_string())?;
+        let mut headers = Vec::new();
+        let mut chunked = false;
+        for line in lines {
+            let line = line.trim_end_matches('\r');
+            if let Some((k, v)) = line.split_once(':') {
+                let lk = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if lk == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
+                headers.push((lk, val));
+            }
+        }
+        let body_bytes = &raw[pos + sep..];
+        if status == 100 && body_bytes.starts_with(b"HTTP/") {
+            raw = body_bytes;
+            continue;
+        }
+        let decoded = if chunked {
+            korr_decode_chunked(body_bytes)
+        } else {
+            body_bytes.to_vec()
+        };
+        return Ok(KorrHttpResponse {
+            status,
+            headers,
+            body: String::from_utf8_lossy(&decoded).into_owned(),
+        });
+    }
+}
+#[allow(dead_code)]
+pub fn korr_http_request(
+    method: &str,
+    url: &str,
+    body: &str,
+    headers: &std::collections::HashMap<String, String>,
+) -> Result<KorrHttpResponse, String> {
     use std::io::{Read, Write};
+    if url.starts_with("https://") {
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args(["-sS", "-i", "-X", method]);
+        for (k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        if !body.is_empty() {
+            cmd.arg("--data-raw").arg(body);
+        }
+        cmd.arg(url);
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        return korr_parse_http_response(&out.stdout);
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| "unsupported url scheme".to_string())?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    let (authority, path_owned) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => match rest.find('?') {
+            Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
+            None => (rest, "/".to_string()),
+        },
     };
     let has_port = if let Some(after) = authority.strip_prefix('[') {
         after.contains("]:")
@@ -393,34 +521,45 @@ fn korr_http_req(method: &str, url: &str, body: Option<&str>) -> Result<String, 
         format!("{authority}:80")
     };
     let mut stream = std::net::TcpStream::connect(&addr).map_err(|e| e.to_string())?;
-    let req = match body {
-        Some(b) => format!(
-            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-            b.len()
-        ),
-        None => format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"),
-    };
+    let has_hdr = |needle: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(needle));
+    let mut req = format!("{method} {path_owned} HTTP/1.1\r\n");
+    if !has_hdr("host") {
+        req.push_str(&format!("Host: {authority}\r\n"));
+    }
+    if !has_hdr("connection") {
+        req.push_str("Connection: close\r\n");
+    }
+    let has_body = !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH");
+    if has_body {
+        if !has_hdr("content-type") {
+            req.push_str("Content-Type: text/plain\r\n");
+        }
+        if !has_hdr("content-length") {
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    if !body.is_empty() {
+        req.push_str(body);
+    }
     stream
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
-    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-        Ok(String::from_utf8_lossy(&resp[pos + 4..]).into_owned())
-    } else if let Some(pos) = resp.windows(2).position(|w| w == b"\n\n") {
-        Ok(String::from_utf8_lossy(&resp[pos + 2..]).into_owned())
-    } else {
-        Err("invalid http response".into())
-    }
+    korr_parse_http_response(&resp)
 }
 #[allow(dead_code)]
 pub fn korr_http_get(url: &str) -> Result<String, String> {
-    korr_http_req("GET", url, None)
+    korr_http_request("GET", url, "", &std::collections::HashMap::new()).map(|r| r.body)
 }
 #[allow(dead_code)]
 pub fn korr_http_post(url: &str, body: &str) -> Result<String, String> {
-    korr_http_req("POST", url, Some(body))
+    korr_http_request("POST", url, body, &std::collections::HashMap::new()).map(|r| r.body)
 }
 
 #[allow(dead_code)]
@@ -437,6 +576,41 @@ pub enum KorrJson {
 
 #[allow(dead_code)]
 impl KorrJson {
+    pub fn obj() -> Self {
+        KorrJson::Obj(Vec::new())
+    }
+    pub fn arr() -> Self {
+        KorrJson::Arr(Vec::new())
+    }
+    pub fn str(s: &str) -> Self {
+        KorrJson::Str(s.to_string())
+    }
+    pub fn int(n: i32) -> Self {
+        KorrJson::Int(n as i64)
+    }
+    pub fn float(f: f64) -> Self {
+        KorrJson::Float(f)
+    }
+    pub fn bool(b: bool) -> Self {
+        KorrJson::Bool(b)
+    }
+    pub fn null() -> Self {
+        KorrJson::Null
+    }
+    pub fn set(&mut self, k: &str, v: KorrJson) {
+        if let KorrJson::Obj(pairs) = self {
+            if let Some(pair) = pairs.iter_mut().find(|(key, _)| key == k) {
+                pair.1 = v;
+            } else {
+                pairs.push((k.to_string(), v));
+            }
+        }
+    }
+    pub fn push(&mut self, v: KorrJson) {
+        if let KorrJson::Arr(items) = self {
+            items.push(v);
+        }
+    }
     pub fn get(&self, k: &str) -> KorrJson {
         if let KorrJson::Obj(pairs) = self {
             for (key, val) in pairs {
@@ -808,6 +982,496 @@ impl<F: FnOnce()> Drop for KorrDefer<F> {
             f();
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn korr_path_join(a: &str, b: &str) -> String {
+    std::path::Path::new(a).join(b).to_string_lossy().into_owned()
+}
+#[allow(dead_code)]
+pub fn korr_path_parent(p: &str) -> String {
+    std::path::Path::new(p)
+        .parent()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+#[allow(dead_code)]
+pub fn korr_path_basename(p: &str) -> String {
+    std::path::Path::new(p)
+        .file_name()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+#[allow(dead_code)]
+pub fn korr_path_ext(p: &str) -> String {
+    std::path::Path::new(p)
+        .extension()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+#[allow(dead_code)]
+pub fn korr_copy_file(src: &str, dst: &str) -> Result<i32, String> {
+    std::fs::copy(src, dst)
+        .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_rename_file(src: &str, dst: &str) -> Result<i32, String> {
+    std::fs::rename(src, dst)
+        .map(|_| 0)
+        .map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+#[allow(unused_unsafe)]
+pub fn korr_env_set(k: &str, v: &str) {
+    unsafe {
+        std::env::set_var(k, v);
+    }
+}
+#[allow(dead_code)]
+pub fn korr_hex_encode(bs: &[u8]) -> String {
+    let mut out = String::with_capacity(bs.len() * 2);
+    for b in bs {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+#[allow(dead_code)]
+pub fn korr_sha256(s: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let data = s.as_bytes();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+#[allow(dead_code)]
+pub fn korr_base64_encode(s: &str) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(((b.len() + 2) / 3) * 4);
+    for chunk in b.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+#[allow(dead_code)]
+pub fn korr_base64_decode(s: &str) -> Result<String, String> {
+    fn val(c: u8) -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 char".into()),
+        }
+    }
+    let b = s.as_bytes();
+    if b.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    if b.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = Vec::with_capacity((b.len() / 4) * 3);
+    for (idx, chunk) in b.chunks_exact(4).enumerate() {
+        let last = idx + 1 == b.len() / 4;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return Err("invalid base64 padding".into());
+        }
+        let c0 = val(chunk[0])? as u32;
+        let c1 = val(chunk[1])? as u32;
+        if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' {
+                return Err("invalid base64 padding".into());
+            }
+            out.push(((c0 << 2) | (c1 >> 4)) as u8);
+        } else if chunk[3] == b'=' {
+            if !last {
+                return Err("invalid base64 padding".into());
+            }
+            let c2 = val(chunk[2])? as u32;
+            out.push(((c0 << 2) | (c1 >> 4)) as u8);
+            out.push((((c1 & 0x0f) << 4) | (c2 >> 2)) as u8);
+        } else {
+            let c2 = val(chunk[2])? as u32;
+            let c3 = val(chunk[3])? as u32;
+            out.push(((c0 << 2) | (c1 >> 4)) as u8);
+            out.push((((c1 & 0x0f) << 4) | (c2 >> 2)) as u8);
+            out.push((((c2 & 0x03) << 6) | c3) as u8);
+        }
+    }
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_rand_int(min: i32, max: i32) -> i32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    if min >= max {
+        return min;
+    }
+    let mut cur = SEED.load(Ordering::Relaxed);
+    if cur == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15);
+        let pid = std::process::id() as u64;
+        cur = nanos ^ pid.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x517cc1b727220a95;
+        if cur == 0 {
+            cur = 0x9e3779b97f4a7c15;
+        }
+        let _ = SEED.compare_exchange(0, cur, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    loop {
+        let prev = SEED.load(Ordering::Relaxed);
+        let mut x = if prev == 0 { cur } else { prev };
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        if SEED
+            .compare_exchange_weak(prev, x, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let span = (max as i64 - min as i64) as u64;
+            return (min as i64 + (x % span) as i64) as i32;
+        }
+    }
+}
+#[allow(dead_code)]
+pub fn korr_now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+#[allow(dead_code)]
+pub fn korr_glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+enum KorrRxAtom {
+    Any,
+    Lit(char),
+    Digit,
+    Word,
+    Space,
+    Class {
+        neg: bool,
+        ranges: Vec<(char, char)>,
+        classes: Vec<u8>,
+    },
+}
+enum KorrRxQuant {
+    One,
+    Star,
+    Plus,
+    Opt,
+}
+struct KorrRxTok {
+    atom: KorrRxAtom,
+    quant: KorrRxQuant,
+}
+fn korr_rx_atom_matches(atom: &KorrRxAtom, ch: char) -> bool {
+    match atom {
+        KorrRxAtom::Any => ch != '\n',
+        KorrRxAtom::Lit(c) => *c == ch,
+        KorrRxAtom::Digit => ch.is_ascii_digit(),
+        KorrRxAtom::Word => ch.is_ascii_alphanumeric() || ch == '_',
+        KorrRxAtom::Space => ch.is_whitespace(),
+        KorrRxAtom::Class { neg, ranges, classes } => {
+            let mut hit = ranges.iter().any(|&(a, b)| ch >= a && ch <= b);
+            if !hit {
+                for &k in classes {
+                    let ok = match k {
+                        b'd' => ch.is_ascii_digit(),
+                        b'w' => ch.is_ascii_alphanumeric() || ch == '_',
+                        b's' => ch.is_whitespace(),
+                        _ => false,
+                    };
+                    if ok {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if *neg { !hit } else { hit }
+        }
+    }
+}
+fn korr_rx_parse(pat: &str) -> Option<(bool, bool, Vec<KorrRxTok>)> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0usize;
+    let start_anchor = chars.first() == Some(&'^');
+    if start_anchor {
+        i += 1;
+    }
+    let mut toks = Vec::new();
+    let mut end_anchor = false;
+    while i < chars.len() {
+        if chars[i] == '$' && i + 1 == chars.len() {
+            end_anchor = true;
+            break;
+        }
+        let atom = match chars[i] {
+            '.' => {
+                i += 1;
+                KorrRxAtom::Any
+            }
+            '\\' => {
+                i += 1;
+                if i >= chars.len() {
+                    return None;
+                }
+                let esc = chars[i];
+                i += 1;
+                match esc {
+                    'd' => KorrRxAtom::Digit,
+                    'w' => KorrRxAtom::Word,
+                    's' => KorrRxAtom::Space,
+                    'n' => KorrRxAtom::Lit('\n'),
+                    'r' => KorrRxAtom::Lit('\r'),
+                    't' => KorrRxAtom::Lit('\t'),
+                    other => KorrRxAtom::Lit(other),
+                }
+            }
+            '[' => {
+                i += 1;
+                let neg = i < chars.len() && chars[i] == '^';
+                if neg {
+                    i += 1;
+                }
+                let mut ranges = Vec::new();
+                let mut classes = Vec::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if chars[i] == '\\' {
+                        i += 1;
+                        if i >= chars.len() {
+                            return None;
+                        }
+                        let esc = chars[i];
+                        i += 1;
+                        match esc {
+                            'd' => classes.push(b'd'),
+                            'w' => classes.push(b'w'),
+                            's' => classes.push(b's'),
+                            'n' => ranges.push(('\n', '\n')),
+                            'r' => ranges.push(('\r', '\r')),
+                            't' => ranges.push(('\t', '\t')),
+                            other => ranges.push((other, other)),
+                        }
+                        continue;
+                    }
+                    let lo = chars[i];
+                    i += 1;
+                    if i + 1 < chars.len() && chars[i] == '-' && chars[i + 1] != ']' {
+                        let hi = chars[i + 1];
+                        i += 2;
+                        ranges.push((lo, hi));
+                    } else {
+                        ranges.push((lo, lo));
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                KorrRxAtom::Class { neg, ranges, classes }
+            }
+            c => {
+                i += 1;
+                KorrRxAtom::Lit(c)
+            }
+        };
+        let quant = if i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    i += 1;
+                    KorrRxQuant::Star
+                }
+                '+' => {
+                    i += 1;
+                    KorrRxQuant::Plus
+                }
+                '?' => {
+                    i += 1;
+                    KorrRxQuant::Opt
+                }
+                _ => KorrRxQuant::One,
+            }
+        } else {
+            KorrRxQuant::One
+        };
+        toks.push(KorrRxTok { atom, quant });
+    }
+    Some((start_anchor, end_anchor, toks))
+}
+fn korr_rx_match(toks: &[KorrRxTok], chars: &[char], pos: usize, end_anchor: bool) -> Option<usize> {
+    if toks.is_empty() {
+        return if !end_anchor || pos == chars.len() {
+            Some(pos)
+        } else {
+            None
+        };
+    }
+    let tok = &toks[0];
+    let rest = &toks[1..];
+    match tok.quant {
+        KorrRxQuant::One => {
+            if pos < chars.len() && korr_rx_atom_matches(&tok.atom, chars[pos]) {
+                korr_rx_match(rest, chars, pos + 1, end_anchor)
+            } else {
+                None
+            }
+        }
+        KorrRxQuant::Opt => {
+            if pos < chars.len() && korr_rx_atom_matches(&tok.atom, chars[pos]) {
+                if let Some(end) = korr_rx_match(rest, chars, pos + 1, end_anchor) {
+                    return Some(end);
+                }
+            }
+            korr_rx_match(rest, chars, pos, end_anchor)
+        }
+        KorrRxQuant::Star | KorrRxQuant::Plus => {
+            let mut max_end = pos;
+            while max_end < chars.len() && korr_rx_atom_matches(&tok.atom, chars[max_end]) {
+                max_end += 1;
+            }
+            let min_end = if matches!(tok.quant, KorrRxQuant::Plus) {
+                pos + 1
+            } else {
+                pos
+            };
+            if max_end < min_end {
+                return None;
+            }
+            for k in (min_end..=max_end).rev() {
+                if let Some(end) = korr_rx_match(rest, chars, k, end_anchor) {
+                    return Some(end);
+                }
+            }
+            None
+        }
+    }
+}
+#[allow(dead_code)]
+pub fn korr_regex_find(pat: &str, text: &str) -> Option<String> {
+    let (start_anchor, end_anchor, toks) = korr_rx_parse(pat)?;
+    let chars: Vec<char> = text.chars().collect();
+    let limit = if start_anchor { 1 } else { chars.len() + 1 };
+    for start in 0..limit {
+        if start > chars.len() {
+            break;
+        }
+        if let Some(end) = korr_rx_match(&toks, &chars, start, end_anchor) {
+            return Some(chars[start..end].iter().collect());
+        }
+    }
+    None
 }
 
 "#;
@@ -1715,6 +2379,15 @@ fn emit_as_slice(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> 
     }
 }
 
+fn emit_as_ref(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -> String {
+    let s = emit_expr(ck, e, prefix, views);
+    if matches!(ck.place_mode.get(&e.id), Some(Mode::R | Mode::W)) {
+        s
+    } else {
+        format!("&{s}")
+    }
+}
+
 fn qualify_union_enum(name: &str, prefix: &[String]) -> String {
     if prefix.is_empty() {
         name.to_string()
@@ -2339,6 +3012,8 @@ fn emit_std_method(
         (Ty::Json, "as_bool") => format!("{r}.as_bool()"),
         (Ty::Json, "is_null") => format!("{r}.is_null()"),
         (Ty::Json, "len") => format!("{r}.len()"),
+        (Ty::Json, "set") => format!("{r}.set({}, {a1})", str_arg(0)),
+        (Ty::Json, "push") => format!("{r}.push({a0})"),
         (Ty::Named { path, .. }, "unwrap_or")
             if path.last().map(String::as_str) == Some("Option") =>
         {
@@ -2456,6 +3131,21 @@ fn emit_std_method(
             if path.last().map(String::as_str) == Some("TcpStream") =>
         {
             format!("{r}.peer_addr()")
+        }
+        (Ty::Named { path, .. }, "status")
+            if path.last().map(String::as_str) == Some("HttpResponse") =>
+        {
+            format!("{r}.status()")
+        }
+        (Ty::Named { path, .. }, "body")
+            if path.last().map(String::as_str) == Some("HttpResponse") =>
+        {
+            format!("{r}.body()")
+        }
+        (Ty::Named { path, .. }, "header")
+            if path.last().map(String::as_str) == Some("HttpResponse") =>
+        {
+            format!("{r}.header({})", str_arg(0))
         }
         _ => return None,
     };
@@ -2632,6 +3322,68 @@ fn emit_call(
                     rendered.first().cloned().unwrap_or_default(),
                     rendered.get(1).cloned().unwrap_or_default()
                 )),
+                "http_request" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"GET\"".into());
+                    let s1 = args
+                        .get(1)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let s2 = args
+                        .get(2)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let h3 = args
+                        .get(3)
+                        .map(|a| emit_as_ref(ck, a, prefix, views))
+                        .unwrap_or_else(|| "&std::collections::HashMap::new()".into());
+                    Some(format!("korr_http_request({s0}, {s1}, {s2}, {h3})"))
+                }
+                "path_join" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let s1 = args
+                        .get(1)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_path_join({s0}, {s1})"))
+                }
+                "path_parent" | "path_basename" | "path_ext" | "sha256" | "base64_encode"
+                | "base64_decode" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_{name}({s0})"))
+                }
+                "copy_file" | "rename_file" | "env_set" | "glob_match" | "regex_find" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let s1 = args
+                        .get(1)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_{name}({s0}, {s1})"))
+                }
+                "hex_encode" => {
+                    let bs = args
+                        .first()
+                        .map(|a| emit_as_slice(ck, a, prefix, views))
+                        .unwrap_or_else(|| "&[]".into());
+                    Some(format!("korr_hex_encode({bs})"))
+                }
+                "rand_int" => Some(format!(
+                    "korr_rand_int({}, {})",
+                    rendered.first().cloned().unwrap_or_default(),
+                    rendered.get(1).cloned().unwrap_or_default()
+                )),
+                "now_iso" => Some("korr_now_iso()".into()),
                 _ => None,
             };
             if let Some(text) = builtin {
@@ -2656,6 +3408,27 @@ fn emit_call(
         }
         if let Some(text) = emit_variant_call(ck, p, args, call, prefix, views) {
             return text;
+        }
+        if p.segs.len() == 2 && p.segs[0].name == "Json" {
+            let ctor = p.segs[1].name.as_str();
+            match ctor {
+                "obj" | "arr" | "null" => return format!("KorrJson::{ctor}()"),
+                "str" => {
+                    let s = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    return format!("KorrJson::str({s})");
+                }
+                "int" | "float" | "bool" => {
+                    let a = args
+                        .first()
+                        .map(|a| emit_expr(ck, a, prefix, views))
+                        .unwrap_or_default();
+                    return format!("KorrJson::{ctor}({a})");
+                }
+                _ => {}
+            }
         }
     }
     if let ExprKind::Field { expr, name, .. } = &callee.kind {
@@ -3188,6 +3961,8 @@ fn rust_string(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             _ => out.push(c),
         }
     }
@@ -3203,6 +3978,8 @@ fn format_lit(s: &str) -> String {
             '{' => out.push_str("{{"),
             '}' => out.push_str("}}"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
     }

@@ -126,6 +126,9 @@ impl Ty {
                     "KorrTcpListener".into()
                 } else if path.last().map(String::as_str) == Some("TcpStream") && args.is_empty() {
                     "KorrTcpStream".into()
+                } else if path.last().map(String::as_str) == Some("HttpResponse") && args.is_empty()
+                {
+                    "KorrHttpResponse".into()
                 } else if args.is_empty() {
                     path.join("::")
                 } else {
@@ -1023,7 +1026,7 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
         ],
         Ty::Array(_, _) => vec!["len"],
         Ty::Json => vec![
-            "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len",
+            "get", "at", "as_str", "as_int", "as_float", "as_bool", "is_null", "len", "set", "push",
         ],
         Ty::Iter(_) => vec![
             "map",
@@ -1058,6 +1061,7 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             Some("Receiver") => vec!["recv", "try_recv", "recv_timeout"],
             Some("TcpListener") => vec!["accept", "local_addr"],
             Some("TcpStream") => vec!["write", "read_line", "read_all", "peer_addr"],
+            Some("HttpResponse") => vec!["status", "body", "header"],
             _ => vec![],
         },
         Ty::Float => vec!["abs", "min", "max", "pow", "sqrt", "floor", "ceil", "round"],
@@ -1380,6 +1384,25 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "tcp_connect" => "fn tcp_connect(addr r String) TcpStream!Error",
         "http_get" => "fn http_get(url r String) String!Error",
         "http_post" => "fn http_post(url r String, body r String) String!Error",
+        "http_request" => "fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error",
+        "path_join" => "fn path_join(a r String, b r String) String",
+        "path_parent" => "fn path_parent(p r String) String",
+        "path_basename" => "fn path_basename(p r String) String",
+        "path_ext" => "fn path_ext(p r String) String",
+        "copy_file" => "fn copy_file(src r String, dst r String) int!Error",
+        "rename_file" => "fn rename_file(src r String, dst r String) int!Error",
+        "env_set" => "fn env_set(k r String, v r String)",
+        "sha256" => "fn sha256(s r String) String",
+        "hex_encode" => "fn hex_encode(bs r Vec<byte>) String",
+        "base64_encode" => "fn base64_encode(s r String) String",
+        "base64_decode" => "fn base64_decode(s r String) String!Error",
+        "rand_int" => "fn rand_int(min r int, max r int) int",
+        "now_iso" => "fn now_iso() String",
+        "glob_match" => "fn glob_match(pat r String, text r String) bool",
+        "regex_find" => "fn regex_find(pat r String, text r String) Option<String>",
+        "status" => "status() int",
+        "body" => "body() String",
+        "header" => "header(k r String) Option<String>",
         "try_recv" => "try_recv() Option<T>",
         "recv_timeout" => "recv_timeout(ms r int) Option<T>",
         "accept" => "accept() TcpStream!Error",
@@ -3472,6 +3495,22 @@ impl Ck<'_> {
                         | "tcp_connect"
                         | "http_get"
                         | "http_post"
+                        | "http_request"
+                        | "path_join"
+                        | "path_parent"
+                        | "path_basename"
+                        | "path_ext"
+                        | "copy_file"
+                        | "rename_file"
+                        | "env_set"
+                        | "sha256"
+                        | "hex_encode"
+                        | "base64_encode"
+                        | "base64_decode"
+                        | "rand_int"
+                        | "now_iso"
+                        | "glob_match"
+                        | "regex_find"
                 )
             {
                 self.reject_named_args(arg_names, span);
@@ -3625,6 +3664,36 @@ impl Ck<'_> {
                 self.exprs.insert(callee.id, ty.clone());
                 return ty;
             }
+            if path.segs.len() == 2 && path.segs[0].name == "Json" {
+                let ctor = path.segs[1].name.as_str();
+                if matches!(
+                    ctor,
+                    "obj" | "arr" | "null" | "str" | "int" | "float" | "bool"
+                ) {
+                    self.reject_named_args(arg_names, span);
+                    let fname = format!("Json::{ctor}");
+                    let spec = match ctor {
+                        "str" => Some((Ty::String, Need::R)),
+                        "int" => Some((Ty::Int, Need::Read)),
+                        "float" => Some((Ty::Float, Need::Read)),
+                        "bool" => Some((Ty::Bool, Need::Read)),
+                        _ => None,
+                    };
+                    match spec {
+                        None => {
+                            self.expect_args(args, 0, span, &fname);
+                        }
+                        Some((want, need)) => {
+                            if self.expect_args(args, 1, span, &fname) {
+                                let t = self.check_expr(&args[0], Some(&want), need);
+                                self.unify(&want, &t, args[0].span, &fname);
+                            }
+                        }
+                    }
+                    self.exprs.insert(callee.id, Ty::Json);
+                    return Ty::Json;
+                }
+            }
             if path.segs.len() == 1 && self.lookup_local(&path.segs[0].name).is_some() {
                 self.reject_named_args(arg_names, span);
                 return self.call_value(callee, args, span);
@@ -3698,6 +3767,22 @@ impl Ck<'_> {
                     "tcp_connect",
                     "http_get",
                     "http_post",
+                    "http_request",
+                    "path_join",
+                    "path_parent",
+                    "path_basename",
+                    "path_ext",
+                    "copy_file",
+                    "rename_file",
+                    "env_set",
+                    "sha256",
+                    "hex_encode",
+                    "base64_encode",
+                    "base64_decode",
+                    "rand_int",
+                    "now_iso",
+                    "glob_match",
+                    "regex_find",
                 ];
                 let user_fns = self
                     .index
@@ -4323,6 +4408,109 @@ impl Ck<'_> {
                 }
                 Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
             }
+            "http_request" => {
+                if self.expect_args(args, 4, span, name) {
+                    let m = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &m, args[0].span, name);
+                    let u = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &u, args[1].span, name);
+                    let b = self.check_expr(&args[2], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[2].span, name);
+                    let h_want = Ty::Named {
+                        path: vec!["HashMap".into()],
+                        args: vec![Ty::String, Ty::String],
+                    };
+                    let h = self.check_expr(&args[3], Some(&h_want), Need::R);
+                    self.unify(&h_want, &h, args[3].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["HttpResponse".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                )
+            }
+            "path_join" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[1].span, name);
+                }
+                Ty::String
+            }
+            "path_parent" | "path_basename" | "path_ext" | "sha256" | "base64_encode" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::String
+            }
+            "copy_file" | "rename_file" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[1].span, name);
+                }
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
+            }
+            "env_set" => {
+                if self.expect_args(args, 2, span, name) {
+                    let k = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &k, args[0].span, name);
+                    let v = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &v, args[1].span, name);
+                }
+                Ty::Unit
+            }
+            "hex_encode" => {
+                if self.expect_args(args, 1, span, name) {
+                    let want = Ty::Vec(Box::new(Ty::Byte));
+                    let got = self.check_expr(&args[0], Some(&want), Need::R);
+                    self.unify(&want, &got, args[0].span, name);
+                }
+                Ty::String
+            }
+            "base64_decode" => {
+                if self.expect_args(args, 1, span, name) {
+                    let t = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &t, args[0].span, name);
+                }
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String))
+            }
+            "rand_int" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &a, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &b, args[1].span, name);
+                }
+                Ty::Int
+            }
+            "now_iso" => {
+                self.expect_args(args, 0, span, name);
+                Ty::String
+            }
+            "glob_match" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[1].span, name);
+                }
+                Ty::Bool
+            }
+            "regex_find" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[0].span, name);
+                    let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &b, args[1].span, name);
+                }
+                self.option_of(Ty::String)
+            }
             "keys" => {
                 if let Some(a) = args.first() {
                     let t = self.check_expr(a, None, Need::R);
@@ -4812,6 +5000,9 @@ impl Ck<'_> {
             }
             if path.last().map(String::as_str) == Some("TcpStream") && targs.is_empty() {
                 return self.tcp_stream_method(recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("HttpResponse") && targs.is_empty() {
+                return self.http_response_method(recv, name, args, span);
             }
         }
         if let Ty::Result(ok, err) = base {
@@ -5488,9 +5679,14 @@ impl Ck<'_> {
     }
 
     fn json_method(&mut self, recv: &Expr, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+        let write = matches!(name, "set" | "push");
+        let (r0, w0) = (self.loans_r.len(), self.loans_w.len());
         match name {
-            "get" | "at" | "as_str" | "as_int" | "as_float" | "as_bool" | "is_null" | "len" => {
-                self.reborrow(recv, Need::R);
+            "get" | "at" | "as_str" | "as_int" | "as_float" | "as_bool" | "is_null" | "len"
+            | "set" | "push" => {
+                if !write {
+                    self.reborrow(recv, Need::R);
+                }
             }
             _ => return None,
         }
@@ -5525,8 +5721,29 @@ impl Ck<'_> {
                 self.expect_args(args, 0, span, name);
                 Ty::Bool
             }
+            "set" => {
+                if self.expect_args(args, 2, span, name) {
+                    let gk = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &gk, args[0].span, name);
+                    let gv = self.check_expr(&args[1], Some(&Ty::Json), Need::Own);
+                    self.unify(&Ty::Json, &gv, args[1].span, name);
+                }
+                Ty::Unit
+            }
+            "push" => {
+                if self.expect_args(args, 1, span, name) {
+                    let gv = self.check_expr(&args[0], Some(&Ty::Json), Need::Own);
+                    self.unify(&Ty::Json, &gv, args[0].span, name);
+                }
+                Ty::Unit
+            }
             _ => Ty::Unit,
         };
+        if write {
+            self.loans_r.truncate(r0);
+            self.loans_w.truncate(w0);
+            self.reborrow(recv, Need::W);
+        }
         Some(ty)
     }
 
@@ -5647,6 +5864,36 @@ impl Ck<'_> {
                 self.reborrow(recv, Need::R);
                 self.expect_args(args, 0, span, name);
                 Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            _ => None,
+        }
+    }
+
+    fn http_response_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "status" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Int)
+            }
+            "body" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::String)
+            }
+            "header" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &got, args[0].span, name);
+                }
+                Some(self.option_of(Ty::String))
             }
             _ => None,
         }

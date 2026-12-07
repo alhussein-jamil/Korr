@@ -115,7 +115,8 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
         if let Ty::Named { path, .. } = ty {
             match path.last().map(String::as_str) {
                 Some(
-                    "HashSet" | "TcpListener" | "TcpStream" | "Handle" | "Sender" | "Receiver",
+                    "HashSet" | "TcpListener" | "TcpStream" | "HttpResponse" | "Handle" | "Sender"
+                    | "Receiver",
                 ) => return false,
                 Some("Option") if !vec_pop_or_get_call(ck, e) && !map_get_or_remove_call(ck, e) => {
                     return false;
@@ -199,6 +200,22 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
                             | "tcp_connect"
                             | "http_get"
                             | "http_post"
+                            | "http_request"
+                            | "path_join"
+                            | "path_parent"
+                            | "path_basename"
+                            | "path_ext"
+                            | "copy_file"
+                            | "rename_file"
+                            | "env_set"
+                            | "sha256"
+                            | "hex_encode"
+                            | "base64_encode"
+                            | "base64_decode"
+                            | "rand_int"
+                            | "now_iso"
+                            | "glob_match"
+                            | "regex_find"
                     )
                 {
                     return false;
@@ -302,6 +319,7 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
                         | "Option"
                         | "TcpListener"
                         | "TcpStream"
+                        | "HttpResponse"
                         | "Handle"
                         | "Sender"
                         | "Receiver"

@@ -340,8 +340,12 @@ fn lex_one(
 ) -> Result<Tok, Diag> {
     let start_col = *col;
     let c = b[*i];
+    if c == b'r' && *i + 1 < b.len() && b[*i + 1] == b'"' {
+        return lex_raw_string(b, i, line, col, start_col);
+    }
     if c == b'"' {
-        return lex_string(b, i, line, col, start_col);
+        let multiline = *i + 2 < b.len() && b[*i + 1] == b'"' && b[*i + 2] == b'"';
+        return lex_string(b, i, line, col, start_col, multiline);
     }
     if c.is_ascii_digit() {
         let begin = *i;
@@ -660,7 +664,56 @@ struct Hole {
     depth: u32,
     in_str: bool,
     resume_i: usize,
+    resume_line: u32,
     resume_col: u32,
+}
+
+fn lex_raw_string(
+    b: &[u8],
+    i: &mut usize,
+    line: &mut u32,
+    col: &mut u32,
+    start_col: u32,
+) -> Result<Tok, Diag> {
+    *i += 2;
+    *col += 2;
+    let mut buf = String::new();
+    while *i < b.len() && b[*i] != b'\n' && b[*i] != b'"' {
+        let Ok(rest) = std::str::from_utf8(&b[*i..]) else {
+            return Err(Diag {
+                code: "E_PARSE",
+                line: *line,
+                col: *col,
+                message: "bad utf-8".into(),
+                fix: None,
+                file: String::new(),
+            });
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        buf.push(ch);
+        *i += ch.len_utf8();
+        *col += 1;
+    }
+    if *i >= b.len() || b[*i] != b'"' {
+        return Err(Diag {
+            code: "E_PARSE",
+            line: *line,
+            col: start_col,
+            message: "unterminated string".into(),
+            fix: None,
+            file: String::new(),
+        });
+    }
+    *i += 1;
+    *col += 1;
+    Ok(Tok {
+        kind: Kind::Str(buf),
+        line: *line,
+        col: start_col,
+        width: 0,
+    })
 }
 
 fn lex_string(
@@ -669,46 +722,86 @@ fn lex_string(
     line: &mut u32,
     col: &mut u32,
     start_col: u32,
+    multiline: bool,
 ) -> Result<Tok, Diag> {
-    *i += 1;
-    *col += 1;
+    let start_line = *line;
+    if multiline {
+        *i += 3;
+        *col += 3;
+        if *i + 1 < b.len() && b[*i] == b'\r' && b[*i + 1] == b'\n' {
+            *i += 2;
+            *line += 1;
+            *col = 1;
+        } else if *i < b.len() && b[*i] == b'\n' {
+            *i += 1;
+            *line += 1;
+            *col = 1;
+        }
+    } else {
+        *i += 1;
+        *col += 1;
+    }
     let mut parts: Vec<TplPart> = Vec::new();
     let mut buf = String::new();
     let mut hole: Option<Hole> = None;
     loop {
-        if *i >= b.len() || b[*i] == b'\n' {
+        if *i >= b.len() || (!multiline && b[*i] == b'\n') {
             if let Some(h) = hole.take() {
                 buf.push('{');
                 *i = h.resume_i;
+                *line = h.resume_line;
                 *col = h.resume_col;
                 continue;
             }
             return Err(Diag {
                 code: "E_PARSE",
-                line: *line,
+                line: start_line,
                 col: start_col,
                 message: "unterminated string".into(),
                 fix: None,
                 file: String::new(),
             });
         }
-        if hole.is_none() && b[*i] == b'"' {
-            break;
+        let at_close = *i + 2 < b.len() && b[*i] == b'"' && b[*i + 1] == b'"' && b[*i + 2] == b'"';
+        if hole.is_none() {
+            let close = if multiline { at_close } else { b[*i] == b'"' };
+            if close {
+                break;
+            }
+        } else if multiline && !hole.as_ref().unwrap().in_str && at_close {
+            let h = hole.take().unwrap();
+            buf.push('{');
+            *i = h.resume_i;
+            *line = h.resume_line;
+            *col = h.resume_col;
+            continue;
+        }
+        if multiline && b[*i] == b'\n' {
+            if let Some(h) = hole.as_mut() {
+                h.text.push('\n');
+            } else {
+                buf.push('\n');
+            }
+            *i += 1;
+            *line += 1;
+            *col = 1;
+            continue;
         }
         if b[*i] == b'\\' {
             let esc_col = *col;
             *i += 1;
             *col += 1;
-            if *i >= b.len() || b[*i] == b'\n' {
+            if *i >= b.len() || (!multiline && b[*i] == b'\n') {
                 if let Some(h) = hole.take() {
                     buf.push('{');
                     *i = h.resume_i;
+                    *line = h.resume_line;
                     *col = h.resume_col;
                     continue;
                 }
                 return Err(Diag {
                     code: "E_PARSE",
-                    line: *line,
+                    line: start_line,
                     col: start_col,
                     message: "unterminated string".into(),
                     fix: None,
@@ -717,6 +810,8 @@ fn lex_string(
             }
             let e = match b[*i] {
                 b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
                 b'"' => '"',
                 b'\\' => '\\',
                 _ => {
@@ -812,6 +907,7 @@ fn lex_string(
                 depth: 1,
                 in_str: false,
                 resume_i: *i + 1,
+                resume_line: *line,
                 resume_col: *col + 1,
             });
             *i += 1;
@@ -822,18 +918,9 @@ fn lex_string(
         *i += ch.len_utf8();
         *col += 1;
     }
-    if *i >= b.len() || b[*i] != b'"' {
-        return Err(Diag {
-            code: "E_PARSE",
-            line: *line,
-            col: start_col,
-            message: "unterminated string".into(),
-            fix: None,
-            file: String::new(),
-        });
-    }
-    *i += 1;
-    *col += 1;
+    let delim_len = if multiline { 3 } else { 1 };
+    *i += delim_len;
+    *col += delim_len as u32;
     if !buf.is_empty() {
         parts.push(TplPart::Lit(buf));
     }
@@ -852,7 +939,7 @@ fn lex_string(
     };
     Ok(Tok {
         kind,
-        line: *line,
+        line: start_line,
         col: start_col,
         width: 0,
     })
