@@ -231,7 +231,7 @@ fn init_project(dir: &Path) -> i32 {
 fn write_starter_files(dir: &Path, name: &str) -> i32 {
     let toml_path = dir.join("korr.toml");
     if !toml_path.exists() {
-        let toml = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let toml = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[deps]\n");
         if let Err(e) = fs::write(&toml_path, toml) {
             eprintln!("cannot write {}: {e}", toml_path.display());
             return 1;
@@ -699,15 +699,16 @@ fn parent_dir(path: &Path) -> PathBuf {
 }
 
 fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
-    let name = package_name(dir);
-    if dir.join("korr.toml").is_file() {
+    if let Some((manifest_dir, manifest)) = load_manifest(dir) {
+        let name = sanitize_pkg(&manifest.name);
         if Path::new("Cargo.toml").is_file() {
             return (PathBuf::from("target/korr-out").join(&name), name);
         }
-        return (dir.join("target/korr-out").join(&name), name);
+        return (manifest_dir.join("target/korr-out").join(&name), name);
     }
+    let name = dir_pkg_name(dir);
     let key = if src.is_file() { src } else { dir };
-    let pkg = format!("{}_{:08x}", sanitize_pkg(&name), path_hash(key));
+    let pkg = format!("{}_{:08x}", sanitize_pkg(&name), path_hash(key, None));
     (cache_root().join(&pkg), pkg)
 }
 
@@ -716,6 +717,18 @@ fn cache_root() -> PathBuf {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("korr"),
         _ => env::temp_dir().join("korr-cache"),
     }
+}
+
+fn dir_pkg_name(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .or_else(|| {
+            fs::canonicalize(dir)
+                .ok()
+                .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+        })
+        .unwrap_or_else(|| "korr_bin".to_string())
 }
 
 fn sanitize_pkg(name: &str) -> String {
@@ -729,7 +742,16 @@ fn sanitize_pkg(name: &str) -> String {
     }
 }
 
-fn path_hash(dir: &Path) -> u32 {
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn path_hash(dir: &Path, manifest_raw: Option<&str>) -> u32 {
     let joined = match env::current_dir() {
         Ok(cwd) => cwd.join(dir),
         Err(_) => dir.to_path_buf(),
@@ -739,17 +761,28 @@ fn path_hash(dir: &Path) -> u32 {
         Err(_) => joined,
     };
     let text = abs.to_string_lossy();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in text.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
+    let mut hash = fnv1a64(text.as_bytes());
+    if let Some(raw) = manifest_raw {
+        for b in raw.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
     hash as u32
 }
 
 fn prepare_crate(path: &Path, dir: &Path) -> i32 {
     let (out, name) = crate_layout(dir, path);
-    let deps = package_deps(dir);
+    let manifest = load_manifest(dir);
+    let version = manifest
+        .as_ref()
+        .map(|(_, m)| m.version.as_str())
+        .unwrap_or("0.1.0");
+    let deps: &[ManifestDep] = manifest
+        .as_ref()
+        .map(|(_, m)| m.deps.as_slice())
+        .unwrap_or(&[]);
+    let manifest_hash = manifest.as_ref().map(|(_, m)| m.hash);
     let rendered = match load(path) {
         Ok(Project::File(src)) => emit_units(&src, &[]),
         Ok(Project::Dir { entry, files }) => {
@@ -771,7 +804,7 @@ fn prepare_crate(path: &Path, dir: &Path) -> i32 {
             return 1;
         }
     };
-    if deps.iter().any(|(n, _)| n == "libc") {
+    if deps.iter().any(|d| d.name == "libc") {
         if let Some((_, body)) = units.iter_mut().find(|(p, _)| p == "main.rs") {
             body.push_str("#[allow(dead_code)]\nfn korr_link_libc() -> usize { core::mem::size_of::<libc::c_int>() }\n");
         }
@@ -796,8 +829,9 @@ fn prepare_crate(path: &Path, dir: &Path) -> i32 {
             return 1;
         }
     }
+    let rendered_toml = cargo_toml(&name, version, deps, manifest_hash);
     if remove_stale(&src, &keep).is_err()
-        || write_if_changed(&out.join("Cargo.toml"), &cargo_toml(&name, &deps)).is_err()
+        || write_if_changed(&out.join("Cargo.toml"), &rendered_toml).is_err()
     {
         eprintln!("failed to write {out:?}");
         return 1;
@@ -860,57 +894,507 @@ fn load(path: &Path) -> Result<Project, String> {
     }
 }
 
-fn package_name(dir: &Path) -> String {
-    let text = fs::read_to_string(dir.join("korr.toml")).unwrap_or_default();
-    let mut in_pkg = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_pkg = line == "[package]";
-        } else if in_pkg {
-            if let Some(rest) = line.strip_prefix("name") {
-                let rest = rest.trim().trim_start_matches('=').trim().trim_matches('"');
-                if !rest.is_empty() {
-                    return rest.to_string();
-                }
-            }
-        }
-    }
-    dir.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("korr_bin")
-        .to_string()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KorrManifest {
+    name: String,
+    version: String,
+    deps: Vec<ManifestDep>,
+    hash: u64,
 }
 
-fn package_deps(dir: &Path) -> Vec<(String, String)> {
-    let text = fs::read_to_string(dir.join("korr.toml")).unwrap_or_default();
-    let mut deps = Vec::new();
-    let mut in_deps = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_deps = line == "[dependencies]";
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestDep {
+    name: String,
+    spec: String,
+}
+
+fn find_manifest(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("korr.toml");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let abs = fs::canonicalize(dir).unwrap_or_else(|_| {
+        env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    });
+    for anc in abs.ancestors().skip(1) {
+        let candidate = anc.join("korr.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn load_manifest(dir: &Path) -> Option<(PathBuf, KorrManifest)> {
+    let manifest_path = find_manifest(dir)?;
+    let text = fs::read_to_string(&manifest_path).ok()?;
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let fallback = dir_pkg_name(&manifest_dir);
+    let parsed = parse_korr_manifest(&text, &manifest_dir, &fallback);
+    Some((manifest_dir, parsed))
+}
+
+fn parse_korr_manifest(text: &str, manifest_dir: &Path, fallback_name: &str) -> KorrManifest {
+    enum Section {
+        None,
+        Package,
+        Deps,
+        DepTable(String),
+        Other,
+    }
+
+    let mut name = fallback_name.to_string();
+    let mut version = String::from("0.1.0");
+    let mut deps: Vec<ManifestDep> = Vec::new();
+    let mut subtables: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut section = Section::None;
+
+    for line in join_logical_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if in_deps {
-            if let Some((name, ver)) = line.split_once('=') {
-                deps.push((
-                    name.trim().to_string(),
-                    ver.trim().trim_matches('"').to_string(),
-                ));
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            section = if header == "package" {
+                Section::Package
+            } else if header == "deps" || header == "dependencies" {
+                Section::Deps
+            } else if let Some(dep_name) = header
+                .strip_prefix("deps.")
+                .or_else(|| header.strip_prefix("dependencies."))
+            {
+                let dep_name = dep_name.trim().to_string();
+                if !subtables.iter().any(|(n, _)| n == &dep_name) {
+                    subtables.push((dep_name.clone(), Vec::new()));
+                }
+                Section::DepTable(dep_name)
+            } else {
+                Section::Other
+            };
+            continue;
+        }
+        let Some((k, v)) = split_kv(trimmed) else {
+            continue;
+        };
+        match &section {
+            Section::Package => match k {
+                "name" => {
+                    if let Some(val) = unquote_toml(v) {
+                        if !val.is_empty() {
+                            name = val;
+                        }
+                    }
+                }
+                "version" => {
+                    if let Some(val) = unquote_toml(v) {
+                        if !val.is_empty() {
+                            version = val;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Section::Deps => {
+                let spec = format_dep_value(v, manifest_dir);
+                upsert_dep(&mut deps, k, spec);
+            }
+            Section::DepTable(dep_name) => {
+                let formatted = if k == "path" {
+                    unquote_toml(v)
+                        .map(|raw| quote_toml(&resolve_dep_path(manifest_dir, &raw)))
+                        .unwrap_or_else(|| v.to_string())
+                } else {
+                    v.to_string()
+                };
+                if let Some((_, pairs)) = subtables.iter_mut().find(|(n, _)| n == dep_name) {
+                    pairs.push((k.to_string(), formatted));
+                }
+            }
+            Section::None | Section::Other => {}
+        }
+    }
+
+    for (dep_name, pairs) in subtables {
+        if !pairs.is_empty() {
+            let body = pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            upsert_dep(&mut deps, &dep_name, format!("{{ {body} }}"));
+        }
+    }
+
+    KorrManifest {
+        name,
+        version,
+        deps,
+        hash: fnv1a64(text.as_bytes()),
+    }
+}
+
+fn upsert_dep(deps: &mut Vec<ManifestDep>, name: &str, spec: String) {
+    if let Some(existing) = deps.iter_mut().find(|d| d.name == name) {
+        existing.spec = spec;
+    } else {
+        deps.push(ManifestDep {
+            name: name.to_string(),
+            spec,
+        });
+    }
+}
+
+fn join_logical_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut buf = String::new();
+    let mut depth: i32 = 0;
+
+    for raw in text.lines() {
+        let stripped = strip_toml_comment(raw).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(stripped);
+        depth += bracket_delta(stripped);
+        if depth <= 0 {
+            lines.push(std::mem::take(&mut buf));
+            depth = 0;
+        }
+    }
+    if !buf.is_empty() {
+        lines.push(buf);
+    }
+    lines
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
             }
         }
     }
-    deps
+    line
 }
 
-fn cargo_toml(name: &str, deps: &[(String, String)]) -> String {
-    let mut out = format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n"
-    );
-    for (n, v) in deps {
-        out.push_str(&format!("{n} = \"{v}\"\n"));
+fn bracket_delta(s: &str) -> i32 {
+    let mut depth = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth
+}
+
+fn split_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    let key = k.trim();
+    let val = v.trim();
+    if key.is_empty() || val.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+fn format_dep_value(val: &str, manifest_dir: &Path) -> String {
+    let trimmed = val.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        format_inline_table(trimmed, manifest_dir)
+    } else if let Some(ver) = unquote_toml(trimmed) {
+        quote_toml(&ver)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_inline_table(raw: &str, manifest_dir: &Path) -> String {
+    let inner = raw[1..raw.len() - 1].trim();
+    if inner.is_empty() {
+        return "{}".to_string();
+    }
+    let mut entries = Vec::new();
+    for item in split_top_level_commas(inner) {
+        let Some((k, v)) = split_kv(item) else {
+            continue;
+        };
+        if k == "path" {
+            if let Some(raw_path) = unquote_toml(v) {
+                let resolved = resolve_dep_path(manifest_dir, &raw_path);
+                entries.push(format!("path = {}", quote_toml(&resolved)));
+                continue;
+            }
+        }
+        entries.push(format!("{k} = {v}"));
+    }
+    format!("{{ {} }}", entries.join(", "))
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth: i32 = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let piece = s[start..idx].trim();
+                    if !piece.is_empty() {
+                        parts.push(piece);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn unquote_toml(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Some(out)
+    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        Some(s[1..s.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn escape_toml_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn quote_toml(s: &str) -> String {
+    format!("\"{}\"", escape_toml_str(s))
+}
+
+fn resolve_dep_path(manifest_dir: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let base = if manifest_dir.is_absolute() {
+            manifest_dir.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(manifest_dir))
+                .unwrap_or_else(|_| manifest_dir.to_path_buf())
+        };
+        base.join(p)
+    };
+    let resolved = fs::canonicalize(&joined).unwrap_or_else(|_| normalize_path(&joined));
+    resolved.to_string_lossy().into_owned()
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn cargo_toml(
+    name: &str,
+    version: &str,
+    deps: &[ManifestDep],
+    manifest_hash: Option<u64>,
+) -> String {
+    let mut out = String::new();
+    if let Some(h) = manifest_hash {
+        out.push_str(&format!("# korr-manifest: {h:016x}\n"));
+    }
+    out.push_str(&format!(
+        "[package]\nname = \"{}\"\nversion = \"{}\"\nedition = \"2021\"\n\n[dependencies]\n",
+        escape_toml_str(name),
+        escape_toml_str(version),
+    ));
+    for dep in deps {
+        out.push_str(&format!("{} = {}\n", dep.name, dep.spec));
     }
     out.push_str("\n[profile.dev]\nincremental = true\n\n[profile.release]\nlto = true\ncodegen-units = 1\nincremental = false\n\n[workspace]\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_package_deps_and_inline_tables() {
+        let dir = Path::new("/tmp/korr_test_proj");
+        let toml = r#"
+# manifest comment
+[package]
+name = "demo_app"
+version = "0.2.3" # inline comment
+
+[deps]
+serde = "1.0"
+mylib = { path = "./mylib" }
+tokio = { version = "1.0", features = ["full", "rt#1"] }
+"#;
+        let parsed = parse_korr_manifest(toml, dir, "fallback");
+        assert_eq!(parsed.name, "demo_app");
+        assert_eq!(parsed.version, "0.2.3");
+        assert_eq!(
+            parsed.deps,
+            vec![
+                ManifestDep {
+                    name: "serde".into(),
+                    spec: "\"1.0\"".into(),
+                },
+                ManifestDep {
+                    name: "mylib".into(),
+                    spec: "{ path = \"/tmp/korr_test_proj/mylib\" }".into(),
+                },
+                ManifestDep {
+                    name: "tokio".into(),
+                    spec: "{ version = \"1.0\", features = [\"full\", \"rt#1\"] }".into(),
+                },
+            ]
+        );
+        let cargo = cargo_toml(
+            &parsed.name,
+            &parsed.version,
+            &parsed.deps,
+            Some(parsed.hash),
+        );
+        assert!(cargo.contains("version = \"0.2.3\""));
+        assert!(cargo.contains("serde = \"1.0\""));
+        assert!(cargo.contains("mylib = { path = \"/tmp/korr_test_proj/mylib\" }"));
+        assert!(cargo.contains("tokio = { version = \"1.0\", features = [\"full\", \"rt#1\"] }"));
+        assert!(cargo.contains("# korr-manifest:"));
+    }
+
+    #[test]
+    fn supports_dependencies_alias_and_cache_hash_invalidation() {
+        let dir = Path::new("/tmp/korr_test_proj");
+        let a = parse_korr_manifest("[dependencies]\nlibc = \"0.2\"\n", dir, "app");
+        let b = parse_korr_manifest("[dependencies]\nlibc = \"0.2.1\"\n", dir, "app");
+        assert_eq!(a.name, "app");
+        assert_eq!(a.version, "0.1.0");
+        assert_ne!(a.hash, b.hash);
+        assert_ne!(
+            path_hash(dir, Some("[deps]\na = \"1\"\n")),
+            path_hash(dir, Some("[deps]\na = \"2\"\n"))
+        );
+    }
 }
