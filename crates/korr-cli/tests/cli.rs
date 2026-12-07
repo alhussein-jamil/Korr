@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -394,4 +395,99 @@ fn project_build_from_other_cwd_does_not_pollute_cwd() {
     assert!(proj.join("target/korr-out/extproj").is_dir());
     let _ = fs::remove_dir_all(&proj);
     let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn spec_check_run_and_test() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+
+    let spec_out = korr().arg("--spec").output().expect("run korr --spec");
+    assert!(
+        spec_out.status.success(),
+        "korr --spec failed: {}",
+        String::from_utf8_lossy(&spec_out.stderr)
+    );
+    let spec = String::from_utf8_lossy(&spec_out.stdout);
+    let words = spec.split_whitespace().count();
+    assert!(
+        words > 0 && words < 600,
+        "unexpected --spec word count: {words}"
+    );
+
+    let mut child = korr()
+        .args(["check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn korr check -");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"fn add(a r int, b r int) int\n  a + b\n")
+        .unwrap();
+    let check_ok = child.wait_with_output().expect("wait korr check -");
+    assert!(
+        check_ok.status.success(),
+        "korr check - valid failed: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&check_ok.stdout).trim(),
+        r#"{"errors":[]}"#
+    );
+
+    let mut bad_child = korr()
+        .args(["check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn korr check - invalid");
+    bad_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"fn bad(a r int) int\n  a + true\n")
+        .unwrap();
+    let check_bad = bad_child.wait_with_output().expect("wait korr check - bad");
+    assert!(
+        !check_bad.status.success(),
+        "expected korr check - to fail on type error"
+    );
+    assert!(
+        String::from_utf8_lossy(&check_bad.stdout).contains("E_TYPE"),
+        "expected E_TYPE in stdout: {}",
+        String::from_utf8_lossy(&check_bad.stdout)
+    );
+
+    let run_out = korr()
+        .args(["run", "examples/e2e"])
+        .current_dir(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run korr run examples/e2e");
+    assert!(
+        run_out.status.success(),
+        "korr run examples/e2e failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "21");
+
+    let test_out = korr()
+        .args(["test", "examples/e2e"])
+        .current_dir(&root)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("run korr test examples/e2e");
+    assert!(
+        test_out.status.success(),
+        "korr test examples/e2e failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
 }
