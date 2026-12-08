@@ -85,6 +85,8 @@ const BUILTINS: &[&str] = &[
     "json_stringify",
     "spawn",
     "channel",
+    "cpu_count",
+    "par_map",
     "tcp_listen",
     "tcp_connect",
     "udp_bind",
@@ -1611,10 +1613,17 @@ fn walk_stmt<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
         }
         StmtKind::Loop { body } | StmtKind::Unsafe { body } => walk_block(body, visit),
         StmtKind::For {
-            start, end, body, ..
+            start,
+            end,
+            parallel,
+            body,
+            ..
         } => {
             walk_expr(start, visit);
             walk_expr(end, visit);
+            if let Some(Some(t)) = parallel {
+                walk_expr(t, visit);
+            }
             walk_block(body, visit);
         }
         StmtKind::ForIn { iter, body, .. } => {
@@ -2130,7 +2139,8 @@ fn token_ty(kind: &Kind) -> Option<u32> {
         | Kind::KwDyn
         | Kind::KwStatic
         | Kind::AtTest
-        | Kind::AtRepr => Some(KW),
+        | Kind::AtRepr
+        | Kind::AtParallel => Some(KW),
         Kind::Indent | Kind::Dedent | Kind::Newline | Kind::Eof => None,
         _ => Some(OP),
     }
@@ -2413,10 +2423,17 @@ fn lint_stmt(
             lint_block(session, src, body, used_defs, mutated_defs, out);
         }
         StmtKind::For {
-            start, end, body, ..
+            start,
+            end,
+            parallel,
+            body,
+            ..
         } => {
             lint_expr(session, src, start, used_defs, mutated_defs, out);
             lint_expr(session, src, end, used_defs, mutated_defs, out);
+            if let Some(Some(t)) = parallel {
+                lint_expr(session, src, t, used_defs, mutated_defs, out);
+            }
             lint_block(session, src, body, used_defs, mutated_defs, out);
         }
         StmtKind::ForIn { iter, body, .. } => {
@@ -2793,10 +2810,17 @@ fn collect_stmt_mutations(session: &IdeSession, stmt: &Stmt, mutated: &mut HashS
             collect_block_mutations(session, body, mutated);
         }
         StmtKind::For {
-            start, end, body, ..
+            start,
+            end,
+            parallel,
+            body,
+            ..
         } => {
             collect_expr_mutations(session, start, mutated);
             collect_expr_mutations(session, end, mutated);
+            if let Some(Some(t)) = parallel {
+                collect_expr_mutations(session, t, mutated);
+            }
             collect_block_mutations(session, body, mutated);
         }
         StmtKind::ForIn { iter, body, .. } => {
@@ -3250,10 +3274,17 @@ fn collect_stmt_names(session: &IdeSession, stmt: &Stmt, out: &mut HashSet<Strin
             collect_block_names(session, body, out);
         }
         StmtKind::For {
-            start, end, body, ..
+            start,
+            end,
+            parallel,
+            body,
+            ..
         } => {
             collect_expr_names(session, start, out);
             collect_expr_names(session, end, out);
+            if let Some(Some(t)) = parallel {
+                collect_expr_names(session, t, out);
+            }
             collect_block_names(session, body, out);
         }
         StmtKind::ForIn { pat, iter, body } => {
@@ -4257,6 +4288,8 @@ fn builtin_info(name: &str) -> (String, String, Option<&'static str>) {
         "json_stringify" => ("fn json_stringify(value r Json) String", "Serializes a Json value to a JSON string.", Some("json_stringify($1)")),
         "spawn" => ("fn spawn(f fn() T) Handle<T>", "Spawns a thread executing closure f.", Some("spawn($1)")),
         "channel" => ("fn channel() (Sender<T>, Receiver<T>)", "Creates an MPSC channel pair.", Some("channel()")),
+        "cpu_count" => ("fn cpu_count() int", "Returns available hardware parallelism thread count.", Some("cpu_count()")),
+        "par_map" => ("fn par_map(xs r Vec<T>, f fn(T) U) Vec<U>", "Maps f across xs in parallel using scoped worker threads.", Some("par_map($1, $2)")),
         "tcp_listen" => ("fn tcp_listen(addr r String) TcpListener!Error", "Binds a TCP listener to addr.", Some("tcp_listen($1)")),
         "tcp_connect" => ("fn tcp_connect(addr r String) TcpStream!Error", "Connects a TCP stream to addr.", Some("tcp_connect($1)")),
         "udp_bind" => ("fn udp_bind(addr r String) UdpSocket!Error", "Binds a UDP socket to addr.", Some("udp_bind($1)")),

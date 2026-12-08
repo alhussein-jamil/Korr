@@ -19,6 +19,7 @@ pub(crate) enum Kind {
     Template(Vec<TplPart>),
     AtTest,
     AtRepr,
+    AtParallel,
     // Layout tokens synthesized from indentation changes — Python-style, no tabs allowed.
     Indent,
     Dedent,
@@ -426,12 +427,13 @@ fn lex_one(
         let kind = match name {
             "test" => Kind::AtTest,
             "repr" => Kind::AtRepr,
+            "parallel" => Kind::AtParallel,
             _ => {
                 return Err(Diag {
                     code: "E_PARSE",
                     line: *line,
                     col: start_col,
-                    message: "expected @test or @repr".into(),
+                    message: "expected @test, @repr, or @parallel".into(),
                     fix: None,
                     file: String::new(),
                 });

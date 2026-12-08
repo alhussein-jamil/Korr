@@ -1,9 +1,9 @@
-// High-performance multi-threaded, cache-blocked, B-transposed matrix multiplication (f64).
-// - Pre-transposes B -> B^T so inner dot products stream contiguously (SIMD/FMA friendly).
-// - 64x64 cache tiling + 4-way unrolled accumulator hides FMA latency under LLVM LTO.
-// - Splits output row slabs across OS threads via `spawn` + `Handle.join` (zero lock contention).
+// High-performance multi-threaded, cache-blocked, SIMD-vectorized matrix multiplication (f64).
+// - Packs B into `[float; 4]` lanes and streams `ikj` tiles using elementwise `[float; 4]` ops.
+// - Splits output row slabs across cores with `par_map` and `cpu_count()` (zero matrix clones).
 
 const TILE int = 64
+const TILE4 int = 16
 
 fn make_matrix(n r int, seed r int) Vec<float>
   let total = n * n
@@ -11,25 +11,27 @@ fn make_matrix(n r int, seed r int) Vec<float>
   let mut x = seed
   for i in 0..total
     x = (x * 1103515245 + 12345) ^ (x >> 13)
-    let bits = bit_and(x, 1023) as float
-    m[i] = (bits / 512.0) - 1.0
+    m[i] = ((bit_and(x, 1023) as float) / 512.0) - 1.0
   m
 
-fn transpose(b r Vec<float>, n r int) Vec<float>
-  let mut bt = [0.0; n * n]
-  let mut bi = 0
-  while bi < n
-    let bi_end = (bi + TILE).min(n)
-    let mut bj = 0
-    while bj < n
-      let bj_end = (bj + TILE).min(n)
-      for i in bi..bi_end
-        let row_off = i * n
-        for j in bj..bj_end
-          bt[j * n + i] = b[row_off + j]
-      bj += TILE
-    bi += TILE
-  bt
+fn pack_b4(b r Vec<float>, n r int) Vec<[float; 4]>
+  let n4 = (n + 3) / 4
+  let mut out Vec<[float; 4]> = [[0.0, 0.0, 0.0, 0.0]; n * n4]
+  for k in 0..n
+    let row = k * n
+    let o4 = k * n4
+    let mut j4 = 0
+    while j4 * 4 + 3 < n
+      let j = j4 * 4
+      out[o4 + j4] = [b[row + j], b[row + j + 1], b[row + j + 2], b[row + j + 3]]
+      j4 += 1
+    let j = j4 * 4
+    if j < n
+      let mut tail [float; 4] = [0.0, 0.0, 0.0, 0.0]
+      for d in 0..(n - j)
+        tail[d] = b[row + j + d]
+      out[o4 + j4] = tail
+  out
 
 fn matmul_naive(a r Vec<float>, b r Vec<float>, n r int) Vec<float>
   let mut c = [0.0; n * n]
@@ -42,151 +44,82 @@ fn matmul_naive(a r Vec<float>, b r Vec<float>, n r int) Vec<float>
         c[row + j] += aik * b[brow + j]
   c
 
-fn matmul_slab(a r Vec<float>, bt r Vec<float>, n r int, r0 r int, r1 r int) Vec<float>
+fn matmul_slab(a r Vec<float>, b4 r Vec<[float; 4]>, n r int, r0 r int, r1 r int) Vec<float>
   let rows = r1 - r0
-  let mut out = [0.0; rows * n]
+  let n4 = (n + 3) / 4
+  let mut c4 Vec<[float; 4]> = [[0.0, 0.0, 0.0, 0.0]; rows * n4]
   let mut ii = r0
   while ii < r1
     let i_end = (ii + TILE).min(r1)
-    let mut jj = 0
-    while jj < n
-      let j_end = (jj + TILE).min(n)
-      let mut kk = 0
-      while kk < n
-        let k_end = (kk + TILE).min(n)
+    let mut kk = 0
+    while kk < n
+      let k_end = (kk + TILE).min(n)
+      let mut jj4 = 0
+      while jj4 < n4
+        let j4_end = (jj4 + TILE4).min(n4)
         let mut i = ii
         while i + 3 < i_end
-          let a0 = i * n
-          let a1 = (i + 1) * n
-          let a2 = (i + 2) * n
-          let a3 = (i + 3) * n
-          let o0 = (i - r0) * n
-          let o1 = (i + 1 - r0) * n
-          let o2 = (i + 2 - r0) * n
-          let o3 = (i + 3 - r0) * n
-          let mut j = jj
-          while j + 3 < j_end
-            let b0 = j * n
-            let b1 = (j + 1) * n
-            let b2 = (j + 2) * n
-            let b3 = (j + 3) * n
-            let mut c00 = 0.0
-            let mut c01 = 0.0
-            let mut c02 = 0.0
-            let mut c03 = 0.0
-            let mut c10 = 0.0
-            let mut c11 = 0.0
-            let mut c12 = 0.0
-            let mut c13 = 0.0
-            let mut c20 = 0.0
-            let mut c21 = 0.0
-            let mut c22 = 0.0
-            let mut c23 = 0.0
-            let mut c30 = 0.0
-            let mut c31 = 0.0
-            let mut c32 = 0.0
-            let mut c33 = 0.0
-            for k in kk..k_end
-              let va0 = a[a0 + k]
-              let va1 = a[a1 + k]
-              let va2 = a[a2 + k]
-              let va3 = a[a3 + k]
-              let vb0 = bt[b0 + k]
-              let vb1 = bt[b1 + k]
-              let vb2 = bt[b2 + k]
-              let vb3 = bt[b3 + k]
-              c00 += va0 * vb0
-              c01 += va0 * vb1
-              c02 += va0 * vb2
-              c03 += va0 * vb3
-              c10 += va1 * vb0
-              c11 += va1 * vb1
-              c12 += va1 * vb2
-              c13 += va1 * vb3
-              c20 += va2 * vb0
-              c21 += va2 * vb1
-              c22 += va2 * vb2
-              c23 += va2 * vb3
-              c30 += va3 * vb0
-              c31 += va3 * vb1
-              c32 += va3 * vb2
-              c33 += va3 * vb3
-            out[o0 + j] += c00
-            out[o0 + j + 1] += c01
-            out[o0 + j + 2] += c02
-            out[o0 + j + 3] += c03
-            out[o1 + j] += c10
-            out[o1 + j + 1] += c11
-            out[o1 + j + 2] += c12
-            out[o1 + j + 3] += c13
-            out[o2 + j] += c20
-            out[o2 + j + 1] += c21
-            out[o2 + j + 2] += c22
-            out[o2 + j + 3] += c23
-            out[o3 + j] += c30
-            out[o3 + j + 1] += c31
-            out[o3 + j + 2] += c32
-            out[o3 + j + 3] += c33
-            j += 4
-          while j < j_end
-            let bo = j * n
-            let mut s0 = 0.0
-            let mut s1 = 0.0
-            let mut s2 = 0.0
-            let mut s3 = 0.0
-            for k in kk..k_end
-              let vb = bt[bo + k]
-              s0 += a[a0 + k] * vb
-              s1 += a[a1 + k] * vb
-              s2 += a[a2 + k] * vb
-              s3 += a[a3 + k] * vb
-            out[o0 + j] += s0
-            out[o1 + j] += s1
-            out[o2 + j] += s2
-            out[o3 + j] += s3
-            j += 1
+          let (ia0, ia1, ia2, ia3) = (i * n, (i + 1) * n, (i + 2) * n, (i + 3) * n)
+          let (o0, o1, o2, o3) = ((i - r0) * n4, (i + 1 - r0) * n4, (i + 2 - r0) * n4, (i + 3 - r0) * n4)
+          for k in kk..k_end
+            let (a0, a1, a2, a3) = (a[ia0 + k], a[ia1 + k], a[ia2 + k], a[ia3 + k])
+            let bk = k * n4
+            for j4 in jj4..j4_end
+              let bv = b4[bk + j4]
+              c4[o0 + j4] += a0 * bv
+              c4[o1 + j4] += a1 * bv
+              c4[o2 + j4] += a2 * bv
+              c4[o3 + j4] += a3 * bv
           i += 4
         while i < i_end
-          let a_off = i * n
-          let out_off = (i - r0) * n
-          for j in jj..j_end
-            let b_off = j * n
-            let mut sum = 0.0
-            for k in kk..k_end
-              sum += a[a_off + k] * bt[b_off + k]
-            out[out_off + j] += sum
+          let ia = i * n
+          let o = (i - r0) * n4
+          for k in kk..k_end
+            let ak = a[ia + k]
+            let bk = k * n4
+            for j4 in jj4..j4_end
+              c4[o + j4] += ak * b4[bk + j4]
           i += 1
-        kk += TILE
-      jj += TILE
+        jj4 += TILE4
+      kk += TILE
     ii += TILE
+  let mut out = [0.0; rows * n]
+  for i in 0..rows
+    let (cr, orow) = (i * n4, i * n)
+    let mut j4 = 0
+    while j4 * 4 + 3 < n
+      let (v, j) = (c4[cr + j4], j4 * 4)
+      out[orow + j] = v[0]
+      out[orow + j + 1] = v[1]
+      out[orow + j + 2] = v[2]
+      out[orow + j + 3] = v[3]
+      j4 += 1
+    let j = j4 * 4
+    if j < n
+      let v = c4[cr + j4]
+      for d in 0..(n - j)
+        out[orow + j + d] = v[d]
   out
 
 fn matmul_blocked(a r Vec<float>, b r Vec<float>, n r int) Vec<float>
-  let bt = transpose(b, n)
-  matmul_slab(a, bt, n, 0, n)
+  let b4 = pack_b4(b, n)
+  matmul_slab(a, b4, n, 0, n)
 
 fn matmul_parallel(a r Vec<float>, b r Vec<float>, n r int, threads r int) Vec<float>
   let workers = threads.clamp(1, n.max(1))
-  let bt = transpose(b, n)
+  let b4 = pack_b4(b, n)
   if workers == 1
-    return matmul_slab(a, bt, n, 0, n)
-  let mut handles Vec<Handle<Vec<float>>> = []
+    return matmul_slab(a, b4, n, 0, n)
   let chunk = (n + workers - 1) / workers
-  for t in 0..workers
-    let r0 = t * chunk
-    if r0 >= n
-      break
-    let r1 = (r0 + chunk).min(n)
-    let a_slab = a.slice(r0 * n, r1 * n)
-    let bt_copy = bt.slice(0, n * n)
-    let nn = n
-    let rows = r1 - r0
-    let h = spawn(move || matmul_slab(a_slab, bt_copy, nn, 0, rows))
-    handles.push(h)
+  let mut starts Vec<int> = []
+  let mut r0 = 0
+  while r0 < n
+    starts.push(r0)
+    r0 += chunk
+  let slabs = par_map(starts, |s| matmul_slab(a, b4, n, s, (s + chunk).min(n)))
   let mut out Vec<float> = []
-  for h in handles
-    let part = h.join()
-    out.extend(part)
+  for s in slabs
+    out.extend(s)
   out
 
 fn max_abs_diff(a r Vec<float>, b r Vec<float>) float
@@ -226,7 +159,7 @@ fn arg_int(argv r Vec<String>, idx r int, def r int) int
 fn main()
   let argv = args()
   let n = arg_int(argv, 0, 512)
-  let threads = arg_int(argv, 1, 8)
+  let threads = arg_int(argv, 1, cpu_count())
   let a = make_matrix(n, 1)
   let b = make_matrix(n, 2)
 

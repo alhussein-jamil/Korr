@@ -200,6 +200,9 @@ impl P {
         } else if !test && !repr_c && matches!(self.kind(), Kind::AtRepr) {
             repr_c = self.parse_repr_c();
         }
+        if matches!(self.kind(), Kind::AtParallel) {
+            self.err_here("@parallel is only allowed on a for loop");
+        }
         match self.kind() {
             Kind::KwFn => {
                 self.reject_repr_c(repr_c);
@@ -251,6 +254,42 @@ impl P {
                 self.reject_repr_c(repr_c);
                 self.reject_pub(is_pub);
                 Item::Use(self.parse_use())
+            }
+            Kind::Ident(s) if s == "def" || s == "function" => {
+                self.err_fix("Korr uses `fn` to declare functions", "replace with `fn`");
+                self.bump();
+                Item::Use(UseItem {
+                    path: Path {
+                        span: self.span(),
+                        segs: vec![],
+                    },
+                })
+            }
+            Kind::Ident(s) if s == "class" => {
+                self.err_fix(
+                    "Korr uses `struct` instead of `class`",
+                    "replace with `struct`",
+                );
+                self.bump();
+                Item::Use(UseItem {
+                    path: Path {
+                        span: self.span(),
+                        segs: vec![],
+                    },
+                })
+            }
+            Kind::Ident(s) if s == "var" => {
+                self.err_fix(
+                    "Korr uses `let` or `static` for bindings",
+                    "replace with `let` inside functions or `const`/`static` at top level",
+                );
+                self.bump();
+                Item::Use(UseItem {
+                    path: Path {
+                        span: self.span(),
+                        segs: vec![],
+                    },
+                })
             }
             _ => {
                 self.err_here("expected item");
@@ -963,7 +1002,7 @@ impl P {
                 }
                 fns.push(f);
             } else {
-                self.err_here("expected fn");
+                self.expect_fn_or_hint();
                 break;
             }
         }
@@ -1008,7 +1047,7 @@ impl P {
             if matches!(self.kind(), Kind::KwFn) {
                 fns.push(self.parse_fn(is_pub, false, true, false));
             } else {
-                self.err_here("expected fn");
+                self.expect_fn_or_hint();
                 break;
             }
         }
@@ -1050,7 +1089,7 @@ impl P {
             if matches!(self.kind(), Kind::KwFn) {
                 fns.push(self.parse_fn(false, false, false, true));
             } else {
-                self.err_here("expected fn");
+                self.expect_fn_or_hint();
                 break;
             }
         }
@@ -1167,7 +1206,8 @@ impl P {
                     kind: StmtKind::Unsafe { body },
                 }
             }
-            Kind::KwFor => self.parse_for(span),
+            Kind::KwFor => self.parse_for(span, None),
+            Kind::AtParallel => self.parse_parallel_for(span),
             Kind::KwBreak => {
                 self.bump();
                 self.expect_nl();
@@ -1195,6 +1235,41 @@ impl P {
             Kind::Semi => {
                 self.bump();
                 self.parse_stmt()
+            }
+            Kind::Ident(s)
+                if s == "var" && matches!(self.next_kind(), Kind::Ident(_) | Kind::KwMut) =>
+            {
+                self.err_fix(
+                    "Korr uses `let` or `let mut` instead of `var`",
+                    "replace with `let` or `let mut`",
+                );
+                self.bump();
+                Stmt {
+                    span,
+                    kind: StmtKind::Break,
+                }
+            }
+            Kind::Ident(s)
+                if (s == "def" || s == "function")
+                    && matches!(self.next_kind(), Kind::Ident(_)) =>
+            {
+                self.err_fix("Korr uses `fn` to declare functions", "replace with `fn`");
+                self.bump();
+                Stmt {
+                    span,
+                    kind: StmtKind::Break,
+                }
+            }
+            Kind::Ident(s) if s == "class" && matches!(self.next_kind(), Kind::Ident(_)) => {
+                self.err_fix(
+                    "Korr uses `struct` instead of `class`",
+                    "replace with `struct`",
+                );
+                self.bump();
+                Stmt {
+                    span,
+                    kind: StmtKind::Break,
+                }
             }
             _ => {
                 let expr = self.parse_expr();
@@ -1275,6 +1350,12 @@ impl P {
             };
             (Pat::Bind(name, nspan), mode, ty)
         };
+        if matches!(self.kind(), Kind::Colon) {
+            self.err_fix(
+                "Korr writes types without ':' (e.g. `let x int = 1`)",
+                "remove ':' before the type",
+            );
+        }
         if !matches!(self.kind(), Kind::Eq) {
             self.err_here("expected =");
         } else {
@@ -1302,7 +1383,36 @@ impl P {
             .is_some_and(|t| matches!(t.kind, Kind::Eq))
     }
 
-    fn parse_for(&mut self, span: Span) -> Stmt {
+    fn parse_parallel_for(&mut self, span: Span) -> Stmt {
+        self.bump();
+        let threads = if matches!(self.kind(), Kind::LParen) {
+            self.bump();
+            let e = self.parse_expr();
+            if matches!(self.kind(), Kind::RParen) {
+                self.bump();
+            } else {
+                self.err_here("expected )");
+            }
+            Some(e)
+        } else {
+            None
+        };
+        if matches!(self.kind(), Kind::Newline) {
+            self.bump();
+        }
+        if matches!(self.kind(), Kind::KwFor) {
+            let fspan = self.span();
+            self.parse_for(fspan, Some(threads))
+        } else {
+            self.err_here("expected for loop after @parallel");
+            Stmt {
+                span,
+                kind: StmtKind::Break,
+            }
+        }
+    }
+
+    fn parse_for(&mut self, span: Span, parallel: Option<Option<Expr>>) -> Stmt {
         self.bump();
         let pat = self.parse_pat();
         if matches!(self.kind(), Kind::KwIn) {
@@ -1331,10 +1441,14 @@ impl P {
                     start: (**start).clone(),
                     end: (**end).clone(),
                     inclusive: *inclusive,
+                    parallel,
                     body,
                 },
             }
         } else {
+            if parallel.is_some() {
+                self.err_here("@parallel requires a range loop (for i in a..b)");
+            }
             Stmt {
                 span,
                 kind: StmtKind::ForIn { pat, iter, body },
@@ -2444,6 +2558,14 @@ impl P {
         }
     }
 
+    fn expect_fn_or_hint(&mut self) {
+        if matches!(self.kind(), Kind::Ident(ref s) if s == "def" || s == "function") {
+            self.err_fix("Korr uses `fn` to declare functions", "replace with `fn`");
+        } else {
+            self.err_here("expected fn");
+        }
+    }
+
     fn expect_nl(&mut self) {
         self.skip_semi();
         if matches!(self.kind(), Kind::Newline) {
@@ -2454,7 +2576,8 @@ impl P {
                 "use 2-space indent, no braces",
             );
         } else if !matches!(self.kind(), Kind::Dedent | Kind::Eof) {
-            self.err_here("expected newline");
+            let tok = tok_display(&self.kind());
+            self.err_here(&format!("unexpected '{tok}', expected newline"));
         }
     }
 
@@ -2478,6 +2601,97 @@ impl P {
         } else if !matches!(self.kind(), Kind::Eof) {
             self.err_here("expected dedent");
         }
+    }
+}
+
+fn tok_display(kind: &Kind) -> String {
+    match kind {
+        Kind::Ident(s) => s.clone(),
+        Kind::Int(n) => n.to_string(),
+        Kind::IntMin => "-9223372036854775808".into(),
+        Kind::Float(f) => f.to_string(),
+        Kind::Str(_) => "string".into(),
+        Kind::Template(_) => "string".into(),
+        Kind::AtTest => "@test".into(),
+        Kind::AtRepr => "@repr".into(),
+        Kind::AtParallel => "@parallel".into(),
+        Kind::Indent => "indent".into(),
+        Kind::Dedent => "dedent".into(),
+        Kind::Newline => "newline".into(),
+        Kind::Eof => "end of file".into(),
+        Kind::LParen => "(".into(),
+        Kind::RParen => ")".into(),
+        Kind::LBrace => "{".into(),
+        Kind::RBrace => "}".into(),
+        Kind::Lt => "<".into(),
+        Kind::Gt => ">".into(),
+        Kind::Comma => ",".into(),
+        Kind::Colon => ":".into(),
+        Kind::Semi => ";".into(),
+        Kind::Dot => ".".into(),
+        Kind::DotDot => "..".into(),
+        Kind::DotDotEq => "..=".into(),
+        Kind::LBracket => "[".into(),
+        Kind::RBracket => "]".into(),
+        Kind::Question => "?".into(),
+        Kind::QuestionQuestion => "??".into(),
+        Kind::Plus => "+".into(),
+        Kind::PlusEq => "+=".into(),
+        Kind::Minus => "-".into(),
+        Kind::MinusEq => "-=".into(),
+        Kind::Star => "*".into(),
+        Kind::StarEq => "*=".into(),
+        Kind::Slash => "/".into(),
+        Kind::SlashEq => "/=".into(),
+        Kind::Percent => "%".into(),
+        Kind::PercentEq => "%=".into(),
+        Kind::Eq => "=".into(),
+        Kind::EqEq => "==".into(),
+        Kind::NotEq => "!=".into(),
+        Kind::LtEq => "<=".into(),
+        Kind::GtEq => ">=".into(),
+        Kind::Shl => "<<".into(),
+        Kind::Shr => ">>".into(),
+        Kind::Caret => "^".into(),
+        Kind::AndAnd => "&&".into(),
+        Kind::OrOr => "||".into(),
+        Kind::Pipe => "|".into(),
+        Kind::Bang => "!".into(),
+        Kind::FatArrow => "=>".into(),
+        Kind::ColonColon => "::".into(),
+        Kind::KwFn => "fn".into(),
+        Kind::KwStruct => "struct".into(),
+        Kind::KwEnum => "enum".into(),
+        Kind::KwImpl => "impl".into(),
+        Kind::KwExtern => "extern".into(),
+        Kind::KwMod => "mod".into(),
+        Kind::KwUse => "use".into(),
+        Kind::KwLet => "let".into(),
+        Kind::KwMut => "mut".into(),
+        Kind::KwIf => "if".into(),
+        Kind::KwElif => "elif".into(),
+        Kind::KwElse => "else".into(),
+        Kind::KwWhile => "while".into(),
+        Kind::KwLoop => "loop".into(),
+        Kind::KwFor => "for".into(),
+        Kind::KwIn => "in".into(),
+        Kind::KwBreak => "break".into(),
+        Kind::KwContinue => "continue".into(),
+        Kind::KwMatch => "match".into(),
+        Kind::KwReturn => "return".into(),
+        Kind::KwAs => "as".into(),
+        Kind::KwTrue => "true".into(),
+        Kind::KwFalse => "false".into(),
+        Kind::KwSelf => "self".into(),
+        Kind::KwMove => "move".into(),
+        Kind::KwPub => "pub".into(),
+        Kind::KwConst => "const".into(),
+        Kind::KwDefer => "defer".into(),
+        Kind::KwTrait => "trait".into(),
+        Kind::KwUnsafe => "unsafe".into(),
+        Kind::KwSelect => "select".into(),
+        Kind::KwDyn => "dyn".into(),
+        Kind::KwStatic => "static".into(),
     }
 }
 
@@ -2671,10 +2885,17 @@ fn renumber_stmt(s: &mut Stmt, ids: &mut u32) {
         }
         StmtKind::Loop { body } | StmtKind::Unsafe { body } => renumber_block(body, ids),
         StmtKind::For {
-            start, end, body, ..
+            start,
+            end,
+            parallel,
+            body,
+            ..
         } => {
             renumber_expr(start, ids);
             renumber_expr(end, ids);
+            if let Some(Some(t)) = parallel {
+                renumber_expr(t, ids);
+            }
             renumber_block(body, ids);
         }
         StmtKind::ForIn { pat, iter, body } => {

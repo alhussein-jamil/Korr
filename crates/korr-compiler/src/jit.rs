@@ -133,8 +133,17 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
         StmtKind::While { cond, body } => expr_jit_ok(ck, cond) && block_jit_ok(ck, body),
         StmtKind::Loop { body } => block_jit_ok(ck, body),
         StmtKind::For {
-            start, end, body, ..
-        } => expr_jit_ok(ck, start) && expr_jit_ok(ck, end) && block_jit_ok(ck, body),
+            start,
+            end,
+            parallel,
+            body,
+            ..
+        } => {
+            parallel.is_none()
+                && expr_jit_ok(ck, start)
+                && expr_jit_ok(ck, end)
+                && block_jit_ok(ck, body)
+        }
         StmtKind::ForIn { .. } => false,
         StmtKind::Break | StmtKind::Continue => true,
         StmtKind::If { cond, then, els } => {
@@ -146,7 +155,11 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
                     Some(Else::If(inner)) => stmt_jit_ok(ck, inner),
                 }
         }
-        StmtKind::Assign { place, expr, .. } => expr_jit_ok(ck, place) && expr_jit_ok(ck, expr),
+        StmtKind::Assign { place, op, expr } => {
+            (*op == AssignOp::Eq || !matches!(ck.exprs.get(&place.id), Some(Ty::Array(_, _))))
+                && expr_jit_ok(ck, place)
+                && expr_jit_ok(ck, expr)
+        }
     }
 }
 
@@ -227,7 +240,9 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
             expr_jit_ok_seen(ck, expr, seen)
         }
         ExprKind::Binary { left, right, .. } => {
-            expr_jit_ok_seen(ck, left, seen) && expr_jit_ok_seen(ck, right, seen)
+            !matches!(ck.exprs.get(&e.id), Some(Ty::Array(_, _)))
+                && expr_jit_ok_seen(ck, left, seen)
+                && expr_jit_ok_seen(ck, right, seen)
         }
         ExprKind::Field { expr, .. } => expr_jit_ok_seen(ck, expr, seen),
         ExprKind::Index { expr, index } => {
@@ -312,6 +327,8 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
                             | "json_stringify"
                             | "spawn"
                             | "channel"
+                            | "cpu_count"
+                            | "par_map"
                             | "exec"
                             | "tcp_listen"
                             | "tcp_connect"

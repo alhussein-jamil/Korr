@@ -261,6 +261,7 @@ pub enum StmtKind {
         start: Expr,
         end: Expr,
         inclusive: bool,
+        parallel: Option<Option<Expr>>,
         body: Block,
     },
     ForIn {

@@ -1649,6 +1649,37 @@ pub fn korr_install_panic_hook(source_map: &'static [(u32, &'static str, u32)]) 
         }
     }));
 }
+#[allow(dead_code)]
+pub fn korr_cpu_count() -> i32 {
+    std::thread::available_parallelism()
+        .map(|n| i32::try_from(n.get()).unwrap_or(i32::MAX))
+        .unwrap_or(1)
+}
+#[allow(dead_code)]
+pub fn korr_par_map<T: Clone + Sync, U: Send, F: Fn(T) -> U + Sync>(xs: &[T], f: F) -> Vec<U> {
+    let n = xs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let workers = (korr_cpu_count().max(1) as usize).min(n);
+    if workers <= 1 {
+        return xs.iter().cloned().map(f).collect();
+    }
+    let chunk = n.div_ceil(workers);
+    let f_ref = &f;
+    let parts: Vec<Vec<U>> = std::thread::scope(|s| {
+        let handles: Vec<_> = xs
+            .chunks(chunk)
+            .map(|c| s.spawn(move || c.iter().cloned().map(f_ref).collect::<Vec<U>>()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = Vec::with_capacity(n);
+    for mut p in parts {
+        out.append(&mut p);
+    }
+    out
+}
 
 "#;
 
@@ -2405,19 +2436,78 @@ fn emit_stmt(
             start,
             end,
             inclusive,
+            parallel,
             body,
             ..
         } => {
             let a = emit_expr(ck, start, prefix, views);
             let b = emit_expr(ck, end, prefix, views);
-            let dots = if *inclusive { "..=" } else { ".." };
-            out.line(&format!("for {name} in {a}{dots}{b} {{"));
-            out.level += 1;
             let mut inner_views = views.clone();
             inner_views.remove(name);
-            emit_block(out, ck, body, prefix, false, &inner_views);
-            out.level -= 1;
-            out.line("}");
+            if let Some(threads_opt) = parallel {
+                let t_expr = threads_opt
+                    .as_ref()
+                    .map(|t| emit_expr(ck, t, prefix, views))
+                    .unwrap_or_else(|| "korr_cpu_count()".into());
+                let end_adj = if *inclusive { " + 1" } else { "" };
+                let loop_range = if *inclusive {
+                    "(__lo as i32)..=((__hi - 1) as i32)"
+                } else {
+                    "(__lo as i32)..(__hi as i32)"
+                };
+                out.line("{");
+                out.level += 1;
+                out.line(&format!("let __start = ({a}) as i64;"));
+                out.line(&format!("let __end = ({b}) as i64{end_adj};"));
+                out.line("let __total = __end - __start;");
+                out.line("if __total > 0 {");
+                out.level += 1;
+                out.line(&format!(
+                    "let __threads = ({t_expr} as i64).clamp(1, __total);"
+                ));
+                out.line("let __worker = |__lo: i64, __hi: i64| {");
+                out.level += 1;
+                out.line(&format!("for {name} in {loop_range} {{"));
+                out.level += 1;
+                emit_block(out, ck, body, prefix, false, &inner_views);
+                out.level -= 1;
+                out.line("}");
+                out.level -= 1;
+                out.line("};");
+                out.line("if __threads == 1 {");
+                out.level += 1;
+                out.line("__worker(__start, __end);");
+                out.level -= 1;
+                out.line("} else {");
+                out.level += 1;
+                out.line("let __base = __total / __threads;");
+                out.line("let __rem = __total % __threads;");
+                out.line("let __work = &__worker;");
+                out.line("std::thread::scope(|__s| {");
+                out.level += 1;
+                out.line("for __t in 0..__threads {");
+                out.level += 1;
+                out.line("let __lo = __start + __t * __base + __t.min(__rem);");
+                out.line("let __hi = __lo + __base + if __t < __rem { 1 } else { 0 };");
+                out.line("__s.spawn(move || __work(__lo, __hi));");
+                out.level -= 1;
+                out.line("}");
+                out.level -= 1;
+                out.line("});");
+                out.level -= 1;
+                out.line("}");
+                out.level -= 1;
+                out.line("}");
+                out.level -= 1;
+                out.line("}");
+            } else {
+                let dots = if *inclusive { "..=" } else { ".." };
+                out.line(&format!("for {name} in {a}{dots}{b} {{"));
+                out.level += 1;
+                emit_block(out, ck, body, prefix, false, &inner_views);
+                out.level -= 1;
+                out.line("}");
+            }
         }
         StmtKind::ForIn { pat, iter, body } => {
             let it = emit_expr(ck, iter, prefix, views);
@@ -2460,6 +2550,42 @@ fn emit_stmt(
             let e = emit_expr(ck, expr, prefix, views);
             if *op == AssignOp::Add && ck.exprs.get(&place.id) == Some(&Ty::String) {
                 out.line(&format!("{p}.push_str(&{e});"));
+            } else if *op != AssignOp::Eq
+                && matches!(ck.exprs.get(&place.id), Some(Ty::Array(_, _)))
+            {
+                if let Some(Ty::Array(elem, n)) = ck.exprs.get(&place.id) {
+                    let rhs_val = if ck.place_mode.get(&expr.id) == Some(&Mode::W) {
+                        format!("*({e})")
+                    } else {
+                        e
+                    };
+                    let lhs_ref = if ck.place_mode.get(&place.id) == Some(&Mode::W) {
+                        format!("&mut (*({p}))")
+                    } else {
+                        format!("&mut ({p})")
+                    };
+                    let rhs_elem = if matches!(ck.exprs.get(&expr.id), Some(Ty::Array(_, _))) {
+                        "__rhs[__i]"
+                    } else {
+                        "__rhs"
+                    };
+                    let step = if elem.integer() {
+                        let upd = emit_int_binop(
+                            Some(elem),
+                            assign_bin(op).unwrap(),
+                            "__lhs[__i]",
+                            rhs_elem,
+                        )
+                        .unwrap();
+                        format!("__lhs[__i] = {upd};")
+                    } else {
+                        let sym = assign_sym(op);
+                        format!("__lhs[__i] {sym} {rhs_elem};")
+                    };
+                    out.line(&format!(
+                        "{{ let __rhs = {rhs_val}; let __lhs = {lhs_ref}; for __i in 0..{n} {{ {step} }} }}"
+                    ));
+                }
             } else if place_stable(place) {
                 if let Some(text) = emit_int_update(&p, e.as_str(), op, ck.exprs.get(&place.id)) {
                     out.line(&text);
@@ -2825,6 +2951,44 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
                     || ck.exprs.get(&right.id) == Some(&Ty::String))
             {
                 format!("format!(\"{{}}{{}}\", {l}, {r})")
+            } else if matches!(
+                (ck.exprs.get(&e.id), op),
+                (
+                    Some(Ty::Array(_, _)),
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
+                )
+            ) {
+                let Some(Ty::Array(elem, n)) = ck.exprs.get(&e.id) else {
+                    unreachable!()
+                };
+                let l_val = if ck.place_mode.get(&left.id) == Some(&Mode::W) {
+                    format!("*({l})")
+                } else {
+                    l
+                };
+                let r_val = if ck.place_mode.get(&right.id) == Some(&Mode::W) {
+                    format!("*({r})")
+                } else {
+                    r
+                };
+                let l_elem = if matches!(ck.exprs.get(&left.id), Some(Ty::Array(_, _))) {
+                    "__l[__i]"
+                } else {
+                    "__l"
+                };
+                let r_elem = if matches!(ck.exprs.get(&right.id), Some(Ty::Array(_, _))) {
+                    "__r[__i]"
+                } else {
+                    "__r"
+                };
+                let body = if elem.integer() {
+                    emit_int_binop(Some(elem), *op, l_elem, r_elem).unwrap()
+                } else {
+                    format!("{l_elem} {} {r_elem}", bin(*op))
+                };
+                format!(
+                    "{{ let __l = {l_val}; let __r = {r_val}; std::array::from_fn::<_, {n}, _>(|__i| {body}) }}"
+                )
             } else if let Some(text) = emit_int_binop(ck.exprs.get(&e.id), *op, &l, &r) {
                 text
             } else {
@@ -3705,6 +3869,15 @@ fn emit_call(
                     "std::thread::spawn(move || {{{}}}())",
                     rendered.first().cloned().unwrap_or_default()
                 )),
+                "cpu_count" => Some("korr_cpu_count()".into()),
+                "par_map" => {
+                    let xs = args
+                        .first()
+                        .map(|a| emit_as_slice(ck, a, prefix, views))
+                        .unwrap_or_else(|| "&[]".into());
+                    let f = rendered.get(1).cloned().unwrap_or_default();
+                    Some(format!("korr_par_map({xs}, {f})"))
+                }
                 "channel" => Some(format!("korr_channel::<{}>()", channel_type_arg(ck, call))),
                 "ptr_read" => Some(format!(
                     "std::ptr::read({})",

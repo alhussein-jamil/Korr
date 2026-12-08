@@ -1497,6 +1497,8 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "json_stringify" => "fn json_stringify(value r Json) String",
         "spawn" => "fn spawn(f fn() ) Handle",
         "channel" => "fn channel() (Sender<T>, Receiver<T>)",
+        "cpu_count" => "fn cpu_count() int",
+        "par_map" => "fn par_map(xs r Vec<T>, f fn(T) U) Vec<U>",
         "tcp_listen" => "fn tcp_listen(addr r String) TcpListener!Error",
         "tcp_connect" => "fn tcp_connect(addr r String) TcpStream!Error",
         "udp_bind" => "fn udp_bind(addr r String) UdpSocket!Error",
@@ -2995,9 +2997,14 @@ impl Ck<'_> {
                 at,
                 start,
                 end,
+                parallel,
                 body,
                 ..
             } => {
+                if let Some(Some(threads)) = parallel {
+                    let tt = self.check_expr(threads, Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &tt, threads.span, "@parallel");
+                }
                 let a = self.check_expr(start, Some(&Ty::Int), Need::Read);
                 let b = self.check_expr(end, Some(&Ty::Int), Need::Read);
                 self.unify(&Ty::Int, &a, start.span, "for");
@@ -3089,7 +3096,23 @@ impl Ck<'_> {
                 let hint = if *op == AssignOp::Eq {
                     self.assign_place_hint(place)
                 } else {
-                    None
+                    match self.assign_place_hint(place) {
+                        Some(Ty::Array(elem, n)) => {
+                            if matches!(
+                                expr.kind,
+                                ExprKind::List(_)
+                                    | ExprKind::Repeat { .. }
+                                    | ExprKind::Binary { .. }
+                            ) {
+                                Some(Ty::Array(elem, n))
+                            } else if elem.integer() {
+                                Some(*elem)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
                 };
                 let rhs = self.check_expr(expr, hint.as_ref(), Need::Read);
                 self.loans_r.clear();
@@ -3116,6 +3139,20 @@ impl Ck<'_> {
                 } else if *op == AssignOp::Add && lhs == Ty::String {
                     self.unify(&Ty::String, &rhs, expr.span, "assignment");
                 } else if lhs.numeric() && lhs == rhs {
+                } else if let Ty::Array(elem, _) = &lhs {
+                    if matches!(
+                        op,
+                        AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div
+                    ) && elem.numeric()
+                        && (rhs == lhs || rhs == **elem)
+                    {
+                    } else {
+                        self.err(
+                            expr.span,
+                            "E_TYPE",
+                            format!("cannot apply assignment to {}", lhs.korr()),
+                        );
+                    }
                 } else {
                     self.err(
                         expr.span,
@@ -3287,7 +3324,7 @@ impl Ck<'_> {
                     }
                 }
             }
-            ExprKind::Binary { op, left, right } => self.check_bin(*op, left, right),
+            ExprKind::Binary { op, left, right } => self.check_bin(*op, left, right, expected),
             ExprKind::Call {
                 callee,
                 args,
@@ -3465,11 +3502,97 @@ impl Ck<'_> {
         }
     }
 
+    fn array_bin_hint(expr: &Expr, ty: Option<&Ty>) -> Option<Ty> {
+        let Ty::Array(elem, _) = ty? else {
+            return None;
+        };
+        if matches!(
+            expr.kind,
+            ExprKind::List(_) | ExprKind::Repeat { .. } | ExprKind::Binary { .. }
+        ) {
+            ty.cloned()
+        } else if elem.integer() {
+            Some((**elem).clone())
+        } else {
+            None
+        }
+    }
+
+    fn check_array_bin(&mut self, a: &Ty, b: &Ty, left_span: Span, right_span: Span) -> Ty {
+        match (a, b) {
+            (Ty::Array(ta, na), Ty::Array(tb, nb)) => {
+                if !ta.numeric() {
+                    self.err(
+                        left_span,
+                        "E_TYPE",
+                        format!("expected numeric array, found {}", a.korr()),
+                    );
+                }
+                if ta != tb || na != nb {
+                    self.err(
+                        right_span,
+                        "E_TYPE",
+                        format!("expected {}, found {}", a.korr(), b.korr()),
+                    );
+                }
+                Ty::Array(ta.clone(), *na)
+            }
+            (Ty::Array(ta, na), _) => {
+                if !ta.numeric() {
+                    self.err(
+                        left_span,
+                        "E_TYPE",
+                        format!("expected numeric array, found {}", a.korr()),
+                    );
+                }
+                if ta.as_ref() != b && *b != Ty::Never {
+                    self.err(
+                        right_span,
+                        "E_TYPE",
+                        format!("expected {} or {}, found {}", a.korr(), ta.korr(), b.korr()),
+                    );
+                }
+                Ty::Array(ta.clone(), *na)
+            }
+            (_, Ty::Array(tb, nb)) => {
+                if !tb.numeric() {
+                    self.err(
+                        right_span,
+                        "E_TYPE",
+                        format!("expected numeric array, found {}", b.korr()),
+                    );
+                }
+                if a != tb.as_ref() && *a != Ty::Never {
+                    self.err(
+                        left_span,
+                        "E_TYPE",
+                        format!("expected {} or {}, found {}", b.korr(), tb.korr(), a.korr()),
+                    );
+                }
+                Ty::Array(tb.clone(), *nb)
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Typechecks binary operators; `+` has a special String+int concatenation rule.
-    fn check_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) -> Ty {
+    fn check_bin(&mut self, op: BinOp, left: &Expr, right: &Expr, expected: Option<&Ty>) -> Ty {
+        let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+        let left_hint = if is_arith {
+            Self::array_bin_hint(left, expected)
+        } else {
+            None
+        };
         if op == BinOp::Add {
-            let a = self.check_expr(left, None, Need::R);
-            let b = self.check_expr(right, None, Need::R);
+            let a = self.check_expr(left, left_hint.as_ref(), Need::R);
+            let right_hint = if matches!(a, Ty::Array(_, _)) {
+                Self::array_bin_hint(right, Some(&a))
+            } else if matches!(expected, Some(Ty::Array(elem, _)) if elem.as_ref() == &a) {
+                Self::array_bin_hint(right, expected)
+            } else {
+                None
+            };
+            let b = self.check_expr(right, right_hint.as_ref(), Need::R);
             if a == Ty::String || b == Ty::String {
                 let ok = matches!(a, Ty::String | Ty::Int) && matches!(b, Ty::String | Ty::Int);
                 if !ok {
@@ -3481,11 +3604,21 @@ impl Ck<'_> {
                 }
                 return Ty::String;
             }
+            if matches!(a, Ty::Array(_, _)) || matches!(b, Ty::Array(_, _)) {
+                return self.check_array_bin(&a, &b, left.span, right.span);
+            }
         }
         let cmp = matches!(op, BinOp::Eq | BinOp::Ne);
         let need = if cmp { Need::R } else { Need::Read };
-        let a = self.check_expr(left, None, need);
-        let b = self.check_expr(right, Some(&a), need);
+        let a = self.check_expr(left, left_hint.as_ref(), need);
+        let right_hint = if is_arith && matches!(a, Ty::Array(_, _)) {
+            Self::array_bin_hint(right, Some(&a))
+        } else if is_arith && matches!(expected, Some(Ty::Array(elem, _)) if elem.as_ref() == &a) {
+            Self::array_bin_hint(right, expected)
+        } else {
+            Some(a.clone())
+        };
+        let b = self.check_expr(right, right_hint.as_ref(), need);
         match op {
             BinOp::And | BinOp::Or => {
                 self.unify(&Ty::Bool, &a, left.span, "operand");
@@ -3520,6 +3653,9 @@ impl Ck<'_> {
                 a
             }
             _ => {
+                if is_arith && (matches!(a, Ty::Array(_, _)) || matches!(b, Ty::Array(_, _))) {
+                    return self.check_array_bin(&a, &b, left.span, right.span);
+                }
                 if !a.numeric() {
                     self.err(
                         left.span,
@@ -3793,6 +3929,11 @@ impl Ck<'_> {
                 self.note_builtin("channel", path.segs[0].span);
                 return self.builtin_channel(&path.segs[0], args, expected, callee.id, span);
             }
+            if path.segs.len() == 1 && path.segs[0].name == "par_map" {
+                self.reject_named_args(arg_names, span);
+                self.note_builtin("par_map", path.segs[0].span);
+                return self.builtin_par_map(args, expected, callee.id, span);
+            }
             if path.segs.len() == 1 && path.segs[0].name == "ptr_read" {
                 self.reject_named_args(arg_names, span);
                 self.note_builtin("ptr_read", path.segs[0].span);
@@ -3935,6 +4076,7 @@ impl Ck<'_> {
                         | "now_iso"
                         | "glob_match"
                         | "regex_find"
+                        | "cpu_count"
                 )
             {
                 self.reject_named_args(arg_names, span);
@@ -4188,6 +4330,8 @@ impl Ck<'_> {
                     "json_stringify",
                     "spawn",
                     "channel",
+                    "cpu_count",
+                    "par_map",
                     "tcp_listen",
                     "tcp_connect",
                     "udp_bind",
@@ -4980,6 +5124,10 @@ impl Ck<'_> {
                 self.expect_args(args, 0, span, name);
                 Ty::String
             }
+            "cpu_count" => {
+                self.expect_args(args, 0, span, name);
+                Ty::Int
+            }
             "glob_match" => {
                 if self.expect_args(args, 2, span, name) {
                     let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
@@ -5039,6 +5187,86 @@ impl Ck<'_> {
         let ty = named1("Handle", ret);
         self.exprs.insert(callee_id, ty.clone());
         ty
+    }
+
+    fn builtin_par_map(
+        &mut self,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        callee_id: u32,
+        span: Span,
+    ) -> Ty {
+        let out_elem = if self.expect_args(args, 2, span, "par_map") {
+            let xs_ty = self.check_expr(&args[0], None, Need::R);
+            let elem_ty = match xs_ty {
+                Ty::Vec(t) => *t,
+                Ty::Never => Ty::Never,
+                other => {
+                    self.err(
+                        args[0].span,
+                        "E_TYPE",
+                        format!("par_map expects Vec<T>, found {}", other.korr()),
+                    );
+                    Ty::Unit
+                }
+            };
+            let hint = match expected {
+                Some(Ty::Vec(want_u)) => Ty::Fn {
+                    params: vec![elem_ty.clone()],
+                    ret: want_u.clone(),
+                },
+                _ => Ty::Closure {
+                    params: vec![elem_ty.clone()],
+                    ret: None,
+                },
+            };
+            let f_ty = self.check_expr(&args[1], Some(&hint), Need::Own);
+            match f_ty {
+                Ty::Fn { params, ret } => {
+                    if params.len() != 1 {
+                        self.err(
+                            args[1].span,
+                            "E_TYPE",
+                            format!(
+                                "par_map callback expects 1 argument, found {}",
+                                params.len()
+                            ),
+                        );
+                    } else {
+                        self.unify(&elem_ty, &params[0], args[1].span, "par_map");
+                    }
+                    *ret
+                }
+                Ty::Closure { params, ret } => {
+                    if params.len() != 1 {
+                        self.err(
+                            args[1].span,
+                            "E_TYPE",
+                            format!(
+                                "par_map callback expects 1 argument, found {}",
+                                params.len()
+                            ),
+                        );
+                    } else {
+                        self.unify(&elem_ty, &params[0], args[1].span, "par_map");
+                    }
+                    ret.map(|r| *r).unwrap_or(Ty::Unit)
+                }
+                other => {
+                    self.err(
+                        args[1].span,
+                        "E_TYPE",
+                        format!("expected fn({}) U, found {}", elem_ty.korr(), other.korr()),
+                    );
+                    Ty::Unit
+                }
+            }
+        } else {
+            Ty::Unit
+        };
+        let ret = Ty::Vec(Box::new(out_elem));
+        self.exprs.insert(callee_id, ret.clone());
+        ret
     }
 
     fn spawn_ret(&mut self, arg: &Expr) -> Ty {
@@ -7189,6 +7417,9 @@ impl Ck<'_> {
                         );
                         return Ty::Unit;
                     }
+                }
+                if let Some(loc) = self.lookup_local(name) {
+                    self.place_mode.insert(place.id, loc.mode);
                 }
                 self.ensure_mut(name, place.span);
                 self.touch(name, Need::W, place.span)
