@@ -144,7 +144,15 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
                 && expr_jit_ok(ck, end)
                 && block_jit_ok(ck, body)
         }
-        StmtKind::ForIn { .. } => false,
+        StmtKind::ForIn { pat, iter, body } => {
+            matches!(pat, Pat::Bind(_, _) | Pat::Wild)
+                && matches!(
+                    ck.exprs.get(&iter.id),
+                    Some(Ty::Vec(elem)) if ty_jit_ok(elem)
+                )
+                && expr_jit_ok(ck, iter)
+                && block_jit_ok(ck, body)
+        }
         StmtKind::Break | StmtKind::Continue => true,
         StmtKind::If { cond, then, els } => {
             expr_jit_ok(ck, cond)
@@ -163,11 +171,81 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
     }
 }
 
+fn is_jit_lit_pat_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) | ExprKind::Str(_) => true,
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_)),
+        _ => false,
+    }
+}
+
 fn pat_jit_ok(pat: &Pat) -> bool {
     match pat {
-        Pat::Wild | Pat::Bind(_, _) | Pat::Lit(_) => true,
-        Pat::Variant { fields, .. } | Pat::Tuple(fields, _) => fields.iter().all(pat_jit_ok),
-        Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => false,
+        Pat::Wild | Pat::Bind(_, _) => true,
+        Pat::Lit(e) => is_jit_lit_pat_expr(e),
+        Pat::Variant { fields, .. } => fields.len() <= 1 && fields.iter().all(pat_jit_ok),
+        Pat::Tuple(_, _) | Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => false,
+    }
+}
+
+fn ty_jit_ok(ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit
+        | Ty::Never
+        | Ty::Bool
+        | Ty::Int
+        | Ty::Long
+        | Ty::Uint
+        | Ty::Ulong
+        | Ty::Float
+        | Ty::String
+        | Ty::Param(_) => true,
+        Ty::Vec(elem) => ty_jit_ok(elem),
+        Ty::Array(elem, _) => is_jit_array_elem(elem),
+        Ty::Result(ok, err) => {
+            (matches!(ok.as_ref(), Ty::Infer) || ty_jit_ok(ok))
+                && (matches!(err.as_ref(), Ty::Infer) || ty_jit_ok(err))
+        }
+        Ty::Named { path, args } => match path.last().map(String::as_str) {
+            Some(
+                "HashSet" | "TcpListener" | "TcpStream" | "UdpSocket" | "HttpResponse" | "Handle"
+                | "Sender" | "Receiver",
+            ) => false,
+            Some("HashMap") => supported_map(ty),
+            Some("Option") => args.iter().all(|a| matches!(a, Ty::Infer) || ty_jit_ok(a)),
+            _ => args.iter().all(ty_jit_ok),
+        },
+        Ty::Union(_)
+        | Ty::Tuple(_)
+        | Ty::Iter(_)
+        | Ty::Closure { .. }
+        | Ty::Fn { .. }
+        | Ty::Byte
+        | Ty::Json
+        | Ty::Dyn(_)
+        | Ty::Ptr { .. }
+        | Ty::Infer => false,
+    }
+}
+
+fn is_jit_interp_ty(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::String | Ty::Int | Ty::Long | Ty::Uint | Ty::Ulong | Ty::Float | Ty::Bool
+    )
+}
+
+fn is_jit_eq_ty(ty: &Ty) -> bool {
+    match ty {
+        t if is_jit_const_primitive(t) || matches!(t, Ty::String) => true,
+        Ty::Result(ok, err) => is_jit_eq_ty(ok) && is_jit_eq_ty(err),
+        Ty::Named { path, args } if path.last().map(String::as_str) == Some("Option") => {
+            args.iter().all(is_jit_eq_ty)
+        }
+        _ => false,
     }
 }
 
@@ -177,39 +255,8 @@ fn expr_jit_ok(ck: &Checked, e: &Expr) -> bool {
 
 fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
     if let Some(ty) = ck.exprs.get(&e.id) {
-        if ty_has_union(ty)
-            || matches!(
-                ty,
-                Ty::Tuple(_)
-                    | Ty::Iter(_)
-                    | Ty::Closure { .. }
-                    | Ty::Fn { .. }
-                    | Ty::Byte
-                    | Ty::Json
-                    | Ty::Dyn(_)
-                    | Ty::Ptr { .. }
-                    | Ty::Infer
-            )
-        {
+        if !ty_jit_ok(ty) {
             return false;
-        }
-        if let Ty::Array(elem, _) = ty {
-            if !is_jit_array_elem(elem) {
-                return false;
-            }
-        }
-        if let Ty::Named { path, .. } = ty {
-            match path.last().map(String::as_str) {
-                Some(
-                    "HashSet" | "TcpListener" | "TcpStream" | "UdpSocket" | "HttpResponse"
-                    | "Handle" | "Sender" | "Receiver",
-                ) => return false,
-                Some("Option") if !vec_pop_or_get_call(ck, e) && !map_get_or_remove_call(ck, e) => {
-                    return false;
-                }
-                Some("HashMap") if !supported_map(ty) => return false,
-                _ => {}
-            }
         }
     }
     match &e.kind {
@@ -257,24 +304,24 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
             base.is_none() && fields.iter().all(|(_, v)| expr_jit_ok_seen(ck, v, seen))
         }
         ExprKind::Match { expr, arms } => {
-            if matches!(
-                ck.exprs.get(&expr.id),
-                Some(Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("Option")
-            ) {
-                return false;
-            }
             expr_jit_ok_seen(ck, expr, seen)
                 && arms.iter().all(|a| {
                     pat_jit_ok(&a.pat)
-                        && a.guard.is_none()
-                        && a.block.is_none()
-                        && expr_jit_ok_seen(ck, &a.expr, seen)
+                        && match &a.block {
+                            Some(b) => block_jit_ok(ck, b),
+                            None => expr_jit_ok_seen(ck, &a.expr, seen),
+                        }
                         && a.guard
                             .as_ref()
                             .is_none_or(|g| expr_jit_ok_seen(ck, g, seen))
                 })
         }
-        ExprKind::Interp(_) => false,
+        ExprKind::Interp(parts) => parts.iter().all(|part| match part {
+            crate::ast::InterpPart::Lit(_) => true,
+            crate::ast::InterpPart::Hole(h) => {
+                ck.exprs.get(&h.id).is_some_and(is_jit_interp_ty) && expr_jit_ok_seen(ck, h, seen)
+            }
+        }),
         ExprKind::Call { callee, args, .. } => {
             if ck.trait_calls.contains_key(&e.id) {
                 return false;
@@ -289,10 +336,7 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
             if let ExprKind::Path(p) = &callee.kind {
                 if p.segs.len() == 1 && p.segs[0].name == "assert_eq" {
                     return args.len() == 2
-                        && ck
-                            .exprs
-                            .get(&args[0].id)
-                            .is_some_and(|t| is_jit_const_primitive(t) || matches!(t, Ty::String))
+                        && ck.exprs.get(&args[0].id).is_some_and(is_jit_eq_ty)
                         && expr_jit_ok_seen(ck, &args[0], seen)
                         && expr_jit_ok_seen(ck, &args[1], seen);
                 }
@@ -376,10 +420,12 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
             expr_jit_ok_seen(ck, callee, seen) && args.iter().all(|a| expr_jit_ok_seen(ck, a, seen))
         }
         ExprKind::List(items) => {
-            matches!(
-                ck.exprs.get(&e.id),
-                Some(Ty::Array(elem, _)) if is_jit_array_elem(elem)
-            ) && items.iter().all(|it| expr_jit_ok_seen(ck, it, seen))
+            let elem_ok = match ck.exprs.get(&e.id) {
+                Some(Ty::Array(elem, _)) => is_jit_array_elem(elem),
+                Some(Ty::Vec(elem)) => ty_jit_ok(elem),
+                _ => false,
+            };
+            elem_ok && items.iter().all(|it| expr_jit_ok_seen(ck, it, seen))
         }
         ExprKind::Repeat { value, count } => {
             matches!(
@@ -427,26 +473,6 @@ fn supported_map(ty: &Ty) -> bool {
     map_key_is_str(ty).is_some()
 }
 
-fn map_get_or_remove_call(ck: &Checked, e: &Expr) -> bool {
-    let ExprKind::Call { callee, .. } = &e.kind else {
-        return false;
-    };
-    let ExprKind::Field { expr, name, .. } = &callee.kind else {
-        return false;
-    };
-    matches!(name.as_str(), "get" | "remove") && ck.exprs.get(&expr.id).is_some_and(supported_map)
-}
-
-fn vec_pop_or_get_call(ck: &Checked, e: &Expr) -> bool {
-    let ExprKind::Call { callee, .. } = &e.kind else {
-        return false;
-    };
-    let ExprKind::Field { expr, name, .. } = &callee.kind else {
-        return false;
-    };
-    matches!(ck.exprs.get(&expr.id), Some(Ty::Vec(_))) && matches!(name.as_str(), "pop" | "get")
-}
-
 fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
     if matches!(name, "spawn" | "channel") {
         return false;
@@ -464,17 +490,20 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
                 | "to_lower"
         ),
         Some(Ty::Vec(_)) => matches!(name, "push" | "pop" | "len" | "is_empty" | "get" | "set"),
+        Some(Ty::Result(_, _)) => matches!(name, "is_ok" | "is_err" | "unwrap_or"),
         Some(Ty::Json) => false,
         Some(ty @ Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("HashMap") => {
             supported_map(ty)
                 && matches!(name, "insert" | "get" | "contains_key" | "remove" | "len")
+        }
+        Some(Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("Option") => {
+            matches!(name, "is_some" | "is_none" | "unwrap_or")
         }
         Some(Ty::Named { path, .. })
             if matches!(
                 path.last().map(String::as_str),
                 Some(
                     "HashSet"
-                        | "Option"
                         | "TcpListener"
                         | "TcpStream"
                         | "UdpSocket"
@@ -1083,7 +1112,51 @@ fn gen_stmt(
             gen_store(module, bcx, env, place, v);
             None
         }
-        StmtKind::ForIn { .. } => None,
+        StmtKind::ForIn { pat, iter, body } => {
+            let elem_ty = match expr_ty(env, iter) {
+                Ty::Vec(t) => *t,
+                _ => Ty::Int,
+            };
+            let vec_ptr = gen_expr(module, bcx, env, iter);
+            let len_v = call_import(module, bcx, env, "korr_vec_len", &[vec_ptr]);
+            let idx_var = bcx.declare_var(types::I64);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            bcx.def_var(idx_var, zero);
+            let header = bcx.create_block();
+            let body_bb = bcx.create_block();
+            let step = bcx.create_block();
+            let exit_bb = bcx.create_block();
+            bcx.ins().jump(header, &[]);
+            bcx.switch_to_block(header);
+            let iv = bcx.use_var(idx_var);
+            let cond = bcx.ins().icmp(IntCC::SignedLessThan, iv, len_v);
+            bcx.ins().brif(cond, body_bb, &[], exit_bb, &[]);
+            bcx.switch_to_block(body_bb);
+            let saved_locals = env.locals.clone();
+            if let Pat::Bind(name, _) = pat {
+                let iv_b = bcx.use_var(idx_var);
+                let raw = call_import(module, bcx, env, "korr_vec_get_i64", &[vec_ptr, iv_b]);
+                let elem_v = unpack_vec_elem(bcx, raw, &elem_ty);
+                let var = bcx.declare_var(cl_ty(&elem_ty));
+                bcx.def_var(var, elem_v);
+                env.locals.insert(name.clone(), var);
+            }
+            env.loops.push((step, exit_bb, env.defers.len()));
+            let _ = gen_block(module, bcx, env, body, false);
+            env.loops.pop();
+            env.locals = saved_locals;
+            if !terminated(bcx) {
+                bcx.ins().jump(step, &[]);
+            }
+            bcx.switch_to_block(step);
+            let cur = bcx.use_var(idx_var);
+            let one = bcx.ins().iconst(types::I64, 1);
+            let next = bcx.ins().iadd(cur, one);
+            bcx.def_var(idx_var, next);
+            bcx.ins().jump(header, &[]);
+            bcx.switch_to_block(exit_bb);
+            None
+        }
         StmtKind::Break => {
             if let Some((_, exit_bb, defer_depth)) = env.loops.last().copied() {
                 emit_defers_down_to(module, bcx, env, defer_depth);
@@ -1188,9 +1261,15 @@ fn gen_stmt(
             let raw = gen_expr(module, bcx, env, cond);
             let c = truth(bcx, raw);
             bcx.ins().brif(c, then_bb, &[], else_bb, &[]);
+            let mut out_var: Option<Variable> = None;
             bcx.switch_to_block(then_bb);
             let tval = gen_block(module, bcx, env, then, tail);
             if !terminated(bcx) {
+                if let (true, Some(tv)) = (tail, tval) {
+                    let var = *out_var
+                        .get_or_insert_with(|| bcx.declare_var(bcx.func.dfg.value_type(tv)));
+                    bcx.def_var(var, tv);
+                }
                 bcx.ins().jump(join, &[]);
             }
             bcx.switch_to_block(else_bb);
@@ -1200,11 +1279,16 @@ fn gen_stmt(
                 None => None,
             };
             if !terminated(bcx) {
+                if let (true, Some(ev)) = (tail, eval) {
+                    let var = *out_var
+                        .get_or_insert_with(|| bcx.declare_var(bcx.func.dfg.value_type(ev)));
+                    bcx.def_var(var, ev);
+                }
                 bcx.ins().jump(join, &[]);
             }
             bcx.switch_to_block(join);
             if tail {
-                tval.or(eval)
+                out_var.map(|var| bcx.use_var(var))
             } else {
                 None
             }
@@ -1243,6 +1327,10 @@ fn gen_store(
             let i = gen_expr(module, bcx, env, index);
             match expr_ty(env, expr) {
                 Ty::Array(_, n) => gen_array_set(module, bcx, env, base, i, val, n),
+                Ty::Vec(elem) => {
+                    let packed = pack_vec_elem(bcx, val, &elem);
+                    call_import(module, bcx, env, "korr_vec_set_i64", &[base, i, packed]);
+                }
                 _ => {
                     call_import(module, bcx, env, "korr_vec_set_i64", &[base, i, val]);
                 }
@@ -1429,19 +1517,115 @@ fn gen_array_set(
 //  EXPRESSIONS & ARITHMETIC — values, loads, structs, and trapped integer math
 // ============================================================================
 
+fn gen_str_lit(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &Env, s: &str) -> Value {
+    // Leak the literal bytes for the process lifetime so Cranelift can bake
+    // raw `(ptr, len)` immediates straight into the IR.
+    let leaked: &'static [u8] = Box::leak(s.as_bytes().to_vec().into_boxed_slice());
+    let ptr = bcx.ins().iconst(types::I64, leaked.as_ptr() as i64);
+    let len = bcx.ins().iconst(types::I64, leaked.len() as i64);
+    call_import(module, bcx, env, "korr_str_new", &[ptr, len])
+}
+
+fn pack_vec_elem(bcx: &mut FunctionBuilder, val: Value, elem_ty: &Ty) -> Value {
+    if matches!(elem_ty, Ty::Float) {
+        bcx.ins().bitcast(types::I64, MemFlagsData::trusted(), val)
+    } else {
+        val
+    }
+}
+
+fn unpack_vec_elem(bcx: &mut FunctionBuilder, raw: Value, elem_ty: &Ty) -> Value {
+    if matches!(elem_ty, Ty::Float) {
+        bcx.ins().bitcast(types::F64, MemFlagsData::trusted(), raw)
+    } else {
+        raw
+    }
+}
+
+fn gen_vec_list(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    items: &[Expr],
+    elem_ty: &Ty,
+) -> Value {
+    let eight = bcx.ins().iconst(types::I64, 8);
+    let vec_ptr = call_import(module, bcx, env, "korr_vec_new", &[eight]);
+    for item in items {
+        let val = gen_expr(module, bcx, env, item);
+        let packed = pack_vec_elem(bcx, val, elem_ty);
+        call_import(module, bcx, env, "korr_vec_push_i64", &[vec_ptr, packed]);
+    }
+    vec_ptr
+}
+
+fn to_str_val(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    val: Value,
+    ty: &Ty,
+) -> Value {
+    match ty {
+        Ty::String => val,
+        Ty::Int | Ty::Long => call_import(module, bcx, env, "korr_i64_to_str", &[val]),
+        Ty::Uint | Ty::Ulong => call_import(module, bcx, env, "korr_u64_to_str", &[val]),
+        Ty::Bool => call_import(module, bcx, env, "korr_bool_to_str", &[val]),
+        Ty::Float => call_import(module, bcx, env, "korr_f64_to_str", &[val]),
+        _ => gen_str_lit(module, bcx, env, ""),
+    }
+}
+
+fn gen_interp(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    parts: &[crate::ast::InterpPart],
+) -> Value {
+    if parts.is_empty() {
+        return gen_str_lit(module, bcx, env, "");
+    }
+    if parts
+        .iter()
+        .all(|p| matches!(p, crate::ast::InterpPart::Lit(_)))
+    {
+        let mut combined = String::new();
+        for p in parts {
+            if let crate::ast::InterpPart::Lit(s) = p {
+                combined.push_str(s);
+            }
+        }
+        return gen_str_lit(module, bcx, env, &combined);
+    }
+    let mut acc: Option<Value> = None;
+    for part in parts {
+        let piece = match part {
+            crate::ast::InterpPart::Lit(s) => {
+                if s.is_empty() {
+                    continue;
+                }
+                gen_str_lit(module, bcx, env, s)
+            }
+            crate::ast::InterpPart::Hole(h) => {
+                let v = gen_expr(module, bcx, env, h);
+                let ty = expr_ty(env, h);
+                to_str_val(module, bcx, env, v, &ty)
+            }
+        };
+        acc = Some(match acc {
+            None => piece,
+            Some(prev) => call_import(module, bcx, env, "korr_str_concat", &[prev, piece]),
+        });
+    }
+    acc.unwrap_or_else(|| gen_str_lit(module, bcx, env, ""))
+}
+
 fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e: &Expr) -> Value {
     match &e.kind {
         ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
         ExprKind::Float(n) => bcx.ins().f64const(*n),
         ExprKind::Bool(b) => bcx.ins().iconst(types::I64, i64::from(*b)),
-        ExprKind::Str(s) => {
-            // Leak the literal bytes for the process lifetime so Cranelift can bake
-            // raw `(ptr, len)` immediates straight into the IR.
-            let leaked: &'static [u8] = Box::leak(s.clone().into_bytes().into_boxed_slice());
-            let ptr = bcx.ins().iconst(types::I64, leaked.as_ptr() as i64);
-            let len = bcx.ins().iconst(types::I64, leaked.len() as i64);
-            call_import(module, bcx, env, "korr_str_new", &[ptr, len])
-        }
+        ExprKind::Str(s) => gen_str_lit(module, bcx, env, s),
         ExprKind::Path(p) => {
             if let Some(cref) = env.ck.resolved_consts.get(&e.id) {
                 if let Some(local_id) = cref.local_id {
@@ -1456,8 +1640,10 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
                 if let Some(var) = env.locals.get(&p.segs[0].name) {
                     return bcx.use_var(*var);
                 }
+            }
+            if let Some(last) = p.segs.last() {
                 let ty = expr_ty(env, e);
-                if let Some(tag) = unit_tag(env, &p.segs[0].name, &ty) {
+                if let Some(tag) = unit_tag(env, &last.name, &ty) {
                     let bytes = bcx.ins().iconst(types::I64, 16);
                     let ptr = call_import(module, bcx, env, "korr_alloc", &[bytes]);
                     let tag_v = bcx.ins().iconst(types::I64, tag);
@@ -1503,6 +1689,10 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let i = gen_expr(module, bcx, env, index);
             match expr_ty(env, expr) {
                 Ty::Array(elem, n) => gen_array_get(module, bcx, env, base, i, &elem, n),
+                Ty::Vec(elem) => {
+                    let raw = call_import(module, bcx, env, "korr_vec_get_i64", &[base, i]);
+                    unpack_vec_elem(bcx, raw, &elem)
+                }
                 _ => call_import(module, bcx, env, "korr_vec_get_i64", &[base, i]),
             }
         }
@@ -1514,20 +1704,32 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         }
         ExprKind::Cast { expr, .. } => gen_expr(module, bcx, env, expr),
         ExprKind::Try(inner) => {
-            // Result/Option layout: [tag @ +0, payload @ +8]. Non-zero tag means Err/None -> early return.
+            // Result/Option layout: [tag @ +0, payload @ +8].
+            // For Result: tag != 0 means Err -> early return.
+            // For Option: tag == 0 means None -> early return.
+            let inner_ty = expr_ty(env, inner);
             let ptr = gen_expr(module, bcx, env, inner);
             let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
             let err_bb = bcx.create_block();
             let ok_bb = bcx.create_block();
-            let nz = truth(bcx, tag);
-            bcx.ins().brif(nz, err_bb, &[], ok_bb, &[]);
+            let (is_early, payload_ty) = match &inner_ty {
+                Ty::Named { path, args } if path.last().map(String::as_str) == Some("Option") => {
+                    let z = bcx.ins().iconst(types::I64, 0);
+                    let flag = bcx.ins().icmp(IntCC::Equal, tag, z);
+                    (flag, args.first().cloned().unwrap_or(Ty::Int))
+                }
+                Ty::Result(ok, _) => (truth(bcx, tag), (**ok).clone()),
+                _ => (truth(bcx, tag), Ty::Int),
+            };
+            bcx.ins().brif(is_early, err_bb, &[], ok_bb, &[]);
             bcx.switch_to_block(err_bb);
             emit_defers_down_to(module, bcx, env, 0);
             if !terminated(bcx) {
                 bcx.ins().return_(&[ptr]);
             }
             bcx.switch_to_block(ok_bb);
-            bcx.ins().load(types::I64, MemFlagsData::trusted(), ptr, 8)
+            bcx.ins()
+                .load(cl_ty(&payload_ty), MemFlagsData::trusted(), ptr, 8)
         }
         ExprKind::Struct { fields, .. } => {
             // Every field gets a uniform 8-byte slot so loads/stores never need per-type offsets.
@@ -1541,14 +1743,12 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             }
             ptr
         }
-        ExprKind::Match { expr, arms } => gen_match(module, bcx, env, expr, arms),
-        ExprKind::List(items) => {
-            if let Ty::Array(_, n) = expr_ty(env, e) {
-                gen_array_list(module, bcx, env, items, n)
-            } else {
-                bcx.ins().iconst(types::I64, 0)
-            }
-        }
+        ExprKind::Match { expr, arms } => gen_match(module, bcx, env, e, expr, arms),
+        ExprKind::List(items) => match expr_ty(env, e) {
+            Ty::Array(_, n) => gen_array_list(module, bcx, env, items, n),
+            Ty::Vec(elem) => gen_vec_list(module, bcx, env, items, &elem),
+            _ => bcx.ins().iconst(types::I64, 0),
+        },
         ExprKind::Repeat { value, .. } => {
             if let Ty::Array(_, n) = expr_ty(env, e) {
                 gen_array_repeat(module, bcx, env, value, n)
@@ -1556,6 +1756,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
                 bcx.ins().iconst(types::I64, 0)
             }
         }
+        ExprKind::Interp(parts) => gen_interp(module, bcx, env, parts),
         ExprKind::If(_)
         | ExprKind::Closure { .. }
         | ExprKind::Tuple(_)
@@ -1563,8 +1764,85 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         | ExprKind::Coalesce { .. }
         | ExprKind::Let { .. }
         | ExprKind::Range { .. }
-        | ExprKind::ListComp { .. }
-        | ExprKind::Interp(_) => bcx.ins().iconst(types::I64, 0),
+        | ExprKind::ListComp { .. } => bcx.ins().iconst(types::I64, 0),
+    }
+}
+
+fn gen_eq(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    l: Value,
+    r: Value,
+    ty: &Ty,
+) -> Value {
+    match ty {
+        Ty::String => call_import(module, bcx, env, "korr_str_eq", &[l, r]),
+        Ty::Float => cmp_f(bcx, FloatCC::Equal, l, r),
+        Ty::Result(ok, err) => {
+            let out = bcx.declare_var(types::I64);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            bcx.def_var(out, zero);
+            let tag_l = bcx.ins().load(types::I64, MemFlagsData::trusted(), l, 0);
+            let tag_r = bcx.ins().load(types::I64, MemFlagsData::trusted(), r, 0);
+            let same_tag = bcx.ins().icmp(IntCC::Equal, tag_l, tag_r);
+            let same_bb = bcx.create_block();
+            let ok_bb = bcx.create_block();
+            let err_bb = bcx.create_block();
+            let join = bcx.create_block();
+            bcx.ins().brif(same_tag, same_bb, &[], join, &[]);
+            bcx.switch_to_block(same_bb);
+            let is_ok = bcx.ins().icmp(IntCC::Equal, tag_l, zero);
+            bcx.ins().brif(is_ok, ok_bb, &[], err_bb, &[]);
+            bcx.switch_to_block(ok_bb);
+            let lp = bcx.ins().load(cl_ty(ok), MemFlagsData::trusted(), l, 8);
+            let rp = bcx.ins().load(cl_ty(ok), MemFlagsData::trusted(), r, 8);
+            let eq_ok = gen_eq(module, bcx, env, lp, rp, ok);
+            bcx.def_var(out, eq_ok);
+            bcx.ins().jump(join, &[]);
+            bcx.switch_to_block(err_bb);
+            let le = bcx.ins().load(cl_ty(err), MemFlagsData::trusted(), l, 8);
+            let re = bcx.ins().load(cl_ty(err), MemFlagsData::trusted(), r, 8);
+            let eq_err = gen_eq(module, bcx, env, le, re, err);
+            bcx.def_var(out, eq_err);
+            bcx.ins().jump(join, &[]);
+            bcx.switch_to_block(join);
+            bcx.use_var(out)
+        }
+        Ty::Named { path, args } if path.last().map(String::as_str) == Some("Option") => {
+            let payload_ty = args.first().cloned().unwrap_or(Ty::Int);
+            let out = bcx.declare_var(types::I64);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            bcx.def_var(out, zero);
+            let tag_l = bcx.ins().load(types::I64, MemFlagsData::trusted(), l, 0);
+            let tag_r = bcx.ins().load(types::I64, MemFlagsData::trusted(), r, 0);
+            let same_tag = bcx.ins().icmp(IntCC::Equal, tag_l, tag_r);
+            let same_bb = bcx.create_block();
+            let none_bb = bcx.create_block();
+            let some_bb = bcx.create_block();
+            let join = bcx.create_block();
+            bcx.ins().brif(same_tag, same_bb, &[], join, &[]);
+            bcx.switch_to_block(same_bb);
+            let is_none = bcx.ins().icmp(IntCC::Equal, tag_l, zero);
+            bcx.ins().brif(is_none, none_bb, &[], some_bb, &[]);
+            bcx.switch_to_block(none_bb);
+            let one = bcx.ins().iconst(types::I64, 1);
+            bcx.def_var(out, one);
+            bcx.ins().jump(join, &[]);
+            bcx.switch_to_block(some_bb);
+            let lp = bcx
+                .ins()
+                .load(cl_ty(&payload_ty), MemFlagsData::trusted(), l, 8);
+            let rp = bcx
+                .ins()
+                .load(cl_ty(&payload_ty), MemFlagsData::trusted(), r, 8);
+            let eq_p = gen_eq(module, bcx, env, lp, rp, &payload_ty);
+            bcx.def_var(out, eq_p);
+            bcx.ins().jump(join, &[]);
+            bcx.switch_to_block(join);
+            bcx.use_var(out)
+        }
+        _ => cmp_i(bcx, IntCC::Equal, l, r),
     }
 }
 
@@ -1578,6 +1856,11 @@ fn gen_bin(
     tys: (&Ty, &Ty),
 ) -> Value {
     let (lty, rty) = tys;
+    if matches!(op, BinOp::Add) && (matches!(lty, Ty::String) || matches!(rty, Ty::String)) {
+        let ls = to_str_val(module, bcx, env, l, lty);
+        let rs = to_str_val(module, bcx, env, r, rty);
+        return call_import(module, bcx, env, "korr_str_concat", &[ls, rs]);
+    }
     let float = matches!(lty, Ty::Float) || matches!(rty, Ty::Float);
     if matches!(
         op,
@@ -1598,9 +1881,11 @@ fn gen_bin(
         }
         return num_bin(module, bcx, env, op, l, r, lty);
     }
-    if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(lty, Ty::String) && matches!(rty, Ty::String)
+    if matches!(op, BinOp::Eq | BinOp::Ne)
+        && (matches!(lty, Ty::String | Ty::Result(_, _))
+            || matches!(lty, Ty::Named { path, .. } if path.last().map(String::as_str) == Some("Option")))
     {
-        let eq = call_import(module, bcx, env, "korr_str_eq", &[l, r]);
+        let eq = gen_eq(module, bcx, env, l, r, lty);
         if matches!(op, BinOp::Eq) {
             return eq;
         }
@@ -1842,7 +2127,9 @@ fn gen_call(
                 &args[0],
             );
         }
-        if p.segs.len() == 1 && p.segs[0].name == "Some" {
+        if (p.segs.len() == 1 && p.segs[0].name == "Some")
+            || (p.segs.len() == 2 && p.segs[0].name == "Option" && p.segs[1].name == "Some")
+        {
             return pack_tag(module, bcx, env, variant_tag(env, "Some"), &args[0]);
         }
         if p.segs.first().map(|s| s.name.as_str()) == Some("Vec")
@@ -1891,6 +2178,29 @@ fn gen_call(
             let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
             return call_id(module, bcx, env, &key, &vals, &apply(&func.ret, &sub));
         }
+        if args.len() == 1 {
+            if let Some(vname) = p.segs.last().map(|s| s.name.as_str()) {
+                let ret_ty = expr_ty(env, _call);
+                if let Ty::Named { path, .. } = &ret_ty {
+                    if let Some(en) = env
+                        .ck
+                        .index
+                        .enums
+                        .iter()
+                        .find(|en| &en.path == path || en.path.last() == path.last())
+                    {
+                        if let Some((idx, _)) = en
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| v.0 == vname && v.1.len() == 1)
+                        {
+                            return pack_tag(module, bcx, env, idx as i64, &args[0]);
+                        }
+                    }
+                }
+            }
+        }
     }
     if let ExprKind::Field { expr, name, .. } = &callee.kind {
         if let Some(value) = gen_method(module, bcx, env, expr, name, args) {
@@ -1911,8 +2221,9 @@ fn gen_method(
     let ty = expr_ty(env, expr);
     let recv = gen_expr(module, bcx, env, expr);
     match (name, &ty) {
-        ("push", Ty::Vec(_)) => {
-            let value = gen_expr(module, bcx, env, &args[0]);
+        ("push", Ty::Vec(elem)) => {
+            let raw = gen_expr(module, bcx, env, &args[0]);
+            let value = pack_vec_elem(bcx, raw, elem);
             Some(call_import(
                 module,
                 bcx,
@@ -1921,20 +2232,21 @@ fn gen_method(
                 &[recv, value],
             ))
         }
-        ("pop", Ty::Vec(_)) => Some(call_import(module, bcx, env, "korr_vec_pop_i64", &[recv])),
+        ("pop", Ty::Vec(_)) => Some(call_import(module, bcx, env, "korr_vec_pop_opt", &[recv])),
         ("get", Ty::Vec(_)) => {
             let index = gen_expr(module, bcx, env, &args[0]);
             Some(call_import(
                 module,
                 bcx,
                 env,
-                "korr_vec_get_i64",
+                "korr_vec_get_opt",
                 &[recv, index],
             ))
         }
-        ("set", Ty::Vec(_)) => {
+        ("set", Ty::Vec(elem)) => {
             let index = gen_expr(module, bcx, env, &args[0]);
-            let value = gen_expr(module, bcx, env, &args[1]);
+            let raw = gen_expr(module, bcx, env, &args[1]);
+            let value = pack_vec_elem(bcx, raw, elem);
             Some(call_import(
                 module,
                 bcx,
@@ -1956,18 +2268,18 @@ fn gen_method(
         ("get", Ty::Named { .. }) if supported_map(&ty) => {
             let key = gen_expr(module, bcx, env, &args[0]);
             let symbol = if map_key_is_str(&ty) == Some(true) {
-                "korr_map_get_str"
+                "korr_map_get_str_opt"
             } else {
-                "korr_map_get_i64"
+                "korr_map_get_i64_opt"
             };
             Some(call_import(module, bcx, env, symbol, &[recv, key]))
         }
         ("remove", Ty::Named { .. }) if supported_map(&ty) => {
             let key = gen_expr(module, bcx, env, &args[0]);
             let symbol = if map_key_is_str(&ty) == Some(true) {
-                "korr_map_remove_str"
+                "korr_map_remove_str_opt"
             } else {
-                "korr_map_remove_i64"
+                "korr_map_remove_i64_opt"
             };
             Some(call_import(module, bcx, env, symbol, &[recv, key]))
         }
@@ -1982,6 +2294,45 @@ fn gen_method(
         }
         ("len", Ty::Named { .. }) if supported_map(&ty) => {
             Some(call_import(module, bcx, env, "korr_map_len", &[recv]))
+        }
+        ("is_some", Ty::Named { path, .. })
+            if path.last().map(String::as_str) == Some("Option") =>
+        {
+            let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), recv, 0);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            Some(cmp_i(bcx, IntCC::NotEqual, tag, zero))
+        }
+        ("is_none", Ty::Named { path, .. })
+            if path.last().map(String::as_str) == Some("Option") =>
+        {
+            let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), recv, 0);
+            Some(i64_is_zero(bcx, tag))
+        }
+        ("unwrap_or", Ty::Named { path, args: targs })
+            if path.last().map(String::as_str) == Some("Option") =>
+        {
+            let payload_ty = targs.first().cloned().unwrap_or(Ty::Int);
+            Some(gen_unwrap_or(
+                module,
+                bcx,
+                env,
+                recv,
+                &payload_ty,
+                1,
+                &args[0],
+            ))
+        }
+        ("is_ok", Ty::Result(_, _)) => {
+            let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), recv, 0);
+            Some(i64_is_zero(bcx, tag))
+        }
+        ("is_err", Ty::Result(_, _)) => {
+            let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), recv, 0);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            Some(cmp_i(bcx, IntCC::NotEqual, tag, zero))
+        }
+        ("unwrap_or", Ty::Result(ok, _)) => {
+            Some(gen_unwrap_or(module, bcx, env, recv, ok, 0, &args[0]))
         }
         ("len", Ty::String) => Some(call_import(module, bcx, env, "korr_str_len", &[recv])),
         ("len", Ty::Array(_, n)) => Some(bcx.ins().iconst(types::I64, *n as i64)),
@@ -2017,6 +2368,36 @@ fn gen_method(
         }
         _ => None,
     }
+}
+
+fn gen_unwrap_or(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    recv: Value,
+    payload_ty: &Ty,
+    want_tag_eq: i64,
+    default_expr: &Expr,
+) -> Value {
+    let cl_p = cl_ty(payload_ty);
+    let out = bcx.declare_var(cl_p);
+    let tag = bcx.ins().load(types::I64, MemFlagsData::trusted(), recv, 0);
+    let want = bcx.ins().iconst(types::I64, want_tag_eq);
+    let is_present = bcx.ins().icmp(IntCC::Equal, tag, want);
+    let ok_bb = bcx.create_block();
+    let def_bb = bcx.create_block();
+    let join = bcx.create_block();
+    bcx.ins().brif(is_present, ok_bb, &[], def_bb, &[]);
+    bcx.switch_to_block(ok_bb);
+    let payload = bcx.ins().load(cl_p, MemFlagsData::trusted(), recv, 8);
+    bcx.def_var(out, payload);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(def_bb);
+    let def_v = gen_expr(module, bcx, env, default_expr);
+    bcx.def_var(out, def_v);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(join);
+    bcx.use_var(out)
 }
 
 fn str_pred(
@@ -2058,58 +2439,131 @@ fn pack_tag(
     ptr
 }
 
+fn zero_cl_val(bcx: &mut FunctionBuilder, ty: Type) -> Value {
+    if ty == types::F64 {
+        bcx.ins().f64const(0.0)
+    } else {
+        bcx.ins().iconst(types::I64, 0)
+    }
+}
+
 fn gen_match(
     module: &mut JITModule,
     bcx: &mut FunctionBuilder,
     env: &mut Env,
+    match_expr: &Expr,
     scrut: &Expr,
     arms: &[ast::Arm],
 ) -> Value {
     let value = gen_expr(module, bcx, env, scrut);
     let ty = expr_ty(env, scrut);
+    let ret_ty = expr_ty(env, match_expr);
+    let ret_cl = cl_ty(&ret_ty);
+    let is_unit = matches!(ret_ty, Ty::Unit | Ty::Never);
     let join = bcx.create_block();
-    let result = bcx.declare_var(types::I64);
+    let result = bcx.declare_var(ret_cl);
     for arm in arms {
         let body = bcx.create_block();
         let next = bcx.create_block();
-        let ok = pattern_ok(bcx, env, &arm.pat, value, &ty);
+        let ok = pattern_ok(module, bcx, env, &arm.pat, value, &ty);
         let flag = truth(bcx, ok);
-        bcx.ins().brif(flag, body, &[], next, &[]);
-        bcx.switch_to_block(body);
-        bind_pat(module, bcx, env, &arm.pat, value, &ty);
-        let v = gen_expr(module, bcx, env, &arm.expr);
-        if !matches!(expr_ty(env, &arm.expr), Ty::Unit) {
-            bcx.def_var(result, v);
+        let saved_locals = env.locals.clone();
+        if let Some(guard) = &arm.guard {
+            let guard_bb = bcx.create_block();
+            bcx.ins().brif(flag, guard_bb, &[], next, &[]);
+            bcx.switch_to_block(guard_bb);
+            bind_pat(bcx, env, &arm.pat, value, &ty);
+            let g = gen_expr(module, bcx, env, guard);
+            let gflag = truth(bcx, g);
+            bcx.ins().brif(gflag, body, &[], next, &[]);
+            bcx.switch_to_block(body);
         } else {
-            let z = bcx.ins().iconst(types::I64, 0);
-            bcx.def_var(result, z);
+            bcx.ins().brif(flag, body, &[], next, &[]);
+            bcx.switch_to_block(body);
+            bind_pat(bcx, env, &arm.pat, value, &ty);
         }
+        let val = if let Some(block) = &arm.block {
+            gen_block(module, bcx, env, block, !is_unit)
+        } else {
+            let v = gen_expr(module, bcx, env, &arm.expr);
+            if is_unit || matches!(expr_ty(env, &arm.expr), Ty::Unit | Ty::Never) {
+                None
+            } else {
+                Some(v)
+            }
+        };
+        env.locals = saved_locals;
         if !terminated(bcx) {
+            let out_v = val.unwrap_or_else(|| zero_cl_val(bcx, ret_cl));
+            bcx.def_var(result, out_v);
             bcx.ins().jump(join, &[]);
         }
         bcx.switch_to_block(next);
     }
     // Exhaustiveness fallback: if no arm matched at runtime, trip `korr_assert(0)`.
-    let zero = bcx.ins().iconst(types::I64, 0);
-    call_import(module, bcx, env, "korr_assert", &[zero]);
-    bcx.def_var(result, zero);
+    let zero_i = bcx.ins().iconst(types::I64, 0);
+    call_import(module, bcx, env, "korr_assert", &[zero_i]);
+    let fallback = zero_cl_val(bcx, ret_cl);
+    bcx.def_var(result, fallback);
     bcx.ins().jump(join, &[]);
     bcx.switch_to_block(join);
     bcx.use_var(result)
 }
 
-fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty: &Ty) -> Value {
-    match pat {
-        Pat::Wild | Pat::Bind(_, _) | Pat::Tuple(_, _) => bcx.ins().iconst(types::I64, 1),
-        Pat::Lit(e) => {
-            let lit = match &e.kind {
-                ExprKind::Int(n) => bcx.ins().iconst(types::I64, *n),
-                ExprKind::Bool(b) => bcx.ins().iconst(types::I64, i64::from(*b)),
-                _ => bcx.ins().iconst(types::I64, 0),
-            };
+fn lit_pat_eq(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    e: &Expr,
+    value: Value,
+) -> Value {
+    match &e.kind {
+        ExprKind::Int(n) => {
+            let lit = bcx.ins().iconst(types::I64, *n);
             cmp_i(bcx, IntCC::Equal, value, lit)
         }
-        Pat::Variant { name, .. } => {
+        ExprKind::Bool(b) => {
+            let lit = bcx.ins().iconst(types::I64, i64::from(*b));
+            cmp_i(bcx, IntCC::Equal, value, lit)
+        }
+        ExprKind::Float(f) => {
+            let lit = bcx.ins().f64const(*f);
+            cmp_f(bcx, FloatCC::Equal, value, lit)
+        }
+        ExprKind::Str(s) => {
+            let lit = gen_str_lit(module, bcx, env, s);
+            call_import(module, bcx, env, "korr_str_eq", &[value, lit])
+        }
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Int(n) => {
+                let lit = bcx.ins().iconst(types::I64, n.wrapping_neg());
+                cmp_i(bcx, IntCC::Equal, value, lit)
+            }
+            ExprKind::Float(f) => {
+                let lit = bcx.ins().f64const(-*f);
+                cmp_f(bcx, FloatCC::Equal, value, lit)
+            }
+            _ => bcx.ins().iconst(types::I64, 0),
+        },
+        _ => bcx.ins().iconst(types::I64, 0),
+    }
+}
+
+fn pattern_ok(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &Env,
+    pat: &Pat,
+    value: Value,
+    ty: &Ty,
+) -> Value {
+    match pat {
+        Pat::Wild | Pat::Bind(_, _) => bcx.ins().iconst(types::I64, 1),
+        Pat::Lit(e) => lit_pat_eq(module, bcx, env, e, value),
+        Pat::Variant { name, fields, .. } => {
             let tag = if is_aggregate(ty) {
                 bcx.ins()
                     .load(types::I64, MemFlagsData::trusted(), value, 0)
@@ -2117,29 +2571,77 @@ fn pattern_ok(bcx: &mut FunctionBuilder, env: &Env, pat: &Pat, value: Value, ty:
                 value
             };
             let want = bcx.ins().iconst(types::I64, tag_of(env, ty, name));
-            cmp_i(bcx, IntCC::Equal, tag, want)
+            let tag_ok = cmp_i(bcx, IntCC::Equal, tag, want);
+            if fields.is_empty()
+                || fields
+                    .iter()
+                    .all(|f| matches!(f, Pat::Wild | Pat::Bind(_, _)))
+            {
+                return tag_ok;
+            }
+            // Nested sub-pattern (e.g. `Some(1)`, `Ok(Some(x))`): only read payload when tag matches.
+            let sub = &fields[0];
+            let payload_ty = variant_payload_ty(env, ty, name, 0).unwrap_or(Ty::Int);
+            let out = bcx.declare_var(types::I64);
+            let zero = bcx.ins().iconst(types::I64, 0);
+            bcx.def_var(out, zero);
+            let check_sub_bb = bcx.create_block();
+            let done_bb = bcx.create_block();
+            let tag_flag = truth(bcx, tag_ok);
+            bcx.ins().brif(tag_flag, check_sub_bb, &[], done_bb, &[]);
+            bcx.switch_to_block(check_sub_bb);
+            let payload = bcx
+                .ins()
+                .load(cl_ty(&payload_ty), MemFlagsData::trusted(), value, 8);
+            let sub_ok = pattern_ok(module, bcx, env, sub, payload, &payload_ty);
+            bcx.def_var(out, sub_ok);
+            bcx.ins().jump(done_bb, &[]);
+            bcx.switch_to_block(done_bb);
+            bcx.use_var(out)
         }
-        Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => bcx.ins().iconst(types::I64, 0),
+        Pat::Tuple(_, _) | Pat::Or(_) | Pat::Range { .. } | Pat::Struct { .. } => {
+            bcx.ins().iconst(types::I64, 0)
+        }
     }
 }
 
-fn bind_pat(
-    _module: &mut JITModule,
-    bcx: &mut FunctionBuilder,
-    env: &mut Env,
-    pat: &Pat,
-    value: Value,
-    ty: &Ty,
-) {
+fn variant_payload_ty(env: &Env, ty: &Ty, name: &str, idx: usize) -> Option<Ty> {
+    match ty {
+        Ty::Result(ok, err) if idx == 0 => Some(if name == "Ok" {
+            (**ok).clone()
+        } else {
+            (**err).clone()
+        }),
+        Ty::Named { path, args } => {
+            let en = env
+                .ck
+                .index
+                .enums
+                .iter()
+                .find(|e| &e.path == path || e.path.last() == path.last())?;
+            let var = en.variants.iter().find(|v| v.0 == name)?;
+            let raw = var.1.get(idx)?;
+            let mut map = HashMap::new();
+            for (g, a) in en.generics.iter().zip(args.iter()) {
+                map.insert(g.clone(), a.clone());
+            }
+            Some(apply(raw, &map))
+        }
+        _ => None,
+    }
+}
+
+fn bind_pat(bcx: &mut FunctionBuilder, env: &mut Env, pat: &Pat, value: Value, ty: &Ty) {
     match pat {
-        Pat::Variant { fields, .. } => {
-            if let Some(Pat::Bind(n, _)) = fields.first() {
-                let payload = bcx
-                    .ins()
-                    .load(types::I64, MemFlagsData::trusted(), value, 8);
-                let var = bcx.declare_var(types::I64);
-                bcx.def_var(var, payload);
-                env.locals.insert(n.clone(), var);
+        Pat::Variant { name, fields, .. } => {
+            if let Some(sub) = fields.first() {
+                if !matches!(sub, Pat::Wild) {
+                    let payload_ty = variant_payload_ty(env, ty, name, 0).unwrap_or(Ty::Int);
+                    let payload =
+                        bcx.ins()
+                            .load(cl_ty(&payload_ty), MemFlagsData::trusted(), value, 8);
+                    bind_pat(bcx, env, sub, payload, &payload_ty);
+                }
             }
         }
         Pat::Bind(n, _) => {
@@ -2300,23 +2802,35 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
     decl(module, imports, "korr_str_trim", 1, true);
     decl(module, imports, "korr_str_to_upper", 1, true);
     decl(module, imports, "korr_str_to_lower", 1, true);
+    decl(module, imports, "korr_str_concat", 2, true);
+    decl(module, imports, "korr_i64_to_str", 1, true);
+    decl(module, imports, "korr_u64_to_str", 1, true);
+    decl(module, imports, "korr_bool_to_str", 1, true);
     decl(module, imports, "korr_alloc", 1, true);
     decl(module, imports, "korr_vec_new", 1, true);
     decl(module, imports, "korr_vec_push_i64", 2, false);
-    decl(module, imports, "korr_vec_pop_i64", 1, true);
+    decl(module, imports, "korr_vec_pop_opt", 1, true);
     decl(module, imports, "korr_vec_len", 1, true);
     decl(module, imports, "korr_vec_get_i64", 2, true);
+    decl(module, imports, "korr_vec_get_opt", 2, true);
     decl(module, imports, "korr_vec_set_i64", 3, false);
     decl(module, imports, "korr_map_new", 1, true);
     decl(module, imports, "korr_map_insert_i64", 3, false);
     decl(module, imports, "korr_map_insert_str", 3, false);
-    decl(module, imports, "korr_map_get_i64", 2, true);
-    decl(module, imports, "korr_map_get_str", 2, true);
+    decl(module, imports, "korr_map_get_i64_opt", 2, true);
+    decl(module, imports, "korr_map_get_str_opt", 2, true);
     decl(module, imports, "korr_map_has_i64", 2, true);
     decl(module, imports, "korr_map_has_str", 2, true);
-    decl(module, imports, "korr_map_remove_i64", 2, true);
-    decl(module, imports, "korr_map_remove_str", 2, true);
+    decl(module, imports, "korr_map_remove_i64_opt", 2, true);
+    decl(module, imports, "korr_map_remove_str_opt", 2, true);
     decl(module, imports, "korr_map_len", 1, true);
+    let mut f64_str = module.make_signature();
+    f64_str.params.push(AbiParam::new(types::F64));
+    f64_str.returns.push(AbiParam::new(types::I64));
+    let f64_str_id = module
+        .declare_function("korr_f64_to_str", Linkage::Import, &f64_str)
+        .expect("import");
+    imports.insert("korr_f64_to_str".to_string(), f64_str_id);
     let mut frem = module.make_signature();
     frem.params.push(AbiParam::new(types::F64));
     frem.params.push(AbiParam::new(types::F64));
@@ -2359,6 +2873,135 @@ extern "C" fn host_div_zero() {
     korr_rt::korr_assert(0);
 }
 
+/// # Safety
+/// `s` must be null or point to a live `KStr`.
+unsafe fn kstr_as_bytes<'a>(s: *const korr_rt::KStr) -> &'a [u8] {
+    if s.is_null() {
+        return &[];
+    }
+    let k = unsafe { &*s };
+    if k.ptr.is_null() || k.len == 0 || k.len > isize::MAX as usize {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(k.ptr, k.len) }
+    }
+}
+
+fn alloc_kstr_from_bytes(bytes: &[u8]) -> *mut korr_rt::KStr {
+    let Ok(len) = i64::try_from(bytes.len()) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { korr_rt::korr_str_new(bytes.as_ptr(), len) }
+}
+
+/// # Safety
+/// `a` and `b` must each be null or point to a live `KStr`.
+unsafe extern "C" fn host_str_concat(
+    a: *const korr_rt::KStr,
+    b: *const korr_rt::KStr,
+) -> *mut korr_rt::KStr {
+    let ab = unsafe { kstr_as_bytes(a) };
+    let bb = unsafe { kstr_as_bytes(b) };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(ab.len() + bb.len()).is_err() {
+        return std::ptr::null_mut();
+    }
+    out.extend_from_slice(ab);
+    out.extend_from_slice(bb);
+    alloc_kstr_from_bytes(&out)
+}
+
+extern "C" fn host_i64_to_str(x: i64) -> *mut korr_rt::KStr {
+    alloc_kstr_from_bytes(x.to_string().as_bytes())
+}
+
+extern "C" fn host_u64_to_str(x: u64) -> *mut korr_rt::KStr {
+    alloc_kstr_from_bytes(x.to_string().as_bytes())
+}
+
+extern "C" fn host_bool_to_str(x: i64) -> *mut korr_rt::KStr {
+    alloc_kstr_from_bytes(if x != 0 { b"true" } else { b"false" })
+}
+
+extern "C" fn host_f64_to_str(x: f64) -> *mut korr_rt::KStr {
+    alloc_kstr_from_bytes(format!("{x}").as_bytes())
+}
+
+fn pack_opt_some(val: i64) -> *mut u8 {
+    Box::into_raw(Box::new([1_i64, val])).cast()
+}
+
+fn pack_opt_none() -> *mut u8 {
+    Box::into_raw(Box::new([0_i64, 0_i64])).cast()
+}
+
+/// # Safety
+/// `v` must be null or point to a live `KVec`.
+unsafe extern "C" fn host_vec_pop_opt(v: *mut korr_rt::KVec) -> *mut u8 {
+    if unsafe { korr_rt::korr_vec_len(v) } > 0 {
+        pack_opt_some(unsafe { korr_rt::korr_vec_pop_i64(v) })
+    } else {
+        pack_opt_none()
+    }
+}
+
+/// # Safety
+/// `v` must be null or point to a live `KVec`.
+unsafe extern "C" fn host_vec_get_opt(v: *const korr_rt::KVec, i: i64) -> *mut u8 {
+    let len = unsafe { korr_rt::korr_vec_len(v) };
+    if i >= 0 && i < len {
+        pack_opt_some(unsafe { korr_rt::korr_vec_get_i64(v, i) })
+    } else {
+        pack_opt_none()
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `KMap`.
+unsafe extern "C" fn host_map_get_i64_opt(m: *const korr_rt::KMap, k: i64) -> *mut u8 {
+    if unsafe { korr_rt::korr_map_has_i64(m, k) } != 0 {
+        pack_opt_some(unsafe { korr_rt::korr_map_get_i64(m, k) })
+    } else {
+        pack_opt_none()
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `KMap`, and `k` null or live `KStr`.
+unsafe extern "C" fn host_map_get_str_opt(
+    m: *const korr_rt::KMap,
+    k: *const korr_rt::KStr,
+) -> *mut u8 {
+    if unsafe { korr_rt::korr_map_has_str(m, k) } != 0 {
+        pack_opt_some(unsafe { korr_rt::korr_map_get_str(m, k) })
+    } else {
+        pack_opt_none()
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `KMap`.
+unsafe extern "C" fn host_map_remove_i64_opt(m: *mut korr_rt::KMap, k: i64) -> *mut u8 {
+    if unsafe { korr_rt::korr_map_has_i64(m, k) } != 0 {
+        pack_opt_some(unsafe { korr_rt::korr_map_remove_i64(m, k) })
+    } else {
+        pack_opt_none()
+    }
+}
+
+/// # Safety
+/// `m` must be null or point to a live `KMap`, and `k` null or live `KStr`.
+unsafe extern "C" fn host_map_remove_str_opt(
+    m: *mut korr_rt::KMap,
+    k: *const korr_rt::KStr,
+) -> *mut u8 {
+    if unsafe { korr_rt::korr_map_has_str(m, k) } != 0 {
+        pack_opt_some(unsafe { korr_rt::korr_map_remove_str(m, k) })
+    } else {
+        pack_opt_none()
+    }
+}
+
 // Bind every `korr_*` runtime symbol and host shim into Cranelift's JIT symbol table.
 // Miss one here and `finalize_definitions()` will complain loudly at link time.
 fn register_hosts(builder: &mut JITBuilder) {
@@ -2398,21 +3041,24 @@ fn register_hosts(builder: &mut JITBuilder) {
         "korr_str_to_lower",
         (korr_rt::korr_str_to_lower as *const ()).cast(),
     );
+    builder.symbol("korr_str_concat", (host_str_concat as *const ()).cast());
+    builder.symbol("korr_i64_to_str", (host_i64_to_str as *const ()).cast());
+    builder.symbol("korr_u64_to_str", (host_u64_to_str as *const ()).cast());
+    builder.symbol("korr_bool_to_str", (host_bool_to_str as *const ()).cast());
+    builder.symbol("korr_f64_to_str", (host_f64_to_str as *const ()).cast());
     builder.symbol("korr_alloc", (korr_rt::korr_alloc as *const ()).cast());
     builder.symbol("korr_vec_new", (korr_rt::korr_vec_new as *const ()).cast());
     builder.symbol(
         "korr_vec_push_i64",
         (korr_rt::korr_vec_push_i64 as *const ()).cast(),
     );
-    builder.symbol(
-        "korr_vec_pop_i64",
-        (korr_rt::korr_vec_pop_i64 as *const ()).cast(),
-    );
+    builder.symbol("korr_vec_pop_opt", (host_vec_pop_opt as *const ()).cast());
     builder.symbol("korr_vec_len", (korr_rt::korr_vec_len as *const ()).cast());
     builder.symbol(
         "korr_vec_get_i64",
         (korr_rt::korr_vec_get_i64 as *const ()).cast(),
     );
+    builder.symbol("korr_vec_get_opt", (host_vec_get_opt as *const ()).cast());
     builder.symbol(
         "korr_vec_set_i64",
         (korr_rt::korr_vec_set_i64 as *const ()).cast(),
@@ -2427,12 +3073,12 @@ fn register_hosts(builder: &mut JITBuilder) {
         (korr_rt::korr_map_insert_str as *const ()).cast(),
     );
     builder.symbol(
-        "korr_map_get_i64",
-        (korr_rt::korr_map_get_i64 as *const ()).cast(),
+        "korr_map_get_i64_opt",
+        (host_map_get_i64_opt as *const ()).cast(),
     );
     builder.symbol(
-        "korr_map_get_str",
-        (korr_rt::korr_map_get_str as *const ()).cast(),
+        "korr_map_get_str_opt",
+        (host_map_get_str_opt as *const ()).cast(),
     );
     builder.symbol(
         "korr_map_has_i64",
@@ -2443,12 +3089,12 @@ fn register_hosts(builder: &mut JITBuilder) {
         (korr_rt::korr_map_has_str as *const ()).cast(),
     );
     builder.symbol(
-        "korr_map_remove_i64",
-        (korr_rt::korr_map_remove_i64 as *const ()).cast(),
+        "korr_map_remove_i64_opt",
+        (host_map_remove_i64_opt as *const ()).cast(),
     );
     builder.symbol(
-        "korr_map_remove_str",
-        (korr_rt::korr_map_remove_str as *const ()).cast(),
+        "korr_map_remove_str_opt",
+        (host_map_remove_str_opt as *const ()).cast(),
     );
     builder.symbol("korr_map_len", (korr_rt::korr_map_len as *const ()).cast());
     builder.symbol("abs", (host_abs as *const ()).cast());

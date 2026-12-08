@@ -90,12 +90,6 @@ fn jit_stdlib_still_falls_back() {
         "\
 @test
 fn t()
-  let s = \"hi {1}\"
-  assert(s == \"hi 1\")
-",
-        "\
-@test
-fn t()
   let s = \"ab\"
   let t = s.replace(\"a\", \"c\")
   assert(t == \"cb\")
@@ -139,20 +133,27 @@ fn t()
   m.insert(1, 1.5)
   assert(m.len()==1)
 ",
+    ];
+    for src in samples {
+        let err = jit_tests(src).unwrap_err();
+        assert_eq!(err, "JIT_FALLBACK", "{src}\n{err}");
+    }
+
+    // String interpolation and Option match on HashMap::get now execute natively in JIT.
+    jit_tests(
         "\
 @test
 fn t()
+  let s = \"hi {1}\"
+  assert(s == \"hi 1\")
   let mut m = HashMap<String, int>::new()
   m.insert(\"a\", 1)
   match m.get(\"a\")
     Some(n) => assert(n == 1)
     None => assert(false)
 ",
-    ];
-    for src in samples {
-        let err = jit_tests(src).unwrap_err();
-        assert_eq!(err, "JIT_FALLBACK", "{src}\n{err}");
-    }
+    )
+    .expect("native interp and Option match");
 }
 
 #[test]
