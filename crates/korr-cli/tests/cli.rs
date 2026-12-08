@@ -52,13 +52,14 @@ fn has_debug_artifact(dir: &Path) -> bool {
                 continue;
             }
             let debug = path.file_name().and_then(|s| s.to_str()) == Some("debug");
-            let under_target = path
+            let under_build = path
                 .parent()
+                .and_then(Path::parent)
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
-                == Some("target");
+                == Some("build");
             if debug
-                && under_target
+                && under_build
                 && fs::read_dir(&path)
                     .ok()
                     .is_some_and(|mut it| it.next().is_some())
@@ -223,6 +224,26 @@ fn standalone_run_uses_xdg_cache() {
         "cache missing Cargo.toml"
     );
     assert!(has_debug_artifact(&cache_root), "cache missing debug build");
+    let clean = korr()
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["clean", "app.kr"])
+        .output()
+        .expect("clean standalone cache");
+    assert!(
+        clean.status.success(),
+        "clean failed: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert!(
+        !contains_file(&cache_root, "Cargo.toml"),
+        "clean left generated crate behind"
+    );
+    assert!(
+        !has_debug_artifact(&cache_root),
+        "clean left build artifacts behind"
+    );
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cache);
 }
@@ -672,6 +693,16 @@ fn new_project_defaults_and_clean() {
         .output()
         .expect("clean");
     assert!(cln.status.success());
+    assert!(
+        !proj.join("target/korr-out/hello_app").exists(),
+        "clean left generated crate behind"
+    );
+    assert!(
+        fs::read_dir(proj.join("target/korr-build"))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true),
+        "clean left project build artifacts behind"
+    );
     let _ = fs::remove_dir_all(&parent);
 }
 

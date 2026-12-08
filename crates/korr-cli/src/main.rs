@@ -713,13 +713,19 @@ fn main()
 fn clean(path: &Path) -> i32 {
     let dir = parent_dir(path);
     let (crate_dir, _) = crate_layout(&dir, path);
-    if crate_dir.exists() {
-        if let Err(e) = fs::remove_dir_all(&crate_dir) {
-            eprintln!("cannot remove {}: {e}", crate_dir.display());
-            return 1;
+    let target_dir = crate_target_dir(&dir, path);
+    let mut removed = false;
+    for path in [&crate_dir, &target_dir] {
+        if path.exists() {
+            if let Err(e) = fs::remove_dir_all(path) {
+                eprintln!("cannot remove {}: {e}", path.display());
+                return 1;
+            }
+            println!("removed {}", path.display());
+            removed = true;
         }
-        println!("removed {}", crate_dir.display());
-    } else {
+    }
+    if !removed {
         println!("nothing to clean ({})", crate_dir.display());
     }
     0
@@ -1129,7 +1135,7 @@ fn test(path: &Path, only: Option<&str>) -> i32 {
     }
     let (crate_dir, _) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
-    let mut cmd = cargo_cmd("test", &manifest, &crate_dir.join("target"));
+    let mut cmd = cargo_cmd("test", &manifest, &crate_target_dir(&dir, path));
     if let Some(name) = only {
         cmd.arg(name);
     }
@@ -1520,7 +1526,8 @@ fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
     }
     let (crate_dir, name) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
-    let mut cmd = cargo_cmd("build", &manifest, &crate_dir.join("target"));
+    let target_dir = crate_target_dir(&dir, path);
+    let mut cmd = cargo_cmd("build", &manifest, &target_dir);
     if release {
         cmd.arg("--release");
     }
@@ -1528,8 +1535,7 @@ fn run(path: &Path, release: bool, run_args: &[String]) -> i32 {
     let profile = if release { "release" } else { "debug" };
     match cmd.output() {
         Ok(out) if out.status.success() => {
-            let bin = crate_dir
-                .join("target")
+            let bin = target_dir
                 .join(profile)
                 .join(format!("{name}{}", env::consts::EXE_SUFFIX));
             match Command::new(&bin).args(run_args).status() {
@@ -1566,13 +1572,13 @@ fn build(path: &Path, release: bool) -> i32 {
     }
     let (crate_dir, name) = crate_layout(&dir, path);
     let manifest = crate_dir.join("Cargo.toml");
-    let mut cmd = cargo_cmd("build", &manifest, &crate_dir.join("target"));
+    let target_dir = crate_target_dir(&dir, path);
+    let mut cmd = cargo_cmd("build", &manifest, &target_dir);
     if release {
         cmd.arg("--release");
     }
     let profile = if release { "release" } else { "debug" };
-    let bin = crate_dir
-        .join("target")
+    let bin = target_dir
         .join(profile)
         .join(format!("{name}{}", env::consts::EXE_SUFFIX));
     cargo_finish(cmd, &crate_dir, Some(bin))
@@ -1805,8 +1811,8 @@ fn parent_dir(path: &Path) -> PathBuf {
     }
 }
 
-// Manifest projects build under `target/korr-out/<name>` so Cargo shares
-// dependency artifacts; standalone `.kr` files get a hashed scratch crate in cache.
+// Manifest sources share a generated crate and isolated target directory per project.
+// Standalone `.kr` files get hashed crate and target directories in the cache.
 fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     if let Some((manifest_dir, manifest)) = load_manifest(dir) {
         let mut name = sanitize_pkg(&manifest.name);
@@ -1822,6 +1828,23 @@ fn crate_layout(dir: &Path, src: &Path) -> (PathBuf, String) {
     let key = if src.is_file() { src } else { dir };
     let pkg = hashed_package_name(&name, key);
     (cache_root().join(&pkg), pkg)
+}
+
+fn crate_target_dir(dir: &Path, src: &Path) -> PathBuf {
+    if let Some((manifest_dir, _)) = load_manifest(dir) {
+        let target_root = if Path::new("Cargo.toml").is_file() {
+            PathBuf::from("target")
+        } else {
+            manifest_dir.join("target")
+        };
+        return target_root
+            .join("korr-build")
+            .join(format!("{:08x}", path_hash(&manifest_dir, None)));
+    }
+    let key = if src.is_file() { src } else { dir };
+    cache_root()
+        .join("build")
+        .join(format!("{:08x}", path_hash(key, None)))
 }
 
 const PACKAGE_NAME_PREFIX_LEN: usize = 12;
@@ -3706,10 +3729,15 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         let dir_b = PathBuf::from(format!("a{}", "b".repeat(200)));
         let (cache_a, name_a) = crate_layout(&dir_a, &dir_a.join("main.kr"));
         let (cache_b, name_b) = crate_layout(&dir_b, &dir_b.join("main.kr"));
+        let target_a = crate_target_dir(&dir_a, &dir_a.join("main.kr"));
+        let target_b = crate_target_dir(&dir_b, &dir_b.join("main.kr"));
 
         assert_eq!(name_a.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
         assert_eq!(name_b.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
         assert_ne!(name_a, name_b);
+        assert_ne!(target_a, target_b);
+        assert!(!target_a.starts_with(&cache_a));
+        assert!(!target_b.starts_with(&cache_b));
         assert_eq!(
             cache_a.file_name().and_then(|n| n.to_str()),
             Some(name_a.as_str())
@@ -3733,8 +3761,18 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
             format!("[package]\nname = \"{}\"\n", "a".repeat(200)),
         )
         .expect("write korr.toml");
-        let (_, manifest_name) = crate_layout(&manifest_dir, &manifest_dir.join("main.kr"));
+        let (manifest_crate, manifest_name) =
+            crate_layout(&manifest_dir, &manifest_dir.join("main.kr"));
+        let manifest_target = crate_target_dir(&manifest_dir, &manifest_dir.join("main.kr"));
         assert_eq!(manifest_name.len(), MAX_GENERATED_PACKAGE_NAME_LEN);
+        assert_eq!(
+            manifest_target
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str()),
+            Some("korr-build")
+        );
+        assert!(!manifest_target.starts_with(&manifest_crate));
         let _ = fs::remove_dir_all(&manifest_dir);
     }
 }
