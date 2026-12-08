@@ -1098,22 +1098,51 @@ fn emit_check_output(
     base_dir: Option<&Path>,
     pretty: bool,
 ) -> i32 {
-    if !pretty {
-        let json = if files.is_empty() {
-            diagnostics_json(entry)
-        } else {
-            korr_compiler::diagnostics_project(entry, files)
-        };
-        println!("{json}");
-        return i32::from(json != r#"{"errors":[]}"#);
-    }
-
     let session = IdeSession::from_project(entry, files);
     let errors = session.errors();
+    if !pretty {
+        let json = diagnostics_json_output(&errors, entry_display, base_dir);
+        println!("{json}");
+        return i32::from(!errors.is_empty());
+    }
+
     let color = use_ansi_color(io::stdout().is_terminal());
     let rendered = render_pretty_diagnostics(&errors, entry, files, entry_display, base_dir, color);
     print!("{rendered}");
     i32::from(!errors.is_empty())
+}
+
+fn diagnostics_json_output(
+    errors: &[korr_compiler::IdeError],
+    entry_display: &str,
+    base_dir: Option<&Path>,
+) -> String {
+    let mut out = String::from("{\"errors\":[");
+    for (index, error) in errors.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let file = resolve_diag_file_label(&error.file, entry_display, base_dir);
+        out.push_str("{\"code\":\"");
+        out.push_str(&escape_json(&error.code));
+        out.push_str("\",\"file\":\"");
+        out.push_str(&escape_json(&file));
+        out.push_str("\",\"line\":");
+        out.push_str(&error.line.to_string());
+        out.push_str(",\"col\":");
+        out.push_str(&error.col.to_string());
+        out.push_str(",\"message\":\"");
+        out.push_str(&escape_json(&error.message));
+        out.push('"');
+        if let Some(fix) = &error.fix {
+            out.push_str(",\"fix\":\"");
+            out.push_str(&escape_json(fix));
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 fn render_pretty_diagnostics(

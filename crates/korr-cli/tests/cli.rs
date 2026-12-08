@@ -7,8 +7,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+type FixCase = (&'static str, &'static str, fn(&str, &str) -> String);
+
 fn korr() -> Command {
     Command::new(env!("CARGO_BIN_EXE_korr"))
+}
+
+fn check_json(path: &Path) -> (std::process::ExitStatus, String) {
+    let output = korr()
+        .args(["check", "--json"])
+        .arg(path)
+        .output()
+        .expect("run korr check --json");
+    (
+        output.status,
+        String::from_utf8(output.stdout).expect("JSON stdout utf8"),
+    )
+}
+
+fn json_string_field(json: &str, name: &str) -> String {
+    let key = format!("\"{name}\":\"");
+    let value = json
+        .split_once(&key)
+        .unwrap_or_else(|| panic!("missing {name} field in {json}"))
+        .1;
+    value
+        .split_once('"')
+        .unwrap_or_else(|| panic!("unterminated {name} field in {json}"))
+        .0
+        .to_string()
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -1031,6 +1058,92 @@ fn check_pretty_and_json_flags() {
     let json_text = String::from_utf8(json_err.stdout).expect("utf8");
     assert!(json_text.starts_with(r#"{"errors":[{"#), "{json_text}");
     assert!(json_text.contains(r#""code":"E_PARSE""#), "{json_text}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
+    let dir = scratch("check-json-fixes");
+    let file = dir.join("main.kr");
+    let cases: [FixCase; 5] = [
+        ("fn main()\n  prnt(1)\n", "print", |src: &str, fix: &str| {
+            src.replace("prnt", fix)
+        }),
+        (
+            "fn bad() -> int\n  1\n",
+            "omit ->",
+            |src: &str, _fix: &str| src.replace(" ->", ""),
+        ),
+        (
+            "fn f(x r int) int\n  x\nfn main()\n  let x = 1\n  print(f(&x))\n",
+            "remove &",
+            |src: &str, _fix: &str| src.replace("(&x)", "(x)"),
+        ),
+        (
+            "fn main()\n  let x = 1\n  x = 2\n",
+            "mut",
+            |src: &str, fix: &str| src.replace("let x", &format!("let {fix} x")),
+        ),
+        (
+            "fn consume(s own String) int\n  s.len()\nfn caller(s r String) int\n  consume(s)\n",
+            "r",
+            |src: &str, fix: &str| src.replace("s own String", &format!("s {fix} String")),
+        ),
+    ];
+
+    for (index, (source, expected_fix, apply_fix)) in cases.into_iter().enumerate() {
+        fs::write(&file, source).expect("write diagnostic source");
+        let (status, json) = check_json(&file);
+        assert!(
+            !status.success(),
+            "expected diagnostic for case {index}: {json}"
+        );
+        assert!(
+            json.contains(&format!(r#""file":"{}""#, file.display())),
+            "missing source file in case {index}: {json}"
+        );
+        if index == 0 {
+            assert!(json.contains(r#""line":2,"col":3"#), "{json}");
+        }
+        let fix = json_string_field(&json, "fix");
+        assert_eq!(fix, expected_fix, "case {index}: {json}");
+
+        let fixed_source = apply_fix(source, &fix);
+        fs::write(&file, fixed_source).expect("write fixed source");
+        let (fixed_status, fixed_json) = check_json(&file);
+        assert!(
+            fixed_status.success(),
+            "suggested fix failed in case {index}: {fixed_json}"
+        );
+        assert_eq!(fixed_json.trim(), r#"{"errors":[]}"#);
+    }
+
+    fs::write(&file, "fn bad(a r int) int\n  a + true\n").expect("write type error source");
+    let (type_status, type_json) = check_json(&file);
+    assert!(!type_status.success(), "{type_json}");
+    assert!(
+        type_json.contains(&format!(r#""file":"{}""#, file.display())),
+        "{type_json}"
+    );
+    assert!(
+        type_json.contains(r#""code":"E_TYPE","file":"#)
+            && type_json.contains(r#""line":2,"col":7"#),
+        "incorrect type diagnostic location: {type_json}"
+    );
+
+    fs::write(
+        dir.join("main.kr"),
+        "mod helper\nfn main()\n  helper::bad()\n",
+    )
+    .expect("write project entry");
+    fs::write(dir.join("helper.kr"), "pub fn bad() int\n  true\n").expect("write project module");
+    let (project_status, project_json) = check_json(&dir);
+    assert!(!project_status.success(), "{project_json}");
+    assert!(
+        project_json.contains(&format!(r#""file":"{}""#, dir.join("helper.kr").display())),
+        "module diagnostic has incorrect file: {project_json}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -3,7 +3,7 @@
 - **Branch:** `master`
 - **Prior committed checkpoint:** `4da4534`
 - **Language status:** v0.4 hardening in progress; not yet frozen.
-- **Current work:** Workstream 5: Agent-Grade Diagnostics.
+- **Current work:** Workstream 5 diagnostic audit; file attribution and common fixes are green.
 
 ## Milestones
 - [x] Baseline audit + `PLAN.md` & `STATE.md` created (`d03a520`)
@@ -11,7 +11,7 @@
 - [x] Workstream 2: Spec, Grammar & Formatter Alignment (`fmt_alignment.rs` + `verify.sh` gate, `4da4534`)
 - [x] Workstream 3: Tier 1 vs. Tier 2 parity (JIT vector bounds fix + compiler and CLI parity suites)
 - [x] Workstream 4: Soundness, Ownership, Zero `E_RUST` Leaks & Fuzzing
-- [ ] Workstream 5: Agent-Grade Diagnostics (`korr check --json` + 1-step `fix` suite)
+- [ ] Workstream 5: Agent-Grade Diagnostics (`korr check --json` + 1-step `fix` suite; audit remains)
 - [ ] Final DoD Gate & Freeze Verification
 
 ## Workstream 3 Results
@@ -26,6 +26,12 @@
 - `fuzz_stress.rs` now sends all malformed and deeply nested generated inputs through formatter idempotent invocation under panic capture.
 - Workstream 4 focused tests pass.
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Verify reports Tier 1 e2e at 5 ms.
+
+## Workstream 5 Progress
+- CLI JSON diagnostics now include the resolved file path while retaining line, column, message, and optional fix fields.
+- Regression coverage exercises entry/module file attribution, an `E_TYPE` location, and one-step fixes for typo, `mut`, `own`/`r`, Rust `->`, and `&` call syntax.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Verify reports Tier 1 e2e at 7 ms.
+- Full diagnostic audit remains; v0.4 remains unfrozen.
 
 ## Intentional `JIT_FALLBACK` Boundaries
 - Trait declarations/implementations, trait calls, dynamic trait boxes, trait-bounded generics, error-union lifting/wrapping, and generic signatures containing error unions.
