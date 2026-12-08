@@ -3,14 +3,14 @@
 - **Branch:** `master`
 - **Prior committed checkpoint:** `4da4534`
 - **Language status:** v0.4 hardening in progress; not yet frozen.
-- **Current work:** Workstream 4 next.
+- **Current work:** Workstream 5: Agent-Grade Diagnostics.
 
 ## Milestones
 - [x] Baseline audit + `PLAN.md` & `STATE.md` created (`d03a520`)
 - [x] Workstream 1: Compiler Modularization (`check/` split `67efdf8`; `emit/` split `54cd053`)
 - [x] Workstream 2: Spec, Grammar & Formatter Alignment (`fmt_alignment.rs` + `verify.sh` gate, `4da4534`)
 - [x] Workstream 3: Tier 1 vs. Tier 2 parity (JIT vector bounds fix + compiler and CLI parity suites)
-- [ ] Workstream 4: Soundness, Ownership, Zero `E_RUST` Leaks & Fuzzing
+- [x] Workstream 4: Soundness, Ownership, Zero `E_RUST` Leaks & Fuzzing
 - [ ] Workstream 5: Agent-Grade Diagnostics (`korr check --json` + 1-step `fix` suite)
 - [ ] Final DoD Gate & Freeze Verification
 
@@ -19,6 +19,13 @@
 - `crates/korr-cli/tests/parity.rs` executes identical source through `korr test` and `korr build --release`, comparing successful stdout/exit status and trap status/diagnostic class for division by zero and vector bounds.
 - JIT vector index reads and writes now explicitly check length; out-of-bounds accesses set the runtime-trap state.
 - `korr test` returns exit code 101 for JIT runtime bounds traps, matching native panic exit status. Regular assertion failures retain their prior test-failure status.
+
+## Workstream 4 Results
+- `soundness_hardening.rs` compiles emitted Rust and executes focused partial-move, move-closure, `defer`/`?`, generic-struct/enum, trait-bound, error-union, `??`, and `|>` cases.
+- Generic struct literal/update inference and generic enum payload inference now retain concrete type arguments; this fixes false trait-bound diagnostics and generated type mismatches.
+- `fuzz_stress.rs` now sends all malformed and deeply nested generated inputs through formatter idempotent invocation under panic capture.
+- Workstream 4 focused tests pass.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Verify reports Tier 1 e2e at 5 ms.
 
 ## Intentional `JIT_FALLBACK` Boundaries
 - Trait declarations/implementations, trait calls, dynamic trait boxes, trait-bounded generics, error-union lifting/wrapping, and generic signatures containing error unions.

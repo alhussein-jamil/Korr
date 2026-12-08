@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use korr_compiler::{diagnostics_json, diagnostics_project, emit_rust, emit_units, jit_tests};
+use korr_compiler::{
+    diagnostics_json, diagnostics_project, emit_rust, emit_units, format_source, jit_tests,
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -449,6 +451,8 @@ fn fuzz_parser_checker_emitter_never_panics() {
             let _ = diagnostics_json(src);
             let _ = emit_rust(src);
             let _ = jit_tests(src);
+            let formatted = format_source(src);
+            let _ = format_source(&formatted);
         }));
         assert!(
             res.is_ok(),

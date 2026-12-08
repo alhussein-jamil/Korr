@@ -50,6 +50,8 @@ Harden and freeze Korr (`.kr`) v0.4 for soundness, Tier 1/Tier 2 semantic parity
   - Zero `E_RUST` leaks: programs passing `korr check` MUST compile cleanly in Tier 2 (`cargo build --release`) without triggering `E_RUST`. Fix every leak found.
 - Expand `crates/korr-compiler/tests/fuzz_stress.rs` to fuzz parser + checker + formatter on malformed/deeply nested inputs with zero panics.
 
+**Progress:** Added parser/checker/formatter panic fuzz coverage and native compile/run regressions for partial moves, move closures, `defer` across `?`, and a combined generic struct/enum + trait-bound + error-union + coalesce + pipe pipeline. These tests exposed and fixed generic type inference being discarded for struct literals/updates and enum variant constructors.
+
 ### Workstream 5: Agent-Grade Diagnostics (`korr check --json`)
 - Audit all diagnostic codes (`E_PARSE`, `E_TYPE`, `E_MODE`, `E_UNDEF`, `E_RUST`) for exact 1-based `line`, `col`, `file`, concise `message`, and unambiguous `fix` hints.
 - Add automated test suite verifying that programmatically applying the suggested `fix` on common mistakes (typos, missing `mut`, wrong `r`/`w` mode, Rust-isms like `->` or `&x` at call sites, `let x: T = ...`, `def`/`var`/`function`) resolves the error in 1 step.

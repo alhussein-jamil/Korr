@@ -210,7 +210,7 @@ impl Ck<'_> {
                 }
             }
             ExprKind::Struct { path, fields, base } => {
-                self.check_struct(path, fields, base.as_deref(), e.span)
+                self.check_struct(path, fields, base.as_deref(), expected, e.span)
             }
             ExprKind::Match { expr, arms } => self.check_match(expr, arms, expected),
             ExprKind::If(s) => self.check_stmt(s, expected.unwrap_or(&Ty::Unit)),
@@ -726,7 +726,7 @@ impl Ck<'_> {
                     Some(Found::Enum(id)) => {
                         let epath = self.index.enums[id].path.clone();
                         let vname = seg_names.last().unwrap();
-                        if let Some(ty) = self.ctor_on_path(&epath, vname, args, span) {
+                        if let Some(ty) = self.ctor_on_path(&epath, vname, args, expected, span) {
                             self.reject_named_args(arg_names, span);
                             self.exprs.insert(callee.id, ty.clone());
                             return ty;
@@ -1496,6 +1496,7 @@ impl Ck<'_> {
         path: &Path,
         fields: &[(String, Expr)],
         base: Option<&Expr>,
+        expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
         let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
@@ -1519,26 +1520,40 @@ impl Ck<'_> {
                 return Ty::Unit;
             }
         };
-        let info = &self.index.structs[id];
-        let ty = Ty::Named {
-            path: info.path.clone(),
-            args: vec![],
-        };
+        let info = self.index.structs[id].clone();
+        let mut subst = HashMap::new();
+        if let Some(Ty::Named {
+            path: expected_path,
+            args,
+        }) = expected
+        {
+            if (expected_path == &info.path || expected_path.last() == info.path.last())
+                && args.len() == info.generics.len()
+            {
+                for (name, ty) in info.generics.iter().zip(args) {
+                    if *ty != Ty::Infer {
+                        subst.insert(name.clone(), ty.clone());
+                    }
+                }
+            }
+        }
         for (fname, fexpr) in fields {
             if !info.fields.iter().any(|(n, _)| n == fname) {
                 self.check_expr(fexpr, None, Need::Own);
                 self.err(
                     fexpr.span,
                     "E_TYPE",
-                    format!("{} has no field {fname}", ty.korr()),
+                    format!("{} has no field {fname}", info.path.last().unwrap()),
                 );
             }
         }
         for (fname, fty) in &info.fields {
             match fields.iter().find(|(n, _)| n == fname) {
                 Some((_, e)) => {
-                    let got = self.check_expr(e, Some(fty), Need::Own);
-                    self.unify(fty, &got, e.span, "field");
+                    let want = apply(fty, &subst);
+                    let got = self.check_expr(e, Some(&want), Need::Own);
+                    bind_subst(fty, &got, &mut subst);
+                    self.unify(&apply(fty, &subst), &got, e.span, "field");
                 }
                 None if base.is_none() => {
                     self.err(span, "E_TYPE", format!("missing field {fname}"))
@@ -1546,19 +1561,54 @@ impl Ck<'_> {
                 None => {}
             }
         }
-        if let Some(base_expr) = base {
+        let clone_base = if let Some(base_expr) = base {
+            let expected_base_ty = Ty::Named {
+                path: info.path.clone(),
+                args: info
+                    .generics
+                    .iter()
+                    .map(|name| subst.get(name).cloned().unwrap_or(Ty::Infer))
+                    .collect(),
+            };
             let borrowed = self.expr_is_borrowed_place(base_expr);
             let got = self.check_expr(
                 base_expr,
-                Some(&ty),
+                Some(&expected_base_ty),
                 if borrowed { Need::R } else { Need::Own },
             );
-            self.unify(&ty, &got, base_expr.span, "struct update");
-            if (borrowed || matches!(base_expr.kind, ExprKind::Index { .. }))
-                && !self.index.is_copy(&ty)
-            {
-                self.mark_clone_ty(&ty);
+            self.unify(&expected_base_ty, &got, base_expr.span, "struct update");
+            if let Ty::Named { args, .. } = &got {
+                for (name, arg) in info.generics.iter().zip(args) {
+                    bind_subst(&Ty::Param(name.clone()), arg, &mut subst);
+                }
             }
+            borrowed || matches!(base_expr.kind, ExprKind::Index { .. })
+        } else {
+            false
+        };
+        let args: Vec<Ty> = info
+            .generics
+            .iter()
+            .map(|name| subst.get(name).cloned().unwrap_or(Ty::Infer))
+            .collect();
+        for (name, ty) in info.generics.iter().zip(&args) {
+            if *ty == Ty::Infer {
+                self.err(
+                    span,
+                    "E_TYPE",
+                    format!(
+                        "cannot infer type parameter {name} for {}",
+                        info.path.last().unwrap()
+                    ),
+                );
+            }
+        }
+        let ty = Ty::Named {
+            path: info.path.clone(),
+            args,
+        };
+        if clone_base && !self.index.is_copy(&ty) {
+            self.mark_clone_ty(&ty);
         }
         ty
     }

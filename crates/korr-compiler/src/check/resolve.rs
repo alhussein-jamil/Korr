@@ -7,7 +7,7 @@ use crate::diag::Diag;
 
 use super::facts::{F_ENUM, F_STRUCT, F_VARIANT};
 use super::index::{ConstRef, EnumInfo, FuncInfo, Index, ModScope};
-use super::ty::{apply, subst_map, union_lift, Ty};
+use super::ty::{apply, bind_subst, subst_map, union_lift, Ty};
 use super::{Ck, Local, Need};
 
 // ============================================================================
@@ -756,10 +756,27 @@ impl Ck<'_> {
         path: &[String],
         name: &str,
         args: &[Expr],
+        expected: Option<&Ty>,
         span: Span,
     ) -> Option<Ty> {
         let en = self.index.enums.iter().find(|e| e.path == path)?.clone();
         let var = en.variants.iter().find(|v| v.0 == name)?;
+        let mut subst = HashMap::new();
+        if let Some(Ty::Named {
+            path: expected_path,
+            args: expected_args,
+        }) = expected
+        {
+            if (expected_path == path || expected_path.last() == path.last())
+                && expected_args.len() == en.generics.len()
+            {
+                for (generic, ty) in en.generics.iter().zip(expected_args) {
+                    if *ty != Ty::Infer {
+                        subst.insert(generic.clone(), ty.clone());
+                    }
+                }
+            }
+        }
         if var.1.len() != args.len() {
             self.err(
                 span,
@@ -767,13 +784,32 @@ impl Ck<'_> {
                 format!("{name} takes {} arguments", var.1.len()),
             );
         }
-        for (ft, a) in var.1.iter().zip(args.iter()) {
-            let got = self.check_expr(a, Some(ft), Need::Own);
-            self.unify(ft, &got, a.span, name);
+        for (field_ty, arg) in var.1.iter().zip(args.iter()) {
+            let want = apply(field_ty, &subst);
+            let got = self.check_expr(arg, Some(&want), Need::Own);
+            bind_subst(field_ty, &got, &mut subst);
+            self.unify(&apply(field_ty, &subst), &got, arg.span, name);
+        }
+        let type_args: Vec<Ty> = en
+            .generics
+            .iter()
+            .map(|generic| subst.get(generic).cloned().unwrap_or(Ty::Infer))
+            .collect();
+        for (generic, ty) in en.generics.iter().zip(&type_args) {
+            if *ty == Ty::Infer {
+                self.err(
+                    span,
+                    "E_TYPE",
+                    format!(
+                        "cannot infer type parameter {generic} for {}",
+                        en.path.last().unwrap()
+                    ),
+                );
+            }
         }
         Some(Ty::Named {
             path: path.to_vec(),
-            args: vec![],
+            args: type_args,
         })
     }
 
