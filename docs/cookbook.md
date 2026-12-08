@@ -238,7 +238,7 @@ fn main()
 
 ## 7. Parallel Compute & `[float; 4]` SIMD Vector Math
 
-Combines `@parallel` range loops, `par_map`, `cpu_count()`, and `[float; 4]` elementwise vector arithmetic (`+`, `-`, `*`, `/`, scalar `*`) for multi-core numeric workloads. See [`examples/matmul/main.kr`](../examples/matmul/main.kr) for a 183-line multi-threaded blocked matrix multiply hitting 43.8 GFLOP/s.
+Combines `@parallel` range loops, `par_map`, `cpu_count()`, and `[float; 4]` elementwise vector arithmetic (`+`, `-`, `*`, `/`, scalar `*`) for multi-core numeric workloads. See [`examples/matmul/main.kr`](../examples/matmul/main.kr) for a 134-line generic rectangular multi-threaded matrix multiply hitting ~30 GFLOP/s with zero manual unrolling.
 
 ```korr
 fn dot4(a r [float; 4], b r [float; 4]) float

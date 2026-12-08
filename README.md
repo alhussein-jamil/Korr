@@ -281,7 +281,7 @@ fn main() int!Error
   Ok(0)
 ```
 
-- **Pure-Korr parallel SIMD matmul ([`examples/matmul/main.kr`](examples/matmul/main.kr)):** 183 lines of pure Korr using cache-blocked `[float; 4]` SIMD tiles and `par_map` across `cpu_count()` threads reaches **43.8 GFLOP/s** (`korr build --release --native --strip`).
+- **Pure-Korr parallel SIMD matmul ([`examples/matmul/main.kr`](examples/matmul/main.kr)):** 134 lines of generic rectangular `(m × k) * (k × n)` pure Korr using `[float; 4]` elementwise ops and `par_map` across `cpu_count()` threads (zero manual unrolling) reaches **~30 GFLOP/s** (`korr build --release --native --strip`).
 - **43-line HTTP JSON API ([`examples/http_api/main.kr`](examples/http_api/main.kr)):** `http_serve` + `HttpRequest` + `HttpResponse::json` + `AtomicInt` + `flag_str`/`flag_int`/`flag_bool` + `log_info`/`log_warn` in 43 lines.
 
 ## Two-Tier Compiler Architecture

@@ -472,7 +472,7 @@
           <span>Native <code>Option</code>/<code>Result</code>, <code>Vec</code> <code>for-in</code>, interpolation &amp; <code>--watch</code>.</span>
         </div>
         <div class="metric">
-          <strong>43.8 GFLOP/s SIMD</strong>
+          <strong>~30 GFLOP/s SIMD</strong>
           <span><code>[T; N]</code> vector ops + <code>@parallel</code> / <code>par_map</code> in pure Korr (<code>--native --strip</code>).</span>
         </div>
         <div class="metric">
@@ -720,7 +720,7 @@
   Ok(<span class="num">0</span>)</code></pre>
             <div class="tour-notes">
               <h3>Pipes, SIMD &amp; Web Services</h3>
-              <p>High-level ergonomics paired with 43.8 GFLOP/s multi-core SIMD throughput.</p>
+              <p>High-level ergonomics paired with ~30 GFLOP/s generic multi-core SIMD throughput.</p>
               <ul>
                 <li><code>|&gt;</code> pipes values, <code>[e for x in xs if c]</code> builds <code>Vec</code>, <code>S{f: v, ..base}</code> updates structs.</li>
                 <li><code>[T; N]</code> supports elementwise <code>+ - * /</code> and scalar <code>*</code>; <code>@parallel</code> &amp; <code>par_map</code> scale across <code>cpu_count()</code>.</li>

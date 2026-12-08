@@ -1,12 +1,8 @@
-// High-performance multi-threaded, cache-blocked, SIMD-vectorized matrix multiplication (f64).
-// - Packs B into `[float; 4]` lanes and streams `ikj` tiles using elementwise `[float; 4]` ops.
-// - Splits output row slabs across cores with `par_map` and `cpu_count()` (zero matrix clones).
+// Generic rectangular multi-threaded, cache-blocked, SIMD matrix multiplication (f64).
+// Works for any (m x k) * (k x n) dimensions and any tile size; zero manual unrolling.
 
-const TILE int = 64
-const TILE4 int = 16
-
-fn make_matrix(n r int, seed r int) Vec<float>
-  let total = n * n
+fn make_matrix(rows r int, cols r int, seed r int) Vec<float>
+  let total = rows * cols
   let mut m = [0.0; total]
   let mut x = seed
   for i in 0..total
@@ -14,109 +10,76 @@ fn make_matrix(n r int, seed r int) Vec<float>
     m[i] = ((bit_and(x, 1023) as float) / 512.0) - 1.0
   m
 
-fn pack_b4(b r Vec<float>, n r int) Vec<[float; 4]>
+fn pack_lanes(b r Vec<float>, k_dim r int, n r int) Vec<[float; 4]>
   let n4 = (n + 3) / 4
-  let mut out Vec<[float; 4]> = [[0.0, 0.0, 0.0, 0.0]; n * n4]
-  for k in 0..n
-    let row = k * n
-    let o4 = k * n4
-    let mut j4 = 0
-    while j4 * 4 + 3 < n
+  let mut out Vec<[float; 4]> = [[0.0, 0.0, 0.0, 0.0]; k_dim * n4]
+  for k in 0..k_dim
+    let (row, o4) = (k * n, k * n4)
+    for j4 in 0..n4
       let j = j4 * 4
-      out[o4 + j4] = [b[row + j], b[row + j + 1], b[row + j + 2], b[row + j + 3]]
-      j4 += 1
-    let j = j4 * 4
-    if j < n
-      let mut tail [float; 4] = [0.0, 0.0, 0.0, 0.0]
-      for d in 0..(n - j)
-        tail[d] = b[row + j + d]
-      out[o4 + j4] = tail
+      let mut lane [float; 4] = [0.0, 0.0, 0.0, 0.0]
+      for d in 0..(n - j).min(4)
+        lane[d] = b[row + j + d]
+      out[o4 + j4] = lane
   out
 
-fn matmul_naive(a r Vec<float>, b r Vec<float>, n r int) Vec<float>
-  let mut c = [0.0; n * n]
-  for i in 0..n
+fn matmul_naive(a r Vec<float>, b r Vec<float>, m r int, k_dim r int, n r int) Vec<float>
+  let mut c = [0.0; m * n]
+  for i in 0..m
     let row = i * n
-    for k in 0..n
-      let aik = a[row + k]
-      let brow = k * n
+    for k in 0..k_dim
+      let (aik, brow) = (a[i * k_dim + k], k * n)
       for j in 0..n
         c[row + j] += aik * b[brow + j]
   c
 
-fn matmul_slab(a r Vec<float>, b4 r Vec<[float; 4]>, n r int, r0 r int, r1 r int) Vec<float>
-  let rows = r1 - r0
-  let n4 = (n + 3) / 4
+fn matmul_slab(a r Vec<float>, b4 r Vec<[float; 4]>, k_dim r int, n r int, r0 r int, r1 r int, tile r int = 64) Vec<float>
+  let t = tile.max(4)
+  let t4 = (t / 4).max(1)
+  let (rows, n4) = (r1 - r0, (n + 3) / 4)
   let mut c4 Vec<[float; 4]> = [[0.0, 0.0, 0.0, 0.0]; rows * n4]
   let mut ii = r0
   while ii < r1
-    let i_end = (ii + TILE).min(r1)
+    let i_end = (ii + t).min(r1)
     let mut kk = 0
-    while kk < n
-      let k_end = (kk + TILE).min(n)
+    while kk < k_dim
+      let k_end = (kk + t).min(k_dim)
       let mut jj4 = 0
       while jj4 < n4
-        let j4_end = (jj4 + TILE4).min(n4)
-        let mut i = ii
-        while i + 3 < i_end
-          let (ia0, ia1, ia2, ia3) = (i * n, (i + 1) * n, (i + 2) * n, (i + 3) * n)
-          let (o0, o1, o2, o3) = ((i - r0) * n4, (i + 1 - r0) * n4, (i + 2 - r0) * n4, (i + 3 - r0) * n4)
+        let j4_end = (jj4 + t4).min(n4)
+        for i in ii..i_end
+          let (ia, o) = (i * k_dim, (i - r0) * n4)
           for k in kk..k_end
-            let (a0, a1, a2, a3) = (a[ia0 + k], a[ia1 + k], a[ia2 + k], a[ia3 + k])
-            let bk = k * n4
-            for j4 in jj4..j4_end
-              let bv = b4[bk + j4]
-              c4[o0 + j4] += a0 * bv
-              c4[o1 + j4] += a1 * bv
-              c4[o2 + j4] += a2 * bv
-              c4[o3 + j4] += a3 * bv
-          i += 4
-        while i < i_end
-          let ia = i * n
-          let o = (i - r0) * n4
-          for k in kk..k_end
-            let ak = a[ia + k]
-            let bk = k * n4
+            let (ak, bk) = (a[ia + k], k * n4)
             for j4 in jj4..j4_end
               c4[o + j4] += ak * b4[bk + j4]
-          i += 1
-        jj4 += TILE4
-      kk += TILE
-    ii += TILE
+        jj4 += t4
+      kk += t
+    ii += t
   let mut out = [0.0; rows * n]
   for i in 0..rows
     let (cr, orow) = (i * n4, i * n)
-    let mut j4 = 0
-    while j4 * 4 + 3 < n
+    for j4 in 0..n4
       let (v, j) = (c4[cr + j4], j4 * 4)
-      out[orow + j] = v[0]
-      out[orow + j + 1] = v[1]
-      out[orow + j + 2] = v[2]
-      out[orow + j + 3] = v[3]
-      j4 += 1
-    let j = j4 * 4
-    if j < n
-      let v = c4[cr + j4]
-      for d in 0..(n - j)
+      for d in 0..(n - j).min(4)
         out[orow + j + d] = v[d]
   out
 
-fn matmul_blocked(a r Vec<float>, b r Vec<float>, n r int) Vec<float>
-  let b4 = pack_b4(b, n)
-  matmul_slab(a, b4, n, 0, n)
-
-fn matmul_parallel(a r Vec<float>, b r Vec<float>, n r int, threads r int) Vec<float>
-  let workers = threads.clamp(1, n.max(1))
-  let b4 = pack_b4(b, n)
+fn matmul(a r Vec<float>, b r Vec<float>, m r int, k_dim r int, n r int, threads r int = 0, tile r int = 64) Vec<float>
+  let mut target = cpu_count()
+  if threads > 0
+    target = threads
+  let workers = target.clamp(1, m.max(1))
+  let b4 = pack_lanes(b, k_dim, n)
   if workers == 1
-    return matmul_slab(a, b4, n, 0, n)
-  let chunk = (n + workers - 1) / workers
+    return matmul_slab(a, b4, k_dim, n, 0, m, tile)
+  let chunk = (m + workers - 1) / workers
   let mut starts Vec<int> = []
   let mut r0 = 0
-  while r0 < n
+  while r0 < m
     starts.push(r0)
     r0 += chunk
-  let slabs = par_map(starts, |s| matmul_slab(a, b4, n, s, (s + chunk).min(n)))
+  let slabs = par_map(starts, |s| matmul_slab(a, b4, k_dim, n, s, (s + chunk).min(m), tile))
   let mut out Vec<float> = []
   for s in slabs
     out.extend(s)
@@ -131,44 +94,39 @@ fn max_abs_diff(a r Vec<float>, b r Vec<float>) float
   best
 
 @test
-fn matmul_matches_naive_non_tile_multiple()
-  let n = 67
-  let a = make_matrix(n, 7)
-  let b = make_matrix(n, 13)
-  let expected = matmul_naive(a, b, n)
-  let blocked = matmul_blocked(a, b, n)
-  let parallel = matmul_parallel(a, b, n, 4)
-  assert(max_abs_diff(expected, blocked) < 0.000000001)
+fn matmul_matches_naive_rectangular_and_custom_tile()
+  let (m, k, n) = (47, 53, 61)
+  let a = make_matrix(m, k, 7)
+  let b = make_matrix(k, n, 13)
+  let expected = matmul_naive(a, b, m, k, n)
+  let single = matmul(a, b, m, k, n, 1, 16)
+  let parallel = matmul(a, b, m, k, n, 4, 24)
+  assert(max_abs_diff(expected, single) < 0.000000001)
   assert(max_abs_diff(expected, parallel) < 0.000000001)
 
 @test
 fn matmul_identity()
   let n = 16
-  let a = make_matrix(n, 42)
+  let a = make_matrix(n, n, 42)
   let mut id = [0.0; n * n]
   for i in 0..n
     id[i * n + i] = 1.0
-  let c = matmul_parallel(a, id, n, 4)
+  let c = matmul(a, id, n, n, n, 4)
   assert(max_abs_diff(a, c) < 0.000000001)
 
-fn arg_int(argv r Vec<String>, idx r int, def r int) int
-  if argv.len() > idx
-    return argv[idx].parse_int() ?? def
-  def
-
 fn main()
-  let argv = args()
-  let n = arg_int(argv, 0, 512)
-  let threads = arg_int(argv, 1, cpu_count())
-  let a = make_matrix(n, 1)
-  let b = make_matrix(n, 2)
+  let n = flag_int("n", 512)
+  let threads = flag_int("threads", cpu_count())
+  let tile = flag_int("tile", 64)
+  let a = make_matrix(n, n, 1)
+  let b = make_matrix(n, n, 2)
 
   let t0 = time_ms()
-  let c1 = matmul_blocked(a, b, n)
+  let c1 = matmul(a, b, n, n, n, 1, tile)
   let ms1 = (time_ms() - t0).max(1)
 
   let t1 = time_ms()
-  let c2 = matmul_parallel(a, b, n, threads)
+  let c2 = matmul(a, b, n, n, n, threads, tile)
   let ms2 = (time_ms() - t1).max(1)
 
   let diff = max_abs_diff(c1, c2)
@@ -178,6 +136,6 @@ fn main()
   let flops = 2.0 * nf * nf * nf
   let gflops1 = flops / ((ms1 as float) * 1000000.0)
   let gflops2 = flops / ((ms2 as float) * 1000000.0)
-  println("matmul {n}x{n} (f64, tile={TILE}, diff={diff})")
-  println("  blocked  (1 thread) : {ms1} ms  ({gflops1} GFLOP/s)")
-  println("  parallel ({threads} threads): {ms2} ms  ({gflops2} GFLOP/s)")
+  println("matmul {n}x{n} (f64, tile={tile}, diff={diff})")
+  println("  1 thread  : {ms1} ms  ({gflops1} GFLOP/s)")
+  println("  {threads} threads: {ms2} ms  ({gflops2} GFLOP/s)")
