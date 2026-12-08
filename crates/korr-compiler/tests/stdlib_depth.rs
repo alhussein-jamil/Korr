@@ -120,7 +120,7 @@ fn main() int!Error
   let base = path_join(temp_dir(), "korr_depth_fs_test")
   if exists(base)
     let _ = remove_dir_all(base)?
-  let sub = path_join(base, "nested/deep")
+  let sub = path_join(path_join(base, "nested"), "deep")
   let _ = mkdir(sub)?
 
   let f1 = path_join(base, "alpha.txt")
