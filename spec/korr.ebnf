@@ -50,6 +50,7 @@
    len, keys, values, get_or_insert), HashSet (insert, remove, contains, len, is_empty, iter),
    Option (unwrap_or, is_some, is_none, ok_or), T!E/Result (unwrap_or, map_err, is_ok, is_err),
    Json (get, at, as_str, as_int, as_float, as_bool, is_null, len, set, push),
+   Handle (join), [T; N] (len, as_ptr, as_mut_ptr),
    Sender (send), Receiver (recv, try_recv, recv_timeout), TcpListener (accept, local_addr),
    TcpStream (write, read_line, read_all, peer_addr, set_read_timeout, set_write_timeout),
    UdpSocket (local_addr, send_to, recv_from), HttpResponse (ok, json, with_status, status, body, header),
@@ -63,8 +64,8 @@
 *)
 
 program       = { item } ;
-item          = [ "@test" ] , [ "pub" ] , fn_item
-              | [ "@repr" , "(" , "C" , ")" ] , [ "pub" ] , struct_item
+item          = ( [ "@test" ] , [ "pub" ] | "pub" , "@test" ) , fn_item
+              | ( [ "@repr" , "(" , "C" , ")" ] , [ "pub" ] | "pub" , "@repr" , "(" , "C" , ")" ) , struct_item
               | [ "pub" ] , enum_item
               | [ "pub" ] , trait_item
               | [ "pub" ] , const_item
@@ -80,26 +81,27 @@ static_item   = "static" , ident , [ type ] , "=" , expr ;
 fn_sig        = "fn" , ident , [ type_params ] , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
 fn_item       = fn_sig , block ;
 param         = "self" , mode
-              | ident , mode , type , [ "=" , expr ] ;
+              | ident , ( mode , type | [ mode ] , fn_type ) , [ "=" , expr ] ;
 mode          = "r" | "w" | "own" ;
 
-struct_item   = "struct" , ident , [ type_params ] , INDENT , field , { field } , DEDENT ;
+struct_item   = "struct" , ident , [ generic_params ] , INDENT , field , { field } , DEDENT ;
 field         = ident , type ;
 
-enum_item     = "enum" , ident , [ type_params ] , INDENT , variant , { variant } , DEDENT ;
+enum_item     = "enum" , ident , [ generic_params ] , INDENT , variant , { variant } , DEDENT ;
 variant       = ident , [ "(" , [ type , { "," , type } , [ "," ] ] , ")" ] ;
 
 trait_item    = "trait" , ident , INDENT , fn_sig , { fn_sig } , DEDENT ;
 
 impl_item     = "impl" , [ ident , "for" ] , type , INDENT , [ "pub" ] , fn_item , { [ "pub" ] , fn_item } , DEDENT ;
 
-extern_item   = "extern" , string , INDENT , extern_fn , { extern_fn } , DEDENT ;
-extern_fn     = "fn" , ident , { "::" , ident } , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
+extern_item   = "extern" , string , [ string ] , INDENT , extern_fn , { extern_fn } , DEDENT ;
+extern_fn     = "fn" , ident , { "::" , ident } , [ type_params ] , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
 
 mod_item      = "mod" , ident , ( INDENT , item , { item } , DEDENT | (* file name.kr *) ) ;
 use_item      = "use" , path ;
 
-type_params   = "<" , type_param , { "," , type_param } , ">" ;
+generic_params = "<" , [ ident , { "," , ident } ] , ">" ;
+type_params   = "<" , [ type_param , { "," , type_param } ] , ">" ;
 type_param    = ident , [ ":" , ident , { "+" , ident } ] ;
 type          = primary_type , [ "!" , primary_type ] ;
 primary_type  = fn_type
@@ -113,7 +115,7 @@ union_type    = "(" , type , "|" , type , { "|" , type } , ")" ;
 fn_type       = "fn" , "(" , [ type , { "," , type } , [ "," ] ] , ")" , type ;
 type_args     = "<" , type , { "," , type } , ">" ;
 path          = seg , { "::" , seg } ;
-seg           = ident , [ type_args ] ;
+seg           = ( ident | "self" ) , [ type_args ] ;
 
 block         = INDENT , stmt , { stmt } , DEDENT ;
 stmt          = let_stmt
@@ -130,7 +132,7 @@ stmt          = let_stmt
               | select_stmt
               | assign
               | expr ;
-let_stmt      = "let" , [ "mut" ] , ( tuple_pat | ident , [ mode ] ) , "=" , expr ;
+let_stmt      = "let" , [ "mut" ] , ( tuple_pat | path , struct_pat | path , "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" | ident , [ mode | type ] ) , "=" , expr ;
 defer_stmt    = "defer" , expr ;
 unsafe_stmt   = "unsafe" , block ;
 return_stmt   = "return" , expr ;
@@ -185,16 +187,17 @@ arm           = pattern , [ "if" , expr ] , "=>" , ( block | expr ) ;
 pattern       = single_pat , { "|" , single_pat } ;
 single_pat    = "_"
               | range_pat
+              | [ "-" ] , int_lit
               | literal
               | tuple_pat
               | path , [ struct_pat | "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" ] ;
 range_pat     = [ "-" ] , int_lit , ( ".." | "..=" ) , [ "-" ] , int_lit ;
-struct_pat    = "{" , [ ( field_pat , { "," , field_pat } , [ "," , ".." ] | ".." ) ] , "}" ;
+struct_pat    = "{" , [ ( field_pat , { "," , field_pat } , [ "," , ".." ] | ".." ) , [ "," ] ] , "}" ;
 field_pat     = ident , [ ":" , pattern ] ;
 tuple_pat     = "(" , pattern , "," , pattern , { "," , pattern } , [ "," ] , ")" ;
 
 (* string: "..." on one line, """...""" multiline, or r"..." raw (no escapes or interpolation).
-   Escapes in "..." / """...""": \n \" \\. {{ and }} are braces.
+   Escapes in "..." / """...""": \n \r \t \" \\. {{ and }} are braces.
    { expr } interpolates when the hole parses as one expr; otherwise the braces and text stay literal. *)
 literal       = int_lit | float_lit | string | "true" | "false" ;
 ident         = letter , { letter | digit | "_" } ;

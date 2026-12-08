@@ -9,6 +9,9 @@ cargo test --workspace --offline
 cargo build -p korr-cli --release --offline
 
 korr=target/release/korr
+for kr in $(find examples crates/korr-compiler/tests/fixtures \( -path examples/myTest -o -path '*/target' \) -prune -o -name '*.kr' -print | sort); do
+  "$korr" fmt --check "$kr"
+done
 json=$("$korr" check examples/e2e)
 test "$json" = '{"errors":[]}'
 

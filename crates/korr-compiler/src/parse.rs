@@ -342,7 +342,7 @@ impl P {
 
     fn reject_pub(&mut self, is_pub: bool) {
         if is_pub {
-            self.err_here("pub is only allowed on fn, struct, enum, const, static, or mod");
+            self.err_here("pub is only allowed on fn, struct, enum, trait, const, static, or mod");
         }
     }
 
@@ -1180,7 +1180,9 @@ impl P {
             Kind::KwReturn => {
                 self.bump();
                 let expr = self.parse_expr();
-                self.expect_nl();
+                if !matches!(expr.kind, ExprKind::If(_) | ExprKind::Match { .. }) {
+                    self.expect_nl();
+                }
                 Stmt {
                     span,
                     kind: StmtKind::Return(expr),
@@ -1653,7 +1655,9 @@ impl P {
                 });
             } else {
                 let arm_expr = self.parse_expr();
-                self.expect_nl();
+                if !matches!(arm_expr.kind, ExprKind::If(_) | ExprKind::Match { .. }) {
+                    self.expect_nl();
+                }
                 arms.push(Arm {
                     pat,
                     expr: arm_expr,
@@ -1808,6 +1812,9 @@ impl P {
                         fields.push((fname, sub));
                         if matches!(self.kind(), Kind::Comma) {
                             self.bump();
+                            if matches!(self.kind(), Kind::RBrace) {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -2561,7 +2568,7 @@ impl P {
             while !matches!(self.kind(), Kind::Pipe | Kind::Eof) && self.errors.is_empty() {
                 let pspan = self.span();
                 let name = self.expect_ident("expected parameter");
-                let ty = if matches!(self.kind(), Kind::Ident(_) | Kind::LParen | Kind::LBracket) {
+                let ty = if self.type_start() {
                     Some(self.parse_type())
                 } else {
                     None

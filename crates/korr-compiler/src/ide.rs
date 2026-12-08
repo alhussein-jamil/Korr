@@ -1083,27 +1083,248 @@ impl IdeSession {
 //  SOURCE FORMATTING — whitespace hygiene in 20 lines
 // ============================================================================
 
-// Normalizes CRLF -> LF, expands stray tabs, strips trailing spaces, and collapses
-// consecutive blank lines. Not a full AST pretty-printer, just enough to keep diffs clean.
+// Normalizes CRLF/CR -> LF, expands stray tabs outside string literals, strips
+// trailing spaces outside multiline string bodies, and collapses consecutive
+// blank lines outside multiline string bodies.
 pub fn format_source(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        Comment,
+        RawStr,
+        Str {
+            multiline: bool,
+            hole_depth: u32,
+            in_hole_str: bool,
+        },
+    }
+
+    let normalized;
+    let src = if raw.contains('\r') {
+        normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        raw
+    };
+
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut cur_line = String::new();
     let mut blank = false;
-    for line in raw.replace("\r\n", "\n").lines() {
-        let expanded = line.replace('\t', "  ");
-        let trimmed = expanded.trim_end();
+    let mut state = State::Code;
+    let mut i = 0usize;
+
+    let flush_line = |out: &mut String, cur_line: &mut String, blank: &mut bool| {
+        let trimmed = cur_line.trim_end_matches(' ');
         if trimmed.is_empty() {
-            if !blank && !out.is_empty() {
+            if !*blank && !out.is_empty() {
                 out.push('\n');
-                blank = true;
+                *blank = true;
             }
         } else {
             out.push_str(trimmed);
             out.push('\n');
-            blank = false;
+            *blank = false;
+        }
+        cur_line.clear();
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            State::Code => {
+                if b == b'\n' {
+                    flush_line(&mut out, &mut cur_line, &mut blank);
+                    i += 1;
+                } else if b == b'\t' {
+                    cur_line.push_str("  ");
+                    i += 1;
+                } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    cur_line.push_str("//");
+                    i += 2;
+                    state = State::Comment;
+                } else if b == b'r'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'"'
+                    && !cur_line
+                        .bytes()
+                        .last()
+                        .is_some_and(|p| p.is_ascii_alphanumeric() || p == b'_')
+                {
+                    cur_line.push_str("r\"");
+                    i += 2;
+                    state = State::RawStr;
+                } else if b == b'"'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    cur_line.push_str("\"\"\"");
+                    i += 3;
+                    state = State::Str {
+                        multiline: true,
+                        hole_depth: 0,
+                        in_hole_str: false,
+                    };
+                } else if b == b'"' {
+                    cur_line.push('"');
+                    i += 1;
+                    state = State::Str {
+                        multiline: false,
+                        hole_depth: 0,
+                        in_hole_str: false,
+                    };
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    cur_line.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            State::Comment => {
+                if b == b'\n' {
+                    flush_line(&mut out, &mut cur_line, &mut blank);
+                    i += 1;
+                    state = State::Code;
+                } else if b == b'\t' {
+                    cur_line.push_str("  ");
+                    i += 1;
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    cur_line.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            State::RawStr => {
+                if b == b'\n' {
+                    flush_line(&mut out, &mut cur_line, &mut blank);
+                    i += 1;
+                    state = State::Code;
+                } else if b == b'"' {
+                    cur_line.push('"');
+                    i += 1;
+                    state = State::Code;
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    cur_line.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            State::Str {
+                multiline,
+                hole_depth,
+                in_hole_str,
+            } => {
+                if b == b'\n' {
+                    if multiline {
+                        out.push_str(&cur_line);
+                        out.push('\n');
+                        cur_line.clear();
+                        blank = false;
+                    } else {
+                        flush_line(&mut out, &mut cur_line, &mut blank);
+                        state = State::Code;
+                    }
+                    i += 1;
+                } else if b == b'\\' {
+                    cur_line.push('\\');
+                    i += 1;
+                    if i < bytes.len() && bytes[i] != b'\n' {
+                        let ch = src[i..].chars().next().unwrap();
+                        cur_line.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if hole_depth == 0 {
+                    if multiline
+                        && i + 2 < bytes.len()
+                        && bytes[i] == b'"'
+                        && bytes[i + 1] == b'"'
+                        && bytes[i + 2] == b'"'
+                    {
+                        cur_line.push_str("\"\"\"");
+                        i += 3;
+                        state = State::Code;
+                    } else if !multiline && b == b'"' {
+                        cur_line.push('"');
+                        i += 1;
+                        state = State::Code;
+                    } else if b == b'{' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        cur_line.push_str("{{");
+                        i += 2;
+                    } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                        cur_line.push_str("}}");
+                        i += 2;
+                    } else if b == b'{' {
+                        cur_line.push('{');
+                        i += 1;
+                        state = State::Str {
+                            multiline,
+                            hole_depth: 1,
+                            in_hole_str: false,
+                        };
+                    } else {
+                        let ch = src[i..].chars().next().unwrap();
+                        cur_line.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if multiline
+                    && !in_hole_str
+                    && i + 2 < bytes.len()
+                    && bytes[i] == b'"'
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    cur_line.push_str("\"\"\"");
+                    i += 3;
+                    state = State::Code;
+                } else if b == b'"' {
+                    cur_line.push('"');
+                    i += 1;
+                    state = State::Str {
+                        multiline,
+                        hole_depth,
+                        in_hole_str: !in_hole_str,
+                    };
+                } else if !in_hole_str && b == b'{' {
+                    cur_line.push('{');
+                    i += 1;
+                    state = State::Str {
+                        multiline,
+                        hole_depth: hole_depth + 1,
+                        in_hole_str,
+                    };
+                } else if !in_hole_str && b == b'}' {
+                    cur_line.push('}');
+                    i += 1;
+                    state = State::Str {
+                        multiline,
+                        hole_depth: hole_depth - 1,
+                        in_hole_str,
+                    };
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    cur_line.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
         }
     }
-    while out.ends_with("\n\n") {
-        out.pop();
+
+    let in_multiline = matches!(
+        state,
+        State::Str {
+            multiline: true,
+            ..
+        }
+    );
+    if in_multiline {
+        out.push_str(&cur_line);
+    } else if !cur_line.is_empty() {
+        flush_line(&mut out, &mut cur_line, &mut blank);
+    }
+    if !in_multiline {
+        while out.ends_with("\n\n") {
+            out.pop();
+        }
     }
     out
 }

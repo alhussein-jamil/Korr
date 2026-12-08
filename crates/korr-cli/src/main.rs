@@ -27,8 +27,8 @@ Modes (fn params ONLY): r (shared loan; r String->&str, r Vec<T>->&[T] zero-copy
 Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> [T;N] (A,B,...) tuples(2+) fn(A) B T!E T!(E1|E2) Error Handle<T> Sender<T> Receiver<T> TcpListener TcpStream UdpSocket HttpResponse HttpRequest Child Mutex<T> AtomicInt dyn Trait *const T *mut T
 Errors: Ok(v)/Err(e); ? auto-lifts into T!(E1|E2) or T!Error. Unused T!E is an error.
 Decls: [pub] fn f<T:B+C>(x r T = def) int | call(x:val) | [@repr(C)] [pub] struct S | [pub] enum E | [pub] trait Tr | [pub] const C [T]=e | [pub] static S [T]=e | impl [Tr|Drop for] S | extern \"C\"/\"Rust\" | [pub] mod m | use p
-Control: if/elif/else/if let (exprs too), loop, while/while let, [@parallel[(n)]] for x in a..b/a..=b/xs, match e (Pat|Pat, a..b, S{f,..}, [if g] => expr|block), select (x=rx.recv()=>...; timeout(ms)=>...), defer e (LIFO), unsafe, break, continue, return e
-Literals: let [mut] x=e, const C=e, let [mut] (a,b)=t, [1,2], [0;N], [e for x in xs [if c]], {\"k\":v} HashMap<String,V> (Name{f:e,..b} struct), []/HashMap::new()/HashSet::new(), \"hi {x}\" (escape {{}}), r\"raw\", \"\"\"multi\"\"\"
+Control: if/elif/else/if let (exprs too), loop, while/while let, [@parallel[(n)]] for x in a..b/a..=b/xs, match e (Pat|Pat, a..b/a..=b, S{f,..}, [if g] => expr|block), select (x=rx.recv()=>...; timeout(ms)=>...), defer e (LIFO), unsafe, break, continue, return e
+Literals: let [mut] x [T]=e, const C=e, let [mut] (a,b)=t, [1,2], [0;N], [e for x in xs [if c]], {\"k\":v} HashMap<String,V> (Name{f:e,..b} struct), []/HashMap::new()/HashSet::new(), \"hi {x}\" (escape {{}}), r\"raw\", \"\"\"multi\"\"\"
 Ops: + - * / % << >> ^ == != < > <= >= && || ?? |> ! as, = += -= *= /= %=; ?? lazy, Option<T>/T!E->T; |> pipes lhs as 1st arg; [T;N] + - * / & scalar *; bit_and/bit_or/bit_not
 Closures/iter: |x| expr, move |x| expr; .iter() .map .filter .sum .count .collect .any .all .enumerate .zip .fold .rev
 String: len is_empty is_digit is_alpha trim split lines chars bytes slice index_of repeat contains starts_with ends_with replace to_upper to_lower parse_int parse_float push_str
@@ -36,8 +36,8 @@ Vec: push pop len is_empty get first last clear slice insert remove contains sor
 HashMap/HashSet: get insert remove contains_key contains len is_empty keys values get_or_insert iter
 Json: json_parse(s) json_stringify(j) Json::obj()/arr/str/int/float/bool/null .get(k) .at(i) .set(k,v) .push(v) .as_str/int/float/bool .is_null .len
 Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Math: abs min max pow clamp sqrt floor ceil round sin cos tan log exp
-Net/Conc: spawn(f) channel() cpu_count() par_map(xs,f) Mutex::new(v)(.lock_get .lock_set) AtomicInt::new(n)(.load .store .fetch_add) Sender.send Receiver(.recv .try_recv .recv_timeout) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr .set_read_timeout .set_write_timeout) udp_bind(a) UdpSocket(.local_addr .send_to .recv_from) http_get/post http_request(m,u,b,h)->HttpResponse(.status .body .header) http_serve(a,fn(HttpRequest)->HttpResponse) HttpRequest(.method .path .query .header .body) HttpResponse::ok/json/with_status
-Prelude/OS: print/println/eprintln to_string arg/args env/env_set/env_vars read_string/write_string read_bytes/write_bytes read_line stdin_read_all exists is_dir is_file list_dir walk_dir mkdir remove_file remove_dir_all copy_file rename_file temp_dir cwd path_join/parent/basename/ext time_ms now_iso sleep_ms words keys sha256 hex_encode base64_encode/decode rand_int glob_match regex_find size_of<T> ptr_read ptr_write exec(c,a) spawn_process(c,a)->Child(.pid .wait .kill .stdout_read .stdin_write) flag_str/int/bool log_info/warn/err exit assert assert_eq
+Net/Conc: spawn(f)(Handle.join) channel() cpu_count() par_map(xs,f) Mutex::new(v)(.lock_get .lock_set) AtomicInt::new(n)(.load .store .fetch_add) Sender.send Receiver(.recv .try_recv .recv_timeout) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr .set_read_timeout .set_write_timeout) udp_bind(a) UdpSocket(.local_addr .send_to .recv_from) http_get/post http_request(m,u,b,h) HttpResponse!Error(.status .body .header) http_serve(a,fn(HttpRequest) HttpResponse) HttpRequest(.method .path .query .header .body) HttpResponse::ok/json/with_status
+Prelude/OS: print/println/eprintln to_string arg/args env/env_set/env_vars read_string/write_string read_bytes/write_bytes read_line stdin_read_all exists is_dir is_file list_dir walk_dir mkdir remove_file remove_dir_all copy_file rename_file temp_dir cwd path_join/parent/basename/ext time_ms now_iso sleep_ms words keys sha256 hex_encode base64_encode/decode rand_int glob_match regex_find size_of<T> ptr_read ptr_write exec(c,a) spawn_process(c,a) Child!Error(.pid .wait .kill .stdout_read .stdin_write) flag_str/int/bool log_info/warn/err exit assert assert_eq
 Tests: @test fn name() (Cranelift JIT; auto-fallback to dev build)
 CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [--pretty|--json] [p|-] | bindgen <p> | test [--watch|-w] [p] [name] | run [--release] [--native] [p] [args] | build [--release] [--native] [--strip] [--target <t>] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
 Example (NO braces, 2-space indent, NO & at calls):
@@ -1350,7 +1350,7 @@ fn fmt_path(path: &Path, check: bool) -> i32 {
             return 1;
         };
         let out = format_source(&raw);
-        if diagnostics_json(&out).contains("E_PARSE") {
+        if diagnostics_json(&out).contains("\"code\":\"E_PARSE\"") {
             eprintln!("parse error: {}", p.display());
             status = 1;
             continue;
