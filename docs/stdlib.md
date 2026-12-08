@@ -29,7 +29,7 @@ Every item in this reference is available automatically in every `.kr` file — 
 | `ulong` | `u64` | unsigned 64-bit integer (`Copy`) |
 | `float` | `f64` | IEEE-754 64-bit float (`Copy`) |
 | `String` | `String` / `&str` | `r String` lowers zero-copy to `&str` |
-| `[T; N]` | `[T; N]` | fixed-size stack array (`[val; N]` repeat literal) |
+| `[T; N]` | `[T; N]` | fixed-size stack array (`[val; N]` repeat literal, elementwise `+ - * /` & scalar `*`) |
 | `(A, B, ...)` | `(A, B, ...)` | tuples with 2+ elements |
 | `fn(T, ...) R` | `fn(T, ...) -> R` | function type |
 | `dyn Trait` | `dyn Trait` | dynamic trait object |
@@ -41,6 +41,10 @@ Every item in this reference is available automatically in every `.kr` file — 
 | `T!E` / `Result<T, E>` | `Result<T, E>` | `Ok(v)`, `Err(e)`, supports `?` and `??`; `Error` = `String` |
 | `T!(E1 \| E2 \| ...)` | generated enum | typed error union; `?` auto-lifts constituent errors |
 | `Json` | `KorrJson` | dynamic JSON value (`Json::obj()`, `Json::arr()`, ...) |
+| `HttpRequest` | `KorrHttpRequest` | incoming HTTP request passed to `http_serve` handlers |
+| `Child` | `KorrChild` | spawned subprocess handle returned by `spawn_process` |
+| `Mutex<T>` | `KorrMutex<T>` | thread-safe shared mutable wrapper (`Mutex::new(v)`) |
+| `AtomicInt` | `KorrAtomicInt` | thread-safe atomic `int` counter (`AtomicInt::new(n)`) |
 
 ---
 
@@ -103,6 +107,8 @@ Construct with `[a, b, c]` or `Vec::new()`.
 | `as_ptr` / `as_mut_ptr` | `*const T` / `*mut T` | Raw pointer to backing buffer |
 
 ### Fixed Arrays `[T; N]`
+
+Numeric fixed arrays support elementwise `+`, `-`, `*`, `/`, compound assignment (`+=`, `-=`, `*=`, `/=`), and scalar multiplication (`a * vec` / `vec * a`), lowering cleanly to auto-vectorizable fixed-lane Rust loops.
 
 | Method | Signature | Description |
 |---|---|---|
@@ -202,13 +208,15 @@ Constructors: `Json::obj()`, `Json::arr()`, `Json::str(s)`, `Json::int(n)`, `Jso
 | `http_get` | `fn http_get(url r String) String!Error` | HTTP GET body |
 | `http_post` | `fn http_post(url r String, body r String) String!Error` | HTTP POST body |
 | `http_request` | `fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error` | Full HTTP request with custom method & headers |
+| `http_serve` | `fn http_serve(addr r String, handler fn(HttpRequest) HttpResponse) int!Error` | Multi-threaded HTTP/1.1 server |
 
-### Socket & Response Methods
+### Socket, Request & Response Methods
 
 - **`TcpListener`**: `.accept() TcpStream!Error`, `.local_addr() String!Error`
 - **`TcpStream`**: `.write(data r String) int!Error`, `.read_line() String!Error`, `.read_all() String!Error`, `.peer_addr() String!Error`, `.set_read_timeout(ms r int) int!Error`, `.set_write_timeout(ms r int) int!Error`
 - **`UdpSocket`**: `.local_addr() String!Error`, `.send_to(data r String, addr r String) int!Error`, `.recv_from() (String, String)!Error` (returns `(payload, peer_addr)`)
-- **`HttpResponse`**: `.status() int`, `.body() String`, `.header(k r String) Option<String>` (case-insensitive)
+- **`HttpRequest`**: `.method() String`, `.path() String`, `.query() String`, `.header(k r String) Option<String>`, `.body() String`
+- **`HttpResponse`**: constructors `HttpResponse::ok(body r String)`, `HttpResponse::json(j r Json)`, `HttpResponse::with_status(code r int, body r String)`; methods `.status() int`, `.body() String`, `.header(k r String) Option<String>` (case-insensitive)
 
 ---
 
@@ -224,6 +232,11 @@ Constructors: `Json::obj()`, `Json::arr()`, `Json::str(s)`, `Json::int(n)`, `Jso
 | `Receiver<T>.try_recv` | `try_recv() Option<T>` | Non-blocking poll |
 | `Receiver<T>.recv_timeout` | `recv_timeout(ms r int) Option<T>` | Wait up to `ms` milliseconds |
 | `select` | `select` + `v = rx.recv() => ...` / `timeout(ms) => ...` | Colorless multi-channel wait with optional deadline arm |
+| `cpu_count` | `fn cpu_count() int` | Hardware concurrency thread count |
+| `par_map` | `fn par_map(xs r Vec<T>, f fn(T) U) Vec<U>` | Data-parallel map across CPU workers |
+| `@parallel` | `@parallel` / `@parallel(n)` before `for i in a..b` | Parallelize range loop across `cpu_count()` or `n` threads |
+| `Mutex<T>` | `Mutex::new(v own T)` · `.lock_get() T` · `.lock_set(v own T)` · `.clone()` | Thread-safe shared mutable state |
+| `AtomicInt` | `AtomicInt::new(n r int)` · `.load() int` · `.store(v r int)` · `.fetch_add(n r int) int` · `.clone()` | Lock-free atomic 32-bit integer |
 
 ---
 
@@ -249,6 +262,8 @@ Constructors: `Json::obj()`, `Json::arr()`, `Json::str(s)`, `Json::int(n)`, `Jso
 | `stdin_read_all` | `fn stdin_read_all() String!Error` | Read entire stdin |
 | `env` / `env_set` / `env_vars` | `env(k) String`, `env_set(k, v)`, `env_vars() HashMap<String, String>` | Environment variables |
 | `exec` | `fn exec(cmd r String, args r Vec<String>) String!Error` | Run subprocess; non-zero exit returns `Err(stderr)` |
+| `spawn_process` | `fn spawn_process(cmd r String, args r Vec<String>) Child!Error` | Spawn subprocess with piped stdin/stdout |
+| `Child` | `.pid() int`, `.wait() int!Error`, `.kill() int!Error`, `.stdout_read() String!Error`, `.stdin_write(s r String) int!Error` | Manage a spawned `Child` process |
 
 ---
 
@@ -276,6 +291,8 @@ Constructors: `Json::obj()`, `Json::arr()`, `Json::str(s)`, `Json::int(n)`, `Jso
 | `print` / `println` / `eprintln` | `fn(values...)` | Console output (stdout / stderr) |
 | `read_line` | `fn read_line() String` | Read single line from stdin |
 | `arg` / `args` | `arg(i r int) String`, `args() Vec<String>` | CLI arguments |
+| `flag_str` / `flag_int` / `flag_bool` | `flag_str(name, def) String`, `flag_int(name, def) int`, `flag_bool(name) bool` | Parse `--name val` / `--name=val` / `--name` CLI flags |
+| `log_info` / `log_warn` / `log_err` | `fn(msg r String)` | Structured timestamped logging (`[INFO]`/`[WARN]`/`[ERR]`) to stderr |
 | `to_string` | `fn to_string(value) String` | Convert value to `String` |
 | `words` | `fn words(text r String) Vec<String>` | Split on whitespace |
 | `keys` | `fn keys(map) Vec<String>` | Keys of a `HashMap` |

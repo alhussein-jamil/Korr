@@ -434,7 +434,7 @@
           <path fill="#7EB8C9" d="M5 6h1.4v20H5V6z"/>
         </svg>
         <span>Korr</span>
-        <span class="brand-tag">v0.2.0</span>
+        <span class="brand-tag">v0.3.0</span>
       </a>
       <nav class="links" aria-label="Primary">
         <a href="#install">Install</a>
@@ -458,26 +458,26 @@
       <p class="lead">
         Korr (<code>.kr</code>) is a compact systems language built for humans and AI coding agents:
         2-space offside blocks with zero braces or semicolons, explicit <code>r</code> / <code>w</code> / <code>own</code>
-        ownership modes without call-site <code>&amp;</code> noise, typed error unions, and deterministic
-        Rust + LLVM native builds.
+        ownership modes, typed error unions, <code>|&gt;</code> pipes, list comprehensions, <code>@parallel</code> loops,
+        SIMD <code>[T; N]</code> math, built-in <code>http_serve</code>, and deterministic Rust + LLVM native builds.
       </p>
 
       <div class="metrics">
         <div class="metric">
           <strong>2-space offside</strong>
-          <span>No braces, no semicolons, no call-site <code>&amp;</code> or lifetimes.</span>
+          <span>Zero braces, <code>|&gt;</code> pipes, list comprehensions, and struct updates.</span>
         </div>
         <div class="metric">
           <strong>Tier 1: Cranelift JIT</strong>
-          <span>In-process <code>@test</code> feedback in milliseconds.</span>
+          <span>Native <code>Option</code>/<code>Result</code>, <code>Vec</code> <code>for-in</code>, interpolation &amp; <code>--watch</code>.</span>
         </div>
         <div class="metric">
-          <strong>Tier 2: Rust + LLVM</strong>
-          <span>Zero-overhead native binaries with full Cargo crate interop.</span>
+          <strong>43.8 GFLOP/s SIMD</strong>
+          <span><code>[T; N]</code> vector ops + <code>@parallel</code> / <code>par_map</code> in pure Korr (<code>--native --strip</code>).</span>
         </div>
         <div class="metric">
-          <strong>Agent-ready CLI &amp; LSP</strong>
-          <span><code>korr --spec</code> card, JSON diagnostics with fixes, DAP debugger.</span>
+          <strong>Batteries &amp; HTTP</strong>
+          <span><code>http_serve</code>, <code>Mutex</code>, <code>AtomicInt</code>, <code>spawn_process</code>, <code>flag_*</code>, <code>log_*</code>.</span>
         </div>
       </div>
     </section>
@@ -500,7 +500,7 @@
             <button class="copy-btn" data-copy="cmd-unix">Copy</button>
           </div>
           <p class="pane-note">
-            Flags: <code>--prefix DIR</code>, <code>--version v0.2.0</code>, <code>--from-source</code>, <code>--uninstall</code>.
+            Flags: <code>--prefix DIR</code>, <code>--version v0.3.0</code>, <code>--from-source</code>, <code>--uninstall</code>.
             Auto-configures Bash completions via <code>korr completions bash</code>.
           </p>
         </div>
@@ -550,6 +550,7 @@
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="errors">Errors &amp; Unions</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="select">Concurrency select</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="systems">Traits &amp; Systems</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="parallel">Parallel &amp; HTTP</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="crates">Rust Crates</button>
         </div>
 
@@ -697,6 +698,38 @@
           </div>
         </div>
 
+        <div class="tab-pane" role="tabpanel" data-pane="parallel">
+          <div class="tour-grid">
+            <pre><code><span class="kw">fn</span> saxpy4(a <span class="kw">r</span> <span class="ty">float</span>, x <span class="kw">r</span> [<span class="ty">float</span>; <span class="num">4</span>], y <span class="kw">r</span> [<span class="ty">float</span>; <span class="num">4</span>]) [<span class="ty">float</span>; <span class="num">4</span>]
+  a * x + y
+
+<span class="kw">fn</span> main() <span class="ty">int</span>!<span class="ty">Error</span>
+  <span class="kw">let</span> squared = [<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, <span class="num">4</span>] |&gt; par_map(|n| n * n)
+  <span class="kw">let</span> evens = [x <span class="kw">for</span> x <span class="kw">in</span> squared <span class="kw">if</span> x % <span class="num">2</span> == <span class="num">0</span>]
+  <span class="kw">let</span> hits = <span class="ty">AtomicInt</span>::new(<span class="num">0</span>)
+  <span class="kw">@parallel</span>
+  <span class="kw">for</span> i <span class="kw">in</span> <span class="num">0</span>..evens.len()
+    <span class="kw">let</span> _ = hits.fetch_add(evens[i])
+  <span class="kw">let</span> addr = <span class="str">"{flag_str(\"host\", \"127.0.0.1\")}:{flag_int(\"port\", 8080)}"</span>
+  log_info(<span class="str">"listening on http://{addr}, hits={hits.load()}"</span>)
+  http_serve(addr, |req|
+    <span class="kw">if</span> req.path() == <span class="str">"/ping"</span>
+      <span class="kw">return</span> <span class="ty">HttpResponse</span>::ok(<span class="str">"pong"</span>)
+    <span class="ty">HttpResponse</span>::with_status(<span class="num">404</span>, <span class="str">"not found"</span>)
+  )?
+  Ok(<span class="num">0</span>)</code></pre>
+            <div class="tour-notes">
+              <h3>Pipes, SIMD &amp; Web Services</h3>
+              <p>High-level ergonomics paired with 43.8 GFLOP/s multi-core SIMD throughput.</p>
+              <ul>
+                <li><code>|&gt;</code> pipes values, <code>[e for x in xs if c]</code> builds <code>Vec</code>, <code>S{f: v, ..base}</code> updates structs.</li>
+                <li><code>[T; N]</code> supports elementwise <code>+ - * /</code> and scalar <code>*</code>; <code>@parallel</code> &amp; <code>par_map</code> scale across <code>cpu_count()</code>.</li>
+                <li>Built-in <code>http_serve</code>, <code>Mutex&lt;T&gt;</code>, <code>AtomicInt</code>, <code>spawn_process</code>, <code>flag_*</code>, and <code>log_*</code>.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
         <div class="tab-pane" role="tabpanel" data-pane="crates">
           <div class="tour-grid">
             <pre><code><span class="cmt"># korr.toml</span>
@@ -755,10 +788,11 @@ addlib = { path = <span class="str">"../addlib"</span> }
           <tbody>
             <tr><td>korr doctor</td><td>Verify <code>korr</code>, <code>rustc</code>/<code>cargo</code>, build cache, and editor setup</td></tr>
             <tr><td>korr new &lt;name&gt;</td><td>Scaffold a project with <code>korr.toml</code>, <code>main.kr</code>, and <code>.gitignore</code></td></tr>
-            <tr><td>korr check [path|-]</td><td>Emit compact JSON diagnostics with machine-applicable <code>fix</code> hints</td></tr>
-            <tr><td>korr test [path] [name]</td><td>Run <code>@test</code> functions via Tier 1 Cranelift JIT</td></tr>
-            <tr><td>korr run [--release]</td><td>Build and execute via Tier 2 native Rust lowering</td></tr>
-            <tr><td>korr build --release</td><td>Emit an optimized native LLVM/LTO executable</td></tr>
+            <tr><td>korr check [--pretty|--json] [path|-]</td><td>Emit compact JSON or pretty diagnostics with machine-applicable <code>fix</code> hints</td></tr>
+            <tr><td>korr bindgen &lt;path&gt;</td><td>Generate Korr <code>extern "Rust"</code> bindings from a Rust crate or file</td></tr>
+            <tr><td>korr test [--watch|-w] [path] [name]</td><td>Run <code>@test</code> functions via Tier 1 Cranelift JIT (optional watch mode)</td></tr>
+            <tr><td>korr run [--release] [--native]</td><td>Build and execute via Tier 2 native Rust lowering</td></tr>
+            <tr><td>korr build --release --native --strip</td><td>Emit an optimized, CPU-tuned, stripped native LLVM/LTO executable</td></tr>
             <tr><td>korr doc [path]</td><td>Generate Markdown API docs from <code>pub</code> items</td></tr>
             <tr><td>korr --spec</td><td>Print the entire Korr language card in under 580 words</td></tr>
           </tbody>
@@ -779,12 +813,12 @@ addlib = { path = <span class="str">"../addlib"</span> }
         <a class="card" href="stdlib.md">
           <span class="path">docs/stdlib.md</span>
           <h3>Standard Library &amp; Prelude</h3>
-          <p>Complete reference of built-in types, methods, TCP/UDP/HTTP, crypto, FS/OS, and regex/glob helpers.</p>
+          <p>Complete reference of built-in types, parallel primitives, <code>http_serve</code>, <code>Mutex</code>/<code>AtomicInt</code>, <code>spawn_process</code>, flags, and logging.</p>
         </a>
         <a class="card" href="cookbook.md">
           <span class="path">docs/cookbook.md</span>
           <h3>Korr Cookbook</h3>
-          <p>6 practical recipes: CLI app, HTTP/JSON client, TCP/UDP server, <code>select</code> workers, Rust crates, and <code>@repr(C)</code> FFI.</p>
+          <p>9 practical recipes: CLI app, HTTP client, TCP/UDP, <code>select</code>, Rust crates, FFI, SIMD parallel math, <code>http_serve</code> API, and subprocesses.</p>
         </a>
         <a class="card" href="https://github.com/alhussein-jamil/Korr/blob/master/spec/korr.ebnf">
           <span class="path">spec/korr.ebnf</span>

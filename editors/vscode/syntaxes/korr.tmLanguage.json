@@ -8,6 +8,7 @@
     { "include": "#decl" },
     { "include": "#keyword" },
     { "include": "#type" },
+    { "include": "#builtin" },
     { "include": "#number" },
     { "include": "#operator" }
   ],
@@ -46,7 +47,7 @@
       ]
     },
     "test": {
-      "match": "@test\\b|@repr\\(\\s*C\\s*\\)",
+      "match": "@test\\b|@parallel\\b|@repr\\(\\s*C\\s*\\)",
       "name": "keyword.control.test.korr"
     },
     "decl": {
@@ -72,15 +73,19 @@
       "name": "keyword.control.korr"
     },
     "type": {
-      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream|UdpSocket|HttpResponse)\\b",
+      "match": "\\b(bool|byte|int|long|uint|ulong|float|String|Vec|Option|HashMap|HashSet|Json|Result|Error|Handle|Sender|Receiver|TcpListener|TcpStream|UdpSocket|HttpResponse|HttpRequest|Child|Mutex|AtomicInt)\\b",
       "name": "support.type.korr"
+    },
+    "builtin": {
+      "match": "\\b(cpu_count|par_map|spawn_process|http_serve|flag_str|flag_int|flag_bool|log_info|log_warn|log_err)\\b",
+      "name": "support.function.builtin.korr"
     },
     "number": {
       "match": "\\b\\d+(\\.\\d+)?\\b",
       "name": "constant.numeric.korr"
     },
     "operator": {
-      "match": "<<|>>|\\^|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||\\?\\?|->|=>|::|\\.\\.=|\\.\\.|[!+\\-*/%<>=?:|]",
+      "match": "<<|>>|\\^|\\+=|-=|\\*=|/=|%=|==|!=|<=|>=|&&|\\|\\||\\|>|\\?\\?|->|=>|::|\\.\\.=|\\.\\.|[!+\\-*/%<>=?:|]",
       "name": "keyword.operator.korr"
     }
   }

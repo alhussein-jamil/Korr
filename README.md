@@ -29,10 +29,11 @@ Modern coding agents burn tokens on syntactic noise and wait seconds per edit fo
 
 - **2-space indentation, zero braces or semicolons** — fewer tokens per program, fewer syntax errors.
 - **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` without lifetime annotations.
+- **Dense, expressive syntax** — `|>` pipes, list comprehensions (`[x * 2 for x in xs if x > 0]`), struct update (`S{f: v, ..base}`), and elementwise `[T; N]` SIMD arithmetic (`+`, `-`, `*`, `/`, scalar `*`).
 - **Compact `T!E` & typed error unions `T!(E1 | E2 | ...)`** — `?` auto-lifts constituent errors or sub-unions into `T!(E1 | E2)` and auto-coerces into `T!Error`, `Err(val)` wraps into the union, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
-- **Batteries-included systems & net surface** — nested `mod`s, rich `match` with exhaustiveness (`|`, `a..b`, `Struct{f, ..}`), `trait` / `dyn Trait` / `Drop`, `const` & `static`, raw pointers (`*const T` / `*mut T`) + `unsafe`, `r"..."` & `"""..."""` strings, `Json` builder, `TcpListener`, `TcpStream`, `UdpSocket`, `http_request`, and colorless `select` over channels + timeouts.
-- **Two-tier compiler** — Tier 1 Cranelift JIT runs `@test` suites in milliseconds; Tier 2 lowers deterministically to Rust + LLVM/LTO for zero-overhead native binaries.
-- **Agent-native tooling** — `korr --spec` prints the entire language card in under 580 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints; `korr doc` generates Markdown API docs; smart LSP linting + Pylance-grade completions.
+- **Batteries-included systems, parallel & HTTP surface** — `@parallel` range loops, `par_map` + `cpu_count()`, `Mutex<T>`, `AtomicInt`, `http_serve` (`HttpRequest` / `HttpResponse`), `spawn_process` (`Child`), `flag_str`/`flag_int`/`flag_bool`, `log_info`/`log_warn`/`log_err`, nested `mod`s, rich `match`, `trait` / `dyn Trait` / `Drop`, raw pointers + `unsafe`, `Json`, TCP/UDP, and colorless `select`.
+- **Two-tier compiler** — Tier 1 Cranelift JIT natively runs `@test` suites (including `Option`/`Result` matching, `Vec` `for-in`, and string interpolation) in milliseconds (`korr test --watch`); Tier 2 lowers deterministically to Rust + LLVM/LTO (`korr build --release --native --strip`).
+- **Agent-native tooling** — `korr --spec` prints the entire language card in under 580 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints; `korr bindgen` generates Rust FFI bindings; `korr doc` generates Markdown API docs; smart LSP linting + Pylance-grade completions.
 
 ## Install
 
@@ -48,7 +49,7 @@ Options:
 
 ```sh
 sh install.sh --prefix ~/.local          # custom install prefix
-sh install.sh --version v0.2.0           # pin a release tag
+sh install.sh --version v0.3.0           # pin a release tag
 sh install.sh --from-source              # build with cargo
 sh install.sh --uninstall                # remove installed binary
 ```
@@ -76,9 +77,9 @@ Reload your editor. `.kr` files get the Korr icon, TextMate highlighting, a buil
 ```sh
 korr doctor                              # verify korr, rustc/cargo, and cache
 korr new hello && cd hello               # scaffold a new project
-korr test                                # run @test functions via Cranelift JIT
+korr test --watch                        # run @test via Cranelift JIT on every save
 korr run                                 # build and execute
-korr build --release                     # emit optimized native binary (LLVM/LTO)
+korr build --release --native --strip    # emit tuned, stripped native binary
 korr repl                                # interactive REPL
 ```
 
@@ -253,7 +254,35 @@ fn main()
   println("{addlib::add_ten(32)} == {add_ten(32)}")
 ```
 
-Full language surface also includes tuples, `HashSet<T>`, raw (`r"..."`) and multiline (`"""..."""`) strings, `Json` builder (`Json::obj()`, `.set`, `.push`), iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), math (`clamp`, `sin`, `cos`, `log`, `exp`), and OS/crypto batteries (`walk_dir`, `temp_dir`, `is_dir`, `is_file`, `remove_dir_all`, `stdin_read_all`, `env_vars`, `sha256`, `base64_encode`, `glob_match`, `regex_find`, `exec`).
+Full language surface also includes `|>` pipes, list comprehensions (`[x * 2 for x in xs if x > 0]`), struct update (`S{f: v, ..base}`), tuples, `HashSet<T>`, raw (`r"..."`) and multiline (`"""..."""`) strings, `Json` builder (`Json::obj()`, `.set`, `.push`), iterators (`.map`, `.filter`, `.fold`, `.zip`, `.enumerate`, `.collect`), math (`clamp`, `sin`, `cos`, `log`, `exp`), and OS/crypto batteries (`walk_dir`, `temp_dir`, `is_dir`, `is_file`, `remove_dir_all`, `stdin_read_all`, `env_vars`, `sha256`, `base64_encode`, `glob_match`, `regex_find`, `exec`, `spawn_process`).
+
+### Parallel SIMD, HTTP Server & Benchmarks
+
+Korr v0.3.0 pairs `[T; N]` elementwise vector arithmetic (`+`, `-`, `*`, `/`, scalar `*`) with `@parallel` / `par_map` / `cpu_count()` for data-parallel native performance, alongside `http_serve`, `Mutex<T>`, `AtomicInt`, `flag_*`, and `log_*` for concise backend services:
+
+```korr
+fn saxpy4(a r float, x r [float; 4], y r [float; 4]) [float; 4]
+  a * x + y
+
+fn main() int!Error
+  let scaled = [1, 2, 3, 4] |> par_map(|n| n * n)
+  let evens = [x for x in scaled if x % 2 == 0]
+  let hits = AtomicInt::new(0)
+  @parallel
+  for i in 0..evens.len()
+    let _ = hits.fetch_add(evens[i])
+  let addr = "{flag_str(\"host\", \"127.0.0.1\")}:{flag_int(\"port\", 8080)}"
+  log_info("serving on http://{addr}, hits={hits.load()}")
+  http_serve(addr, |req|
+    if req.path() == "/ping"
+      return HttpResponse::ok("pong")
+    HttpResponse::with_status(404, "not found")
+  )?
+  Ok(0)
+```
+
+- **Pure-Korr parallel SIMD matmul ([`examples/matmul/main.kr`](examples/matmul/main.kr)):** 183 lines of pure Korr using cache-blocked `[float; 4]` SIMD tiles and `par_map` across `cpu_count()` threads reaches **43.8 GFLOP/s** (`korr build --release --native --strip`).
+- **43-line HTTP JSON API ([`examples/http_api/main.kr`](examples/http_api/main.kr)):** `http_serve` + `HttpRequest` + `HttpResponse::json` + `AtomicInt` + `flag_str`/`flag_int`/`flag_bool` + `log_info`/`log_warn` in 43 lines.
 
 ## Two-Tier Compiler Architecture
 
@@ -286,10 +315,11 @@ korr check - < main.kr
 |---|---|
 | `korr new <name>` | Create a new Korr project with `korr.toml`, `main.kr`, and `.gitignore` |
 | `korr init` | Initialize a Korr project in the current directory |
-| `korr check [path\|-]` | Typecheck & mode-check; emit compact JSON diagnostics (default: `.`) |
-| `korr test [path] [name]` | Run `@test` functions via Tier 1 Cranelift JIT (default: `.`). A name runs that test only. |
-| `korr run [--release] [path] [-- args]` | Build and run a Korr program (default: `.`) |
-| `korr build [--release] [path]` | Compile a binary (incremental dev cache or `--release` LLVM/LTO) |
+| `korr check [--pretty\|--json] [path\|-]` | Typecheck & mode-check; emit compact JSON or pretty diagnostics (default: `.`) |
+| `korr bindgen <path>` | Generate Korr `extern "Rust"` bindings from a Rust crate or file |
+| `korr test [--watch\|-w] [path] [name]` | Run `@test` functions via Tier 1 Cranelift JIT (optional watch mode) |
+| `korr run [--release] [--native] [path] [-- args]` | Build and run a Korr program (default: `.`) |
+| `korr build [--release] [--native] [--strip] [--target <triple>] [path]` | Compile a binary (dev cache, `--release` LTO, `--native` CPU tuning, `--strip`) |
 | `korr fmt [--check] [path]` | Format `.kr` files in place or verify formatting (default: `.`) |
 | `korr doc [path]` | Generate Markdown API documentation from `pub` items (default: `.`) |
 | `korr completions <bash\|zsh\|fish>` | Print shell completions for CLI commands and flags |
@@ -303,6 +333,6 @@ korr check - < main.kr
 
 - **Getting Started:** [`docs/getting-started.md`](docs/getting-started.md)
 - **Formal Grammar:** [`spec/korr.ebnf`](spec/korr.ebnf)
-- **Examples:** [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer), [`examples/snake`](examples/snake)
+- **Examples:** [`examples/matmul`](examples/matmul), [`examples/http_api`](examples/http_api), [`examples/e2e`](examples/e2e), [`examples/todo_cli`](examples/todo_cli), [`examples/log_analyzer`](examples/log_analyzer), [`examples/snake`](examples/snake)
 - **Editor:** [`editors/vscode`](editors/vscode), installed with `./editors/install.sh`
 - **Verify:** `./scripts/verify.sh`

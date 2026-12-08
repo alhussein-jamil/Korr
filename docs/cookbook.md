@@ -1,6 +1,6 @@
 # Korr Cookbook
 
-Six self-contained recipes covering Korr's CLI, networking, concurrency, Rust crate interop, and systems FFI surface.
+Nine self-contained recipes covering Korr's CLI, networking, concurrency, parallel SIMD compute, HTTP servers, subprocesses, Rust crate interop, and systems FFI surface.
 
 1. [CLI App with Arguments, File I/O, and Typed Errors](#1-cli-app-with-arguments-file-io-and-typed-errors)
 2. [HTTP + JSON Client](#2-http--json-client)
@@ -8,6 +8,9 @@ Six self-contained recipes covering Korr's CLI, networking, concurrency, Rust cr
 4. [Concurrent `select` Workers](#4-concurrent-select-workers)
 5. [`korr.toml` & Rust Crate Interop](#5-korrtoml--rust-crate-interop)
 6. [`@repr(C)`, Raw Pointers, and `unsafe` FFI](#6-reprc-raw-pointers-and-unsafe-ffi)
+7. [Parallel Compute & `[float; 4]` SIMD Vector Math](#7-parallel-compute--float-4-simd-vector-math)
+8. [HTTP JSON API Server (`http_serve`)](#8-http-json-api-server-http_serve)
+9. [Subprocesses (`spawn_process` & `Child`)](#9-subprocesses-spawn_process--child)
 
 ---
 
@@ -229,4 +232,86 @@ fn main()
   let hdr = PacketHeader{magic: [75, 79, 82, 82], flags: 1, len: 4}
   let c_abs = abs(-7)
   println("first={first} updated={buf[0]} hdr_bytes={size_of<PacketHeader>()} abs={c_abs} len={hdr.len}")
+```
+
+---
+
+## 7. Parallel Compute & `[float; 4]` SIMD Vector Math
+
+Combines `@parallel` range loops, `par_map`, `cpu_count()`, and `[float; 4]` elementwise vector arithmetic (`+`, `-`, `*`, `/`, scalar `*`) for multi-core numeric workloads. See [`examples/matmul/main.kr`](../examples/matmul/main.kr) for a 183-line multi-threaded blocked matrix multiply hitting 43.8 GFLOP/s.
+
+```korr
+fn dot4(a r [float; 4], b r [float; 4]) float
+  let p = a * b
+  p[0] + p[1] + p[2] + p[3]
+
+fn axpy_chunks(xs r Vec<[float; 4]>, alpha r float, bias r [float; 4]) Vec<[float; 4]>
+  par_map(xs, |v| alpha * v + bias)
+
+fn main()
+  let lanes = [[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]]
+  let scaled = axpy_chunks(lanes, 2.0, [0.5, 0.5, 0.5, 0.5])
+  let total = AtomicInt::new(0)
+  @parallel
+  for i in 0..scaled.len()
+    let d = dot4(scaled[i], [1.0, 1.0, 1.0, 1.0]) as int
+    let _ = total.fetch_add(d)
+  println("cores={cpu_count()} sum={total.load()}")
+```
+
+---
+
+## 8. HTTP JSON API Server (`http_serve`)
+
+Builds a multi-threaded HTTP/1.1 JSON service with `http_serve`, `HttpRequest`, `HttpResponse::ok`/`json`/`with_status`, `AtomicInt` request tracking, `flag_*` CLI flags, and `log_*` structured logging (adapted from [`examples/http_api/main.kr`](../examples/http_api/main.kr)).
+
+```korr
+fn route(req r HttpRequest, hits r AtomicInt, verbose r bool) HttpResponse
+  let n = hits.fetch_add(1) + 1
+  let m = req.method()
+  let p = req.path()
+  if verbose
+    log_info("#{n} {m} {p}")
+  if m == "GET" && p == "/health"
+    let mut obj = Json::obj()
+    obj.set("status", Json::str("ok"))
+    obj.set("requests", Json::int(n))
+    return HttpResponse::json(obj)
+  if m == "GET" && p == "/ping"
+    return HttpResponse::ok("pong")
+  log_warn("404 {m} {p}")
+  HttpResponse::with_status(404, "not found")
+
+fn main() int!Error
+  let host = flag_str("host", "127.0.0.1")
+  let port = flag_int("port", 8080)
+  let verbose = flag_bool("verbose")
+  let hits = AtomicInt::new(0)
+  let addr = "{host}:{port}"
+  log_info("listening on http://{addr}")
+  http_serve(addr, |req| route(req, hits, verbose))?
+  Ok(0)
+```
+
+---
+
+## 9. Subprocesses (`spawn_process` & `Child`)
+
+Spawns an external process with piped stdin/stdout via `spawn_process`, writes input with `.stdin_write`, reads captured output with `.stdout_read`, and collects the exit code with `.wait()`.
+
+```korr
+fn run_filter(input r String) String!Error
+  let child = spawn_process("cat", [])?
+  let pid = child.pid()
+  let _ = child.stdin_write(input)?
+  let out = child.stdout_read()?
+  let code = child.wait()?
+  if code != 0
+    return Err("pid {pid} exited with {code}")
+  Ok(out.trim())
+
+fn main() int!Error
+  let result = run_filter("hello from korr\n")?
+  println("subprocess -> {result}")
+  Ok(0)
 ```

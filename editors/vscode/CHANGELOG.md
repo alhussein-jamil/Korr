@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **Language & expressiveness**: Added `@parallel` / `@parallel(n)` range `for` loops, the `|>` pipe operator, list comprehensions (`[expr for pat in iter if cond]`), struct update syntax (`Name{field: val, ..base}`), elementwise `[T; N]` SIMD vector arithmetic (`+`, `-`, `*`, `/`, scalar `*`), and implicit `Display` interpolation.
+- **Systems & HTTP stdlib**: Added `cpu_count()`, `par_map(xs, f)`, `spawn_process` / `Child`, `Mutex<T>`, `AtomicInt`, `http_serve` / `HttpRequest` / `HttpResponse::ok|json|with_status`, CLI flags (`flag_str`, `flag_int`, `flag_bool`), and structured logging (`log_info`, `log_warn`, `log_err`).
+- **Tier 1 JIT & CLI**: Native Cranelift JIT support for `Option`/`Result` matching, `Vec` `for-in` loops, and string interpolation; added `korr build --release --native --strip`, `--target <triple>`, `korr test --watch`, and `korr bindgen`.
+- **Syntax & snippets**: Highlight `@parallel`, `|>`, new stdlib types (`HttpRequest`, `Child`, `Mutex`, `AtomicInt`), and new builtins; added `parfor`, `comp`, and `http_serve` snippets.
+
 ## 0.2.0
 
 - **Pylance-grade autocompletion**: Ranked completions (`sortText`), inline parameter snippets (`insertTextFormat: 2`), documentation tooltips, complete `.` method coverage across all stdlib types (`String`, `Vec`, `HashMap`, `HashSet`, `Option`, `Result`, `Json`, `TcpListener`, `TcpStream`, `HttpResponse`, `Sender`, `Receiver`, `Handle`, `Iter`, numerics, fixed arrays), `impl`/`trait` methods, `::` constructors/variants/module items, and full prelude builtins.
