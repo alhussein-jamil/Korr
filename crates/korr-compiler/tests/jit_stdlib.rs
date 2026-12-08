@@ -78,7 +78,6 @@ fn t()
   assert(xs.len() == 0)
   xs.pop()
   assert(xs.is_empty())
-  assert(xs[0] == 0)
 ",
     )
     .expect("vec methods");

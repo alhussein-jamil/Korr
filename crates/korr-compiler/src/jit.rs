@@ -3,6 +3,7 @@
 //! Values are `i64` (pointers for strings, vectors, structs, enums, and results)
 //! or `f64`. Host helpers are the `korr_*` symbols in `korr-rt`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::transmute;
 
@@ -17,6 +18,10 @@ use crate::ast::{
 };
 use crate::check::{apply, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
+
+thread_local! {
+    static JIT_RUNTIME_TRAP: Cell<bool> = const { Cell::new(false) };
+}
 
 // ============================================================================
 //  JIT ELIGIBILITY — bail out early if the program needs features we don't lower yet
@@ -595,11 +600,17 @@ pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> 
         let id = ids[&key];
         let ptr = module.get_finalized_function(id);
         korr_rt::reset_assert();
+        JIT_RUNTIME_TRAP.with(|trap| trap.set(false));
         // SAFETY: `ptr` was just finalized by Cranelift with a `() -> ()` C signature.
         let code: extern "C" fn() = unsafe { transmute(ptr) };
         code();
         if korr_rt::assert_failed() {
-            return Err(format!("assert failed in {}", func.path.last().unwrap()));
+            let failure = format!("assert failed in {}", func.path.last().unwrap());
+            return if JIT_RUNTIME_TRAP.with(Cell::get) {
+                Err(format!("RUNTIME_TRAP: {failure} (index out of bounds)"))
+            } else {
+                Err(failure)
+            };
         }
     }
     Ok(())
@@ -1329,6 +1340,7 @@ fn gen_store(
                 Ty::Array(_, n) => gen_array_set(module, bcx, env, base, i, val, n),
                 Ty::Vec(elem) => {
                     let packed = pack_vec_elem(bcx, val, &elem);
+                    gen_vec_bounds_check(module, bcx, env, base, i);
                     call_import(module, bcx, env, "korr_vec_set_i64", &[base, i, packed]);
                 }
                 _ => {
@@ -1473,7 +1485,7 @@ fn gen_array_get(
     bcx.ins().jump(join, &[]);
     bcx.switch_to_block(oob_bb);
     let zero_i = bcx.ins().iconst(types::I64, 0);
-    call_import(module, bcx, env, "korr_assert", &[zero_i]);
+    call_import(module, bcx, env, "korr_bounds_fail", &[zero_i]);
     let fallback = if cl_elem == types::F64 {
         bcx.ins().f64const(0.0)
     } else {
@@ -1508,7 +1520,29 @@ fn gen_array_set(
     bcx.ins().jump(join, &[]);
     bcx.switch_to_block(oob_bb);
     let zero_i = bcx.ins().iconst(types::I64, 0);
-    call_import(module, bcx, env, "korr_assert", &[zero_i]);
+    call_import(module, bcx, env, "korr_bounds_fail", &[zero_i]);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(join);
+}
+
+fn gen_vec_bounds_check(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    base: Value,
+    idx: Value,
+) {
+    let len = call_import(module, bcx, env, "korr_vec_len", &[base]);
+    let in_bounds = bcx.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+    let ok_bb = bcx.create_block();
+    let oob_bb = bcx.create_block();
+    let join = bcx.create_block();
+    bcx.ins().brif(in_bounds, ok_bb, &[], oob_bb, &[]);
+    bcx.switch_to_block(ok_bb);
+    bcx.ins().jump(join, &[]);
+    bcx.switch_to_block(oob_bb);
+    let zero = bcx.ins().iconst(types::I64, 0);
+    call_import(module, bcx, env, "korr_bounds_fail", &[zero]);
     bcx.ins().jump(join, &[]);
     bcx.switch_to_block(join);
 }
@@ -1690,6 +1724,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             match expr_ty(env, expr) {
                 Ty::Array(elem, n) => gen_array_get(module, bcx, env, base, i, &elem, n),
                 Ty::Vec(elem) => {
+                    gen_vec_bounds_check(module, bcx, env, base, i);
                     let raw = call_import(module, bcx, env, "korr_vec_get_i64", &[base, i]);
                     unpack_vec_elem(bcx, raw, &elem)
                 }
@@ -2790,6 +2825,7 @@ fn declare_imports(ck: &Checked, module: &mut JITModule, imports: &mut HashMap<S
         imports.insert(name.to_string(), id);
     }
     decl(module, imports, "korr_assert", 1, false);
+    decl(module, imports, "korr_bounds_fail", 1, false);
     decl(module, imports, "korr_div_zero", 0, false);
     decl(module, imports, "korr_print_i64", 1, false);
     decl(module, imports, "korr_print_str", 1, false);
@@ -2871,6 +2907,13 @@ extern "C" fn host_print_f64(x: f64) {
 extern "C" fn host_div_zero() {
     eprintln!("division by zero");
     korr_rt::korr_assert(0);
+}
+
+extern "C" fn host_bounds_fail(condition: i64) {
+    if condition == 0 {
+        JIT_RUNTIME_TRAP.with(|trap| trap.set(true));
+    }
+    korr_rt::korr_assert(condition);
 }
 
 /// # Safety
@@ -3006,6 +3049,7 @@ unsafe extern "C" fn host_map_remove_str_opt(
 // Miss one here and `finalize_definitions()` will complain loudly at link time.
 fn register_hosts(builder: &mut JITBuilder) {
     builder.symbol("korr_assert", (korr_rt::korr_assert as *const ()).cast());
+    builder.symbol("korr_bounds_fail", (host_bounds_fail as *const ()).cast());
     builder.symbol(
         "korr_print_i64",
         (korr_rt::korr_print_i64 as *const ()).cast(),

@@ -41,6 +41,8 @@ Harden and freeze Korr (`.kr`) v0.4 for soundness, Tier 1/Tier 2 semantic parity
 - Build differential parity test suite `crates/korr-compiler/tests/parity.rs` executing identical Korr programs through both Tier 1 (Cranelift JIT) and Tier 2 (`korr build --release` native binary), asserting identical stdout, exit codes, and runtime trap behavior (division by zero, out-of-bounds indexing, `assert`/`assert_eq` failures).
 - Keep `korr test examples/e2e` well under the 200 ms CI gate.
 
+**Progress:** Differential coverage now checks stdout and exit-code parity for a shared loop program, plus division-by-zero and vector-bounds traps. JIT vector get/set indexing now reports bounds traps rather than silently accepting runtime-helper zero/default behavior. JIT bounds traps use the same process exit code as native runtime panics; ordinary assertion failures retain their existing status. Intentional JIT fallback boundaries are recorded in `STATE.md`.
+
 ### Workstream 4: Soundness, Ownership (`r`/`w`/`own`) & Edge-Case Hardening
 - Write TDD regression tests (`crates/korr-compiler/tests/soundness_hardening.rs`) covering:
   - Ownership & borrowing: aliasing `w` + `r`, use-after-move (`own`), partial moves, `defer` with `return`/`?`, `move` closures.

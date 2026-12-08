@@ -1253,6 +1253,10 @@ fn test(path: &Path, only: Option<&str>) -> i32 {
         Ok(()) => return 0,
         Err(e) if e == "JIT_FALLBACK" => {}
         Err(e) => {
+            if let Some(message) = e.strip_prefix("RUNTIME_TRAP: ") {
+                eprintln!("{message}");
+                return 101;
+            }
             if e.starts_with('{') {
                 println!("{e}");
             } else {
