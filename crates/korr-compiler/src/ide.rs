@@ -1676,9 +1676,12 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
             walk_expr(index, visit);
         }
         ExprKind::Cast { expr, .. } => walk_expr(expr, visit),
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::Struct { fields, base, .. } => {
             for (_, value) in fields {
                 walk_expr(value, visit);
+            }
+            if let Some(b) = base {
+                walk_expr(b, visit);
             }
         }
         ExprKind::Match { expr, arms } => {
@@ -1699,6 +1702,15 @@ fn walk_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
             for x in xs {
                 walk_expr(x, visit);
             }
+        }
+        ExprKind::ListComp {
+            expr, iter, cond, ..
+        } => {
+            walk_expr(iter, visit);
+            if let Some(c) = cond {
+                walk_expr(c, visit);
+            }
+            walk_expr(expr, visit);
         }
         ExprKind::Map(entries) => {
             for (k, v) in entries {
@@ -2509,9 +2521,12 @@ fn lint_expr(
             lint_expr(session, src, expr, used_defs, mutated_defs, out);
             lint_expr(session, src, index, used_defs, mutated_defs, out);
         }
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::Struct { fields, base, .. } => {
             for (_, v) in fields {
                 lint_expr(session, src, v, used_defs, mutated_defs, out);
+            }
+            if let Some(b) = base {
+                lint_expr(session, src, b, used_defs, mutated_defs, out);
             }
         }
         ExprKind::Match { expr, arms } => {
@@ -2534,6 +2549,15 @@ fn lint_expr(
             for x in xs {
                 lint_expr(session, src, x, used_defs, mutated_defs, out);
             }
+        }
+        ExprKind::ListComp {
+            expr, iter, cond, ..
+        } => {
+            lint_expr(session, src, iter, used_defs, mutated_defs, out);
+            if let Some(c) = cond {
+                lint_expr(session, src, c, used_defs, mutated_defs, out);
+            }
+            lint_expr(session, src, expr, used_defs, mutated_defs, out);
         }
         ExprKind::Map(entries) => {
             for (k, v) in entries {
@@ -2915,9 +2939,12 @@ fn collect_expr_mutations(session: &IdeSession, expr: &Expr, mutated: &mut HashS
             collect_expr_mutations(session, left, mutated);
             collect_expr_mutations(session, right, mutated);
         }
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::Struct { fields, base, .. } => {
             for (_, v) in fields {
                 collect_expr_mutations(session, v, mutated);
+            }
+            if let Some(b) = base {
+                collect_expr_mutations(session, b, mutated);
             }
         }
         ExprKind::Match { expr, arms } => {
@@ -2938,6 +2965,15 @@ fn collect_expr_mutations(session: &IdeSession, expr: &Expr, mutated: &mut HashS
             for x in xs {
                 collect_expr_mutations(session, x, mutated);
             }
+        }
+        ExprKind::ListComp {
+            expr, iter, cond, ..
+        } => {
+            collect_expr_mutations(session, iter, mutated);
+            if let Some(c) = cond {
+                collect_expr_mutations(session, c, mutated);
+            }
+            collect_expr_mutations(session, expr, mutated);
         }
         ExprKind::Map(entries) => {
             for (k, v) in entries {
@@ -3340,12 +3376,15 @@ fn collect_expr_names(session: &IdeSession, expr: &Expr, out: &mut HashSet<Strin
                 }
             }
         }
-        ExprKind::Struct { path, fields } => {
+        ExprKind::Struct { path, fields, base } => {
             if let Some(first) = path.segs.first() {
                 out.insert(first.name.clone());
             }
             for (_, v) in fields {
                 collect_expr_names(session, v, out);
+            }
+            if let Some(b) = base {
+                collect_expr_names(session, b, out);
             }
         }
         ExprKind::Cast { expr, ty } => {
@@ -3406,6 +3445,19 @@ fn collect_expr_names(session: &IdeSession, expr: &Expr, out: &mut HashSet<Strin
             for x in xs {
                 collect_expr_names(session, x, out);
             }
+        }
+        ExprKind::ListComp {
+            expr,
+            pat,
+            iter,
+            cond,
+        } => {
+            collect_expr_names(session, iter, out);
+            collect_pat_names(session, pat, out);
+            if let Some(c) = cond {
+                collect_expr_names(session, c, out);
+            }
+            collect_expr_names(session, expr, out);
         }
         ExprKind::Map(entries) => {
             for (k, v) in entries {

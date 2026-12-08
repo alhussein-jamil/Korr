@@ -450,6 +450,8 @@ pub(crate) struct Checked {
     pub try_union_lift: HashMap<u32, UnionLift>,
     pub err_union_wrap: HashMap<u32, UnionLift>,
     pub debug_types: std::collections::HashSet<Vec<String>>,
+    pub display_types: std::collections::HashSet<Vec<String>>,
+    pub clone_types: std::collections::HashSet<Vec<String>>,
     pub union_types: std::collections::HashSet<Vec<String>>,
     pub index: Index,
     pub facts: Vec<Fact>,
@@ -483,6 +485,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             try_union_lift: HashMap::new(),
             err_union_wrap: HashMap::new(),
             debug_types: std::collections::HashSet::new(),
+            display_types: std::collections::HashSet::new(),
+            clone_types: std::collections::HashSet::new(),
             union_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
@@ -519,6 +523,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             try_union_lift: HashMap::new(),
             err_union_wrap: HashMap::new(),
             debug_types: std::collections::HashSet::new(),
+            display_types: std::collections::HashSet::new(),
+            clone_types: std::collections::HashSet::new(),
             union_types: std::collections::HashSet::new(),
             index: Index {
                 funcs: vec![],
@@ -576,6 +582,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         try_union_lift: HashMap::new(),
         err_union_wrap: HashMap::new(),
         debug_types: std::collections::HashSet::new(),
+        display_types: std::collections::HashSet::new(),
+        clone_types: std::collections::HashSet::new(),
         union_types: std::collections::HashSet::new(),
         scopes: vec![HashMap::new()],
         loans_r: vec![],
@@ -616,6 +624,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         try_union_lift,
         err_union_wrap,
         debug_types,
+        display_types,
+        clone_types,
         union_types,
         facts,
         ..
@@ -638,6 +648,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         try_union_lift,
         err_union_wrap,
         debug_types,
+        display_types,
+        clone_types,
         union_types,
         index,
         facts,
@@ -1938,14 +1950,27 @@ impl Index {
         scope_ref(&self.root, prefix).is_some_and(|sc| sc.has_pub)
     }
 
-    pub fn has_drop(&self, path: &[String]) -> bool {
+    pub fn has_trait_impl(&self, trait_name: &str, path: &[String]) -> bool {
         self.impl_traits.iter().any(|im| {
-            im.trait_name == "Drop"
+            im.trait_name == trait_name
                 && matches!(
                     &im.target_ty,
-                    Ty::Named { path: tp, .. } if tp == path || tp.last() == path.last()
+                    Ty::Named { path: tp, .. }
+                        if tp == path || (tp.len() == 1 && tp.last() == path.last())
                 )
         })
+    }
+
+    pub fn has_drop(&self, path: &[String]) -> bool {
+        self.has_trait_impl("Drop", path)
+    }
+
+    pub fn has_display(&self, path: &[String]) -> bool {
+        !self
+            .traits
+            .iter()
+            .any(|t| t.path.last().map(String::as_str) == Some("Display"))
+            && self.has_trait_impl("Display", path)
     }
 
     /// Structural Copy check: primitives are Copy; structs/enums are Copy iff all fields/payloads are.
@@ -2237,6 +2262,8 @@ struct Ck<'a> {
     try_union_lift: HashMap<u32, UnionLift>,
     err_union_wrap: HashMap<u32, UnionLift>,
     debug_types: std::collections::HashSet<Vec<String>>,
+    display_types: std::collections::HashSet<Vec<String>>,
+    clone_types: std::collections::HashSet<Vec<String>>,
     union_types: std::collections::HashSet<Vec<String>>,
     scopes: Vec<HashMap<String, Local>>,
     loans_r: Vec<String>,
@@ -2664,6 +2691,59 @@ impl Ck<'_> {
                         impl_ast.span,
                         "E_TYPE",
                         format!("method {} is not a member of trait Drop", impl_ast.name),
+                    );
+                }
+            }
+            return;
+        }
+        if trait_name == "Display"
+            && !self
+                .index
+                .traits
+                .iter()
+                .any(|t| t.path.last().map(String::as_str) == Some("Display"))
+        {
+            let tname = ty_impl_key(&target_ty);
+            let mut p = prefix.to_vec();
+            p.push(tname);
+            let Some(fmt_ast) = im.fns.iter().find(|f| f.name == "fmt") else {
+                self.err(
+                    im.ty.span,
+                    "E_TYPE",
+                    format!(
+                        "missing method fmt in impl Display for {}",
+                        target_ty.korr()
+                    ),
+                );
+                return;
+            };
+            let fmt_info = build_func_info(fmt_ast, &p, None, Some(&target_ty));
+            if fmt_info.params.len() != 1
+                || !fmt_ast.params.first().is_some_and(|p| p.is_self)
+                || fmt_info.params[0].mode != Mode::R
+            {
+                self.err(
+                    fmt_ast.span,
+                    "E_TYPE",
+                    "Display::fmt must take (self r)".into(),
+                );
+            }
+            if fmt_info.ret != Ty::String {
+                self.err(
+                    fmt_ast.span,
+                    "E_TYPE",
+                    format!(
+                        "Display::fmt must return String, found {}",
+                        fmt_info.ret.korr()
+                    ),
+                );
+            }
+            for impl_ast in &im.fns {
+                if impl_ast.name != "fmt" {
+                    self.err(
+                        impl_ast.span,
+                        "E_TYPE",
+                        format!("method {} is not a member of trait Display", impl_ast.name),
                     );
                 }
             }
@@ -3279,8 +3359,10 @@ impl Ck<'_> {
                 for part in parts {
                     if let InterpPart::Hole(h) = part {
                         let t = self.check_expr(h, None, Need::R);
-                        if !Self::is_displayable(&t) {
+                        if !self.is_displayable(&t) {
                             self.err(h.span, "E_TYPE", format!("cannot interpolate {}", t.korr()));
+                        } else {
+                            self.mark_display_ty(&t);
                         }
                     }
                 }
@@ -3431,7 +3513,9 @@ impl Ck<'_> {
                     }
                 }
             }
-            ExprKind::Struct { path, fields } => self.check_struct(path, fields, e.span),
+            ExprKind::Struct { path, fields, base } => {
+                self.check_struct(path, fields, base.as_deref(), e.span)
+            }
             ExprKind::Match { expr, arms } => self.check_match(expr, arms, expected),
             ExprKind::If(s) => self.check_stmt(s, expected.unwrap_or(&Ty::Unit)),
             ExprKind::Let { pat, expr } => {
@@ -3498,6 +3582,46 @@ impl Ck<'_> {
                     }
                 }
                 Ty::Vec(Box::new(elem.unwrap_or(Ty::Infer)))
+            }
+            ExprKind::ListComp {
+                expr,
+                pat,
+                iter,
+                cond,
+            } => {
+                let elem_hint = match expected {
+                    Some(Ty::Vec(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let iter_ty = self.check_expr(iter, None, Need::R);
+                let item_ty = match &iter_ty {
+                    Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) => (**t).clone(),
+                    other => {
+                        self.err(
+                            iter.span,
+                            "E_TYPE",
+                            format!("cannot iterate {}", other.korr()),
+                        );
+                        Ty::Unit
+                    }
+                };
+                if matches!(iter_ty, Ty::Vec(_) | Ty::Array(_, _)) && !self.index.is_copy(&item_ty)
+                {
+                    self.mark_clone_ty(&item_ty);
+                }
+                self.push_scope();
+                self.bind_pat(pat, &item_ty);
+                self.loans_r.clear();
+                self.loans_w.clear();
+                if let Some(c) = cond {
+                    let ct = self.check_expr(c, Some(&Ty::Bool), Need::Read);
+                    self.unify(&Ty::Bool, &ct, c.span, "comprehension condition");
+                    self.loans_r.clear();
+                    self.loans_w.clear();
+                }
+                let elem_ty = self.check_expr(expr, elem_hint.as_ref(), Need::Own);
+                self.pop_scope();
+                Ty::Vec(Box::new(elem_ty))
             }
         }
     }
@@ -4578,7 +4702,31 @@ impl Ck<'_> {
     }
 
     fn call_value(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
-        let ty = self.check_expr(callee, None, Need::R);
+        let mut pre_arg_tys: Option<Vec<Ty>> = None;
+        let callee_hint = if let ExprKind::Closure { params, .. } = &callee.kind {
+            if params.len() == args.len() {
+                let mut tys = Vec::with_capacity(args.len());
+                for ((_, ann, _), arg) in params.iter().zip(args.iter()) {
+                    let hint = ann.as_ref().map(|t| ty_of(t, &self.generics));
+                    let got = self.check_expr(arg, hint.as_ref(), Need::Own);
+                    if let Some(w) = &hint {
+                        self.unify(w, &got, arg.span, "call");
+                    }
+                    tys.push(got);
+                }
+                let hint_ty = Ty::Closure {
+                    params: tys.clone(),
+                    ret: None,
+                };
+                pre_arg_tys = Some(tys);
+                Some(hint_ty)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ty = self.check_expr(callee, callee_hint.as_ref(), Need::R);
         let (params, ret) = match ty {
             Ty::Fn { params, ret } => (params, *ret),
             Ty::Closure {
@@ -4597,9 +4745,15 @@ impl Ck<'_> {
                 format!("expected {} arguments, found {}", params.len(), args.len()),
             );
         }
-        for (want, arg) in params.iter().zip(args.iter()) {
-            let got = self.check_expr(arg, Some(want), Need::Own);
-            self.unify(want, &got, arg.span, "call");
+        if let Some(arg_tys) = pre_arg_tys {
+            for ((want, got), arg) in params.iter().zip(arg_tys.iter()).zip(args.iter()) {
+                self.unify(want, got, arg.span, "call");
+            }
+        } else {
+            for (want, arg) in params.iter().zip(args.iter()) {
+                let got = self.check_expr(arg, Some(want), Need::Own);
+                self.unify(want, &got, arg.span, "call");
+            }
         }
         ret
     }
@@ -4740,18 +4894,35 @@ impl Ck<'_> {
         Some(Ty::Named { path, args: targs })
     }
 
-    fn is_displayable(ty: &Ty) -> bool {
-        matches!(
-            ty,
+    fn user_struct_or_enum_path(&self, path: &[String]) -> Option<Vec<String>> {
+        self.index
+            .structs
+            .iter()
+            .map(|s| &s.path)
+            .chain(
+                self.index
+                    .enums
+                    .iter()
+                    .filter(|e| e.path.as_slice() != ["Option"])
+                    .map(|e| &e.path),
+            )
+            .find(|p| *p == path || p.last() == path.last())
+            .cloned()
+    }
+
+    fn is_displayable(&self, ty: &Ty) -> bool {
+        match ty {
             Ty::Bool
-                | Ty::Byte
-                | Ty::Int
-                | Ty::Long
-                | Ty::Uint
-                | Ty::Ulong
-                | Ty::Float
-                | Ty::String
-        )
+            | Ty::Byte
+            | Ty::Int
+            | Ty::Long
+            | Ty::Uint
+            | Ty::Ulong
+            | Ty::Float
+            | Ty::String => true,
+            Ty::Named { path, .. } => self.user_struct_or_enum_path(path).is_some(),
+            _ => false,
+        }
     }
 
     // ============================================================================
@@ -4764,12 +4935,14 @@ impl Ck<'_> {
             "println" | "print" | "eprintln" => {
                 for a in args {
                     let t = self.check_expr(a, None, Need::R);
-                    if !Self::is_displayable(&t) {
+                    if !self.is_displayable(&t) {
                         self.err(
                             a.span,
                             "E_TYPE",
                             format!("{name} expects scalar or String, found {}", t.korr()),
                         );
+                    } else {
+                        self.mark_display_ty(&t);
                     }
                 }
                 Ty::Unit
@@ -4798,12 +4971,14 @@ impl Ck<'_> {
             "to_string" => {
                 if self.expect_args(args, 1, span, name) {
                     let t = self.check_expr(&args[0], None, Need::R);
-                    if !Self::is_displayable(&t) {
+                    if !self.is_displayable(&t) {
                         self.err(
                             args[0].span,
                             "E_TYPE",
                             format!("to_string expects scalar or String, found {}", t.korr()),
                         );
+                    } else {
+                        self.mark_display_ty(&t);
                     }
                 }
                 Ty::String
@@ -7001,7 +7176,25 @@ impl Ck<'_> {
     //  STRUCTS, PATTERNS & PLACES — literals, match arms, indexing, and field access
     // ============================================================================
 
-    fn check_struct(&mut self, path: &Path, fields: &[(String, Expr)], span: Span) -> Ty {
+    fn expr_is_borrowed_place(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path(p) if p.segs.len() == 1 => self
+                .lookup_local(&p.segs[0].name)
+                .is_some_and(|l| matches!(l.mode, Mode::R | Mode::W)),
+            ExprKind::Field { expr, .. } | ExprKind::Index { expr, .. } => {
+                self.expr_is_borrowed_place(expr)
+            }
+            _ => false,
+        }
+    }
+
+    fn check_struct(
+        &mut self,
+        path: &Path,
+        fields: &[(String, Expr)],
+        base: Option<&Expr>,
+        span: Span,
+    ) -> Ty {
         let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
         let id = match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
             Some(Found::Struct(id)) => id,
@@ -7028,13 +7221,40 @@ impl Ck<'_> {
             path: info.path.clone(),
             args: vec![],
         };
+        for (fname, fexpr) in fields {
+            if !info.fields.iter().any(|(n, _)| n == fname) {
+                self.check_expr(fexpr, None, Need::Own);
+                self.err(
+                    fexpr.span,
+                    "E_TYPE",
+                    format!("{} has no field {fname}", ty.korr()),
+                );
+            }
+        }
         for (fname, fty) in &info.fields {
             match fields.iter().find(|(n, _)| n == fname) {
                 Some((_, e)) => {
                     let got = self.check_expr(e, Some(fty), Need::Own);
                     self.unify(fty, &got, e.span, "field");
                 }
-                None => self.err(span, "E_TYPE", format!("missing field {fname}")),
+                None if base.is_none() => {
+                    self.err(span, "E_TYPE", format!("missing field {fname}"))
+                }
+                None => {}
+            }
+        }
+        if let Some(base_expr) = base {
+            let borrowed = self.expr_is_borrowed_place(base_expr);
+            let got = self.check_expr(
+                base_expr,
+                Some(&ty),
+                if borrowed { Need::R } else { Need::Own },
+            );
+            self.unify(&ty, &got, base_expr.span, "struct update");
+            if (borrowed || matches!(base_expr.kind, ExprKind::Index { .. }))
+                && !self.index.is_copy(&ty)
+            {
+                self.mark_clone_ty(&ty);
             }
         }
         ty
@@ -7924,57 +8144,21 @@ impl Ck<'_> {
     }
 
     fn mark_debug_ty(&mut self, ty: &Ty) {
-        match ty {
-            Ty::Named { path, args } => {
-                let canon_path = self
-                    .index
-                    .structs
-                    .iter()
-                    .find(|s| &s.path == path || s.path.last() == path.last())
-                    .map(|s| s.path.clone())
-                    .or_else(|| {
-                        self.index
-                            .enums
-                            .iter()
-                            .find(|e| &e.path == path || e.path.last() == path.last())
-                            .map(|e| e.path.clone())
-                    })
-                    .unwrap_or_else(|| path.clone());
-                if self.debug_types.insert(canon_path.clone()) {
-                    if let Some(st) = self.index.structs.iter().find(|s| s.path == canon_path) {
-                        let fields: Vec<Ty> = st.fields.iter().map(|(_, t)| t.clone()).collect();
-                        for ft in fields {
-                            self.mark_debug_ty(&ft);
-                        }
-                    } else if let Some(en) = self.index.enums.iter().find(|e| e.path == canon_path)
-                    {
-                        let variants: Vec<Ty> = en
-                            .variants
-                            .iter()
-                            .flat_map(|(_, ts)| ts.iter().cloned())
-                            .collect();
-                        for vt in variants {
-                            self.mark_debug_ty(&vt);
-                        }
-                    }
-                }
-                for a in args {
-                    self.mark_debug_ty(a);
+        mark_ty_set(self.index, ty, &mut self.debug_types);
+    }
+
+    fn mark_clone_ty(&mut self, ty: &Ty) {
+        mark_ty_set(self.index, ty, &mut self.clone_types);
+    }
+
+    fn mark_display_ty(&mut self, ty: &Ty) {
+        if let Ty::Named { path, .. } = ty {
+            if let Some(canon_path) = self.user_struct_or_enum_path(path) {
+                self.display_types.insert(canon_path.clone());
+                if !self.index.has_display(&canon_path) {
+                    mark_ty_set(self.index, ty, &mut self.debug_types);
                 }
             }
-            Ty::Vec(t) | Ty::Iter(t) | Ty::Array(t, _) | Ty::Ptr { inner: t, .. } => {
-                self.mark_debug_ty(t)
-            }
-            Ty::Result(a, b) => {
-                self.mark_debug_ty(a);
-                self.mark_debug_ty(b);
-            }
-            Ty::Union(ms) | Ty::Tuple(ms) => {
-                for m in ms {
-                    self.mark_debug_ty(m);
-                }
-            }
-            _ => {}
         }
     }
 

@@ -253,8 +253,8 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
             };
             recv_ok && expr_jit_ok_seen(ck, expr, seen) && expr_jit_ok_seen(ck, index, seen)
         }
-        ExprKind::Struct { fields, .. } => {
-            fields.iter().all(|(_, v)| expr_jit_ok_seen(ck, v, seen))
+        ExprKind::Struct { fields, base, .. } => {
+            base.is_none() && fields.iter().all(|(_, v)| expr_jit_ok_seen(ck, v, seen))
         }
         ExprKind::Match { expr, arms } => {
             if matches!(
@@ -394,7 +394,8 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
         | ExprKind::Map(_)
         | ExprKind::Coalesce { .. }
         | ExprKind::Let { .. }
-        | ExprKind::Range { .. } => false,
+        | ExprKind::Range { .. }
+        | ExprKind::ListComp { .. } => false,
     }
 }
 
@@ -732,9 +733,12 @@ fn walk_expr(
             walk_expr(ck, left, subst, out);
             walk_expr(ck, right, subst, out);
         }
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::Struct { fields, base, .. } => {
             for (_, v) in fields {
                 walk_expr(ck, v, subst, out);
+            }
+            if let Some(b) = base {
+                walk_expr(ck, b, subst, out);
             }
         }
         ExprKind::Match { expr, arms } => {
@@ -762,6 +766,15 @@ fn walk_expr(
             for it in items {
                 walk_expr(ck, it, subst, out);
             }
+        }
+        ExprKind::ListComp {
+            expr, iter, cond, ..
+        } => {
+            walk_expr(ck, iter, subst, out);
+            if let Some(c) = cond {
+                walk_expr(ck, c, subst, out);
+            }
+            walk_expr(ck, expr, subst, out);
         }
         ExprKind::Repeat { value, count } => {
             walk_expr(ck, value, subst, out);
@@ -1550,6 +1563,7 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         | ExprKind::Coalesce { .. }
         | ExprKind::Let { .. }
         | ExprKind::Range { .. }
+        | ExprKind::ListComp { .. }
         | ExprKind::Interp(_) => bcx.ins().iconst(types::I64, 0),
     }
 }

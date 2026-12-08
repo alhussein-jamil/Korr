@@ -363,6 +363,7 @@ pub enum ExprKind {
     Struct {
         path: Path,
         fields: Vec<(String, Expr)>,
+        base: Option<Box<Expr>>,
     },
     Match {
         expr: Box<Expr>,
@@ -383,6 +384,13 @@ pub enum ExprKind {
         right: Box<Expr>,
     },
     List(Vec<Expr>),
+    // List comprehension `[expr for pat in iter]` / `[expr for pat in iter if cond]`.
+    ListComp {
+        expr: Box<Expr>,
+        pat: Box<Pat>,
+        iter: Box<Expr>,
+        cond: Option<Box<Expr>>,
+    },
     // Array/list repeat literal `[val; count]`.
     Repeat {
         value: Box<Expr>,

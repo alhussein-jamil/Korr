@@ -1944,12 +1944,37 @@ fn child_rs(parent: &str, name: &str) -> String {
     }
 }
 
+fn emit_implicit_display(out: &mut Out, name: &str, generics: &[String]) {
+    let impl_gens = if generics.is_empty() {
+        String::new()
+    } else {
+        let bounds: Vec<(String, Vec<String>)> = generics
+            .iter()
+            .map(|g| (g.clone(), vec!["std::fmt::Debug".into()]))
+            .collect();
+        gen_list_bounded(generics, &bounds)
+    };
+    let ty_gens = gen_list(generics);
+    out.line(&format!(
+        "impl{impl_gens} std::fmt::Display for {name}{ty_gens} {{"
+    ));
+    out.level += 1;
+    out.line("fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {");
+    out.level += 1;
+    out.line("write!(f, \"{self:?}\")");
+    out.level -= 1;
+    out.line("}");
+    out.level -= 1;
+    out.line("}");
+}
+
 fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
     let ty = Ty::Named {
         path: vec![s.name.clone()],
         args: s.generics.iter().map(|g| Ty::Param(g.clone())).collect(),
     };
-    let has_drop = ck.index.has_drop(&join_path(prefix, &s.name));
+    let canon = join_path(prefix, &s.name);
+    let has_drop = ck.index.has_drop(&canon);
     let is_copy = !has_drop
         && (ck.index.is_copy(&ty)
             || s.fields
@@ -1958,15 +1983,18 @@ fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
     if s.repr_c {
         out.line("#[repr(C)]");
     }
-    let need_debug = ck.debug_types.contains(&join_path(prefix, &s.name));
-    let need_union = ck.union_types.contains(&join_path(prefix, &s.name));
-    match (is_copy, need_debug, need_union) {
-        (true, _, true) => out.line("#[derive(Clone, Copy, Debug, PartialEq)]"),
-        (false, _, true) => out.line("#[derive(Clone, Debug, PartialEq)]"),
-        (true, true, false) => out.line("#[derive(Clone, Copy, Debug)]"),
-        (true, false, false) => out.line("#[derive(Clone, Copy)]"),
-        (false, true, false) => out.line("#[derive(Debug)]"),
-        (false, false, false) => {}
+    let need_debug = ck.debug_types.contains(&canon);
+    let need_union = ck.union_types.contains(&canon);
+    let need_clone = !has_drop && ck.clone_types.contains(&canon);
+    match (is_copy, need_debug, need_union, need_clone) {
+        (true, _, true, _) => out.line("#[derive(Clone, Copy, Debug, PartialEq)]"),
+        (false, _, true, _) => out.line("#[derive(Clone, Debug, PartialEq)]"),
+        (true, true, false, _) => out.line("#[derive(Clone, Copy, Debug)]"),
+        (true, false, false, _) => out.line("#[derive(Clone, Copy)]"),
+        (false, true, false, true) => out.line("#[derive(Clone, Debug)]"),
+        (false, true, false, false) => out.line("#[derive(Debug)]"),
+        (false, false, false, true) => out.line("#[derive(Clone)]"),
+        (false, false, false, false) => {}
     }
     let gens = gen_list(&s.generics);
     out.line(&format!("pub struct {}{gens} {{", s.name));
@@ -1980,6 +2008,9 @@ fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
     }
     out.level -= 1;
     out.line("}");
+    if ck.display_types.contains(&canon) && !ck.index.has_display(&canon) {
+        emit_implicit_display(out, &s.name, &s.generics);
+    }
 }
 
 fn ty_mentions(ty: &Ty, name: &str) -> bool {
@@ -2033,6 +2064,10 @@ fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
     }
     out.level -= 1;
     out.line("}");
+    let canon = join_path(prefix, &e.name);
+    if ck.display_types.contains(&canon) && !ck.index.has_display(&canon) {
+        emit_implicit_display(out, &e.name, &e.generics);
+    }
 }
 
 fn gen_list(g: &[String]) -> String {
@@ -2202,6 +2237,34 @@ fn emit_param(ck: &Checked, p: &Param, generics: &[String], lower_views: bool) -
 
 fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
     let ty = ty_of(&im.ty, &[]).rust();
+    if im.trait_name.as_deref() == Some("Display")
+        && !ck
+            .index
+            .traits
+            .iter()
+            .any(|t| t.path.last().map(String::as_str) == Some("Display"))
+    {
+        out.line(&format!("impl std::fmt::Display for {ty} {{"));
+        out.level += 1;
+        out.line("fn fmt(&self, __korr_f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {");
+        out.level += 1;
+        if let Some(f) = im.fns.iter().find(|f| f.name == "fmt") {
+            if let Some(body) = &f.body {
+                out.line("let __korr_s: String = (|| -> String {");
+                out.level += 1;
+                let empty_views = ViewMap::new();
+                emit_block(out, ck, body, prefix, true, &empty_views);
+                out.level -= 1;
+                out.line("})();");
+                out.line("write!(__korr_f, \"{__korr_s}\")");
+            }
+        }
+        out.level -= 1;
+        out.line("}");
+        out.level -= 1;
+        out.line("}");
+        return;
+    }
     if let Some(trait_name) = &im.trait_name {
         out.line(&format!("impl {trait_name} for {ty} {{"));
     } else {
@@ -3067,14 +3130,19 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
                 format!("{s}?")
             }
         }
-        ExprKind::Struct { path, fields } => {
+        ExprKind::Struct { path, fields, base } => {
             let name = emit_path(path);
-            let fs = fields
+            let mut parts: Vec<String> = fields
                 .iter()
                 .map(|(n, v)| format!("{n}: {}", emit_expr(ck, v, prefix, views)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name} {{ {fs} }}")
+                .collect();
+            if let Some(base_expr) = base {
+                parts.push(format!(
+                    "..{}",
+                    emit_struct_base(ck, base_expr, prefix, views)
+                ));
+            }
+            format!("{name} {{ {} }}", parts.join(", "))
         }
         ExprKind::Range {
             start,
@@ -3176,6 +3244,47 @@ fn emit_expr_inner(ck: &Checked, e: &Expr, prefix: &[String], views: &ViewMap) -
                 format!("[{xs}]")
             } else {
                 format!("vec![{xs}]")
+            }
+        }
+        ExprKind::ListComp {
+            expr,
+            pat,
+            iter,
+            cond,
+        } => {
+            let it = emit_expr(ck, iter, prefix, views);
+            let iter_code = match ck.exprs.get(&iter.id) {
+                Some(Ty::Vec(_) | Ty::Array(_, _)) => {
+                    if matches!(
+                        iter.kind,
+                        ExprKind::Path(_)
+                            | ExprKind::Field { .. }
+                            | ExprKind::Call { .. }
+                            | ExprKind::List(_)
+                            | ExprKind::Repeat { .. }
+                            | ExprKind::Index { .. }
+                    ) && ck.place_mode.get(&iter.id) != Some(&Mode::W)
+                    {
+                        format!("{it}.iter().cloned()")
+                    } else {
+                        format!("({it}).iter().cloned()")
+                    }
+                }
+                _ => it,
+            };
+            let pat_s = emit_for_pat(pat);
+            let mut inner_views = views.clone();
+            drop_pat_views(pat, &mut inner_views);
+            let elem_s = emit_expr(ck, expr, prefix, &inner_views);
+            if let Some(c) = cond {
+                let cond_s = emit_expr(ck, c, prefix, &inner_views);
+                format!(
+                    "{{ let mut __v = Vec::new(); for {pat_s} in {iter_code} {{ if {cond_s} {{ __v.push({elem_s}); }} }} __v }}"
+                )
+            } else {
+                format!(
+                    "{{ let mut __v = Vec::new(); for {pat_s} in {iter_code} {{ __v.push({elem_s}); }} __v }}"
+                )
             }
         }
         ExprKind::Let { pat, expr } => {
@@ -4090,7 +4199,37 @@ fn emit_call(
         }
         return format!("unsafe {{ {callee_s}({args_s}) }}");
     }
-    format!("{callee_s}({args_s})")
+    if matches!(callee.kind, ExprKind::Closure { .. }) {
+        format!("({callee_s})({args_s})")
+    } else {
+        format!("{callee_s}({args_s})")
+    }
+}
+
+fn needs_field_clone(ck: &Checked, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Path(_) => matches!(ck.place_mode.get(&e.id), Some(Mode::R | Mode::W)),
+        ExprKind::Index { .. } => true,
+        ExprKind::Field { expr, .. } => needs_field_clone(ck, expr),
+        _ => false,
+    }
+}
+
+fn emit_struct_base(ck: &Checked, base: &Expr, prefix: &[String], views: &ViewMap) -> String {
+    let s = emit_expr(ck, base, prefix, views);
+    let is_copy = ck.exprs.get(&base.id).is_some_and(|t| ck.index.is_copy(t));
+    let mode = ck.place_mode.get(&base.id).copied();
+    match (is_copy, mode) {
+        (true, Some(Mode::W)) => format!("*({s})"),
+        (false, Some(Mode::R | Mode::W)) => format!("{s}.clone()"),
+        _ if !is_copy
+            && matches!(base.kind, ExprKind::Field { .. })
+            && needs_field_clone(ck, base) =>
+        {
+            format!("{s}.clone()")
+        }
+        _ => s,
+    }
 }
 
 fn emit_variant_call(

@@ -62,6 +62,7 @@ pub(crate) enum Kind {
     AndAnd,
     OrOr,
     Pipe,
+    PipeGt,
     Bang,
     FatArrow,
     ColonColon,
@@ -583,6 +584,10 @@ fn lex_one(
                 *i += 1;
                 *col += 1;
                 Kind::OrOr
+            } else if *i < b.len() && b[*i] == b'>' {
+                *i += 1;
+                *col += 1;
+                Kind::PipeGt
             } else {
                 Kind::Pipe
             }

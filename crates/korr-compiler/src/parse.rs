@@ -1877,7 +1877,7 @@ impl P {
     //  EXPRESSIONS & PRECEDENCE CLIMB — ranges down to postfix and primaries
     // ========================================================================
     // Precedence (lowest → highest):
-    //   range (`..`/`..=`) → `??` → `||` → `&&` → cmp → `^` → shift → add → mul → unary → postfix → primary
+    //   range (`..`/`..=`) → `|>` / `??` → `||` → `&&` → cmp → `^` → shift → add → mul → unary → postfix → primary
 
     fn parse_expr(&mut self) -> Expr {
         if !self.errors.is_empty() {
@@ -1904,19 +1904,64 @@ impl P {
 
     fn parse_coalesce(&mut self) -> Expr {
         let mut left = self.parse_or();
-        while self.errors.is_empty() && matches!(self.kind(), Kind::QuestionQuestion) {
-            let span = left.span;
-            self.bump();
-            let right = self.parse_or();
-            left = self.expr(
-                span,
-                ExprKind::Coalesce {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                },
-            );
+        while self.errors.is_empty() {
+            match self.kind() {
+                Kind::QuestionQuestion => {
+                    let span = left.span;
+                    self.bump();
+                    let right = self.parse_or();
+                    left = self.expr(
+                        span,
+                        ExprKind::Coalesce {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        },
+                    );
+                }
+                Kind::PipeGt => {
+                    self.bump();
+                    let right = self.parse_or();
+                    left = self.desugar_pipe(left, right);
+                }
+                _ => break,
+            }
         }
         left
+    }
+
+    fn desugar_pipe(&mut self, lhs: Expr, rhs: Expr) -> Expr {
+        if let ExprKind::Try(inner) = rhs.kind {
+            let piped = self.desugar_pipe_inner(lhs, *inner);
+            return Expr {
+                id: rhs.id,
+                span: rhs.span,
+                kind: ExprKind::Try(Box::new(piped)),
+            };
+        }
+        self.desugar_pipe_inner(lhs, rhs)
+    }
+
+    fn desugar_pipe_inner(&mut self, lhs: Expr, mut rhs: Expr) -> Expr {
+        match &mut rhs.kind {
+            ExprKind::Call {
+                args, arg_names, ..
+            } => {
+                args.insert(0, lhs);
+                arg_names.insert(0, None);
+                rhs
+            }
+            _ => {
+                let span = rhs.span;
+                self.expr(
+                    span,
+                    ExprKind::Call {
+                        callee: Box::new(rhs),
+                        args: vec![lhs],
+                        arg_names: vec![None],
+                    },
+                )
+            }
+        }
     }
 
     fn parse_or(&mut self) -> Expr {
@@ -2286,8 +2331,41 @@ impl P {
                 self.bump();
                 let mut items = Vec::new();
                 let mut repeated = None;
+                let mut comp = None;
                 while !matches!(self.kind(), Kind::RBracket | Kind::Eof) && self.errors.is_empty() {
                     items.push(self.parse_expr());
+                    if items.len() == 1 && matches!(self.kind(), Kind::KwFor) {
+                        self.bump();
+                        let pat = self.parse_pat();
+                        if matches!(self.kind(), Kind::KwIn) {
+                            self.bump();
+                        } else {
+                            self.err_here("expected in");
+                        }
+                        let iter = self.parse_expr();
+                        let cond = if matches!(self.kind(), Kind::KwIf) {
+                            self.bump();
+                            Some(Box::new(self.parse_expr()))
+                        } else {
+                            None
+                        };
+                        if matches!(self.kind(), Kind::RBracket) {
+                            self.bump();
+                        } else {
+                            self.err_here("expected ]");
+                        }
+                        let expr = items.pop().unwrap();
+                        comp = Some(self.expr(
+                            span,
+                            ExprKind::ListComp {
+                                expr: Box::new(expr),
+                                pat: Box::new(pat),
+                                iter: Box::new(iter),
+                                cond,
+                            },
+                        ));
+                        break;
+                    }
                     if items.len() == 1 && matches!(self.kind(), Kind::Semi) {
                         self.bump();
                         let count = self.parse_expr();
@@ -2312,7 +2390,7 @@ impl P {
                         break;
                     }
                 }
-                let result = if let Some(done) = repeated {
+                let result = if let Some(done) = repeated.or(comp) {
                     done
                 } else {
                     if matches!(self.kind(), Kind::RBracket) {
@@ -2374,8 +2452,17 @@ impl P {
                     }
                     self.bump();
                     let mut fields = Vec::new();
+                    let mut base = None;
                     if !matches!(self.kind(), Kind::RBrace) {
                         loop {
+                            if matches!(self.kind(), Kind::DotDot) {
+                                self.bump();
+                                base = Some(Box::new(self.parse_expr()));
+                                if matches!(self.kind(), Kind::Comma) {
+                                    self.bump();
+                                }
+                                break;
+                            }
                             let name = self.expect_ident("expected field");
                             if matches!(self.kind(), Kind::Colon) {
                                 self.bump();
@@ -2399,7 +2486,7 @@ impl P {
                     } else {
                         self.err_here("expected }");
                     }
-                    let built = self.expr(span, ExprKind::Struct { path, fields });
+                    let built = self.expr(span, ExprKind::Struct { path, fields, base });
                     self.pop_nest();
                     built
                 } else {
@@ -2656,6 +2743,7 @@ fn tok_display(kind: &Kind) -> String {
         Kind::AndAnd => "&&".into(),
         Kind::OrOr => "||".into(),
         Kind::Pipe => "|".into(),
+        Kind::PipeGt => "|>".into(),
         Kind::Bang => "!".into(),
         Kind::FatArrow => "=>".into(),
         Kind::ColonColon => "::".into(),
@@ -2748,9 +2836,12 @@ fn renumber_expr(e: &mut Expr, ids: &mut u32) {
                 renumber_expr(a, ids);
             }
         }
-        ExprKind::Struct { fields, .. } => {
+        ExprKind::Struct { fields, base, .. } => {
             for (_, v) in fields {
                 renumber_expr(v, ids);
+            }
+            if let Some(b) = base.as_mut() {
+                renumber_expr(b, ids);
             }
         }
         ExprKind::Match { expr, arms } => {
@@ -2785,6 +2876,19 @@ fn renumber_expr(e: &mut Expr, ids: &mut u32) {
         ExprKind::List(items) => {
             for it in items {
                 renumber_expr(it, ids);
+            }
+        }
+        ExprKind::ListComp {
+            expr,
+            pat,
+            iter,
+            cond,
+        } => {
+            renumber_expr(expr, ids);
+            renumber_pat(pat, ids);
+            renumber_expr(iter, ids);
+            if let Some(c) = cond.as_mut() {
+                renumber_expr(c, ids);
             }
         }
         ExprKind::Repeat { value, count }
