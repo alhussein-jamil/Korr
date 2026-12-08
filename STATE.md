@@ -2,8 +2,8 @@
 
 - **Branch:** `master`
 - **Prior committed checkpoint:** `4da4534`
-- **Language status:** v0.4 hardening in progress; not yet frozen.
-- **Current work:** Final v0.4 audit; language remains unfrozen until parity and full DoD are verified.
+- **Language status:** v0.4 hardening complete; frozen with documented Tier 1 fallback boundaries.
+- **Current work:** Complete.
 
 ## Milestones
 - [x] Baseline audit + `PLAN.md` & `STATE.md` created (`d03a520`)
@@ -12,7 +12,7 @@
 - [x] Workstream 3: Tier 1 vs. Tier 2 parity (JIT vector bounds fix + compiler and CLI parity suites)
 - [x] Workstream 4: Soundness, Ownership, Zero `E_RUST` Leaks & Fuzzing
 - [x] Workstream 5: Agent-Grade Diagnostics (`korr check --json` + 1-step `fix` suite)
-- [ ] Final DoD Gate & Freeze Verification
+- [x] Final DoD Gate & Freeze Verification
 
 ## Workstream 3 Results
 - `crates/korr-compiler/tests/parity.rs` covers JIT vector read (positive and negative OOB) and write bounds traps.
@@ -32,7 +32,7 @@
 - Regression coverage exercises entry/module file attribution, 1-based positions, and one-step fixes for typo, `mut`, `own`/`r`, Rust `->`, `&`, type-colon, `var`, `def`, and `function` syntax.
 - `E_RUST` diagnostics now retain mapped Korr locations where markers exist; otherwise they report generated Rust file/coordinates, omitting unavailable columns.
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Verify reports Tier 1 e2e at 7 ms.
-- `cargo test --workspace` and all required gates pass after diagnostic changes. Remaining language-freeze criteria are tracked under final DoD; v0.4 remains unfrozen.
+- Diagnostic milestone passed all required gates; the v0.4 language freeze is complete with the fallback boundaries below documented.
 
 ## Intentional `JIT_FALLBACK` Boundaries
 - Trait declarations/implementations, trait calls, dynamic trait boxes, trait-bounded generics, error-union lifting/wrapping, and generic signatures containing error unions.
@@ -45,3 +45,4 @@
 ## Verification
 - Baseline `./scripts/verify.sh` passed after Workstreams 1–2; Tier 1 `examples/e2e`: 15 ms.
 - Workstream 3: formatting, clippy, workspace tests, and `./scripts/verify.sh` all pass; final Tier 1 `examples/e2e`: 8 ms.
+- Final: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Tier 1 `examples/e2e`: 7 ms (<200 ms).
