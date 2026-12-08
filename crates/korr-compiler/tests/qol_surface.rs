@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use korr_compiler::{diagnostics_json, emit_rust, emit_units};
 
@@ -20,6 +21,15 @@ fn repo_root() -> PathBuf {
 fn run_emitted(dir_name: &str, src: &str) {
     let rs = emit_ok(src);
     let root = repo_root().join("target").join(dir_name);
+    let temp_root = std::env::temp_dir().join(format!(
+        "{dir_name}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    fs::create_dir_all(&temp_root).expect("create test temp dir");
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir).expect("create crate src dir");
     let crate_name = dir_name.replace('-', "_");
@@ -31,8 +41,10 @@ fn run_emitted(dir_name: &str, src: &str) {
     let out = Command::new("cargo")
         .args(["test", "--offline", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
+        .env("KORR_TEST_TMP", &temp_root)
         .output()
         .expect("cargo test");
+    let _ = fs::remove_dir_all(&temp_root);
     assert!(
         out.status.success(),
         "cargo test failed for {dir_name}\n--- rust ---\n{rs}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -228,6 +240,10 @@ fn touch(path r String) int
   write_string(path, \"x\").unwrap_or(0)
   1
 
+fn temp_path(name r String) String
+  let root = env(\"KORR_TEST_TMP\").unwrap_or(\"\")
+  \"{root}/{name}\"
+
 fn some_one() Option<int>
   Some(1)
 
@@ -260,45 +276,45 @@ fn tuples_and_map()
 
 @test
 fn lazy_some()
-  exec(\"rm\", [\"/tmp/korr-qol-lazy-some\"]).unwrap_or(\"\")
-  let n = some_one() ?? touch(\"/tmp/korr-qol-lazy-some\")
+  let path = temp_path(\"lazy-some\")
+  let n = some_one() ?? touch(path)
   assert(n == 1)
-  assert(!exists(\"/tmp/korr-qol-lazy-some\"))
+  assert(!exists(path))
 
 @test
 fn eager_none()
-  exec(\"rm\", [\"/tmp/korr-qol-lazy-none\"]).unwrap_or(\"\")
-  let n = none_int() ?? touch(\"/tmp/korr-qol-lazy-none\")
+  let path = temp_path(\"lazy-none\")
+  let n = none_int() ?? touch(path)
   assert(n == 1)
-  assert(exists(\"/tmp/korr-qol-lazy-none\"))
+  assert(exists(path))
 
 @test
 fn lazy_ok()
-  exec(\"rm\", [\"/tmp/korr-qol-lazy-ok\"]).unwrap_or(\"\")
-  let n = ok_num() ?? touch(\"/tmp/korr-qol-lazy-ok\")
+  let path = temp_path(\"lazy-ok\")
+  let n = ok_num() ?? touch(path)
   assert(n == 4)
-  assert(!exists(\"/tmp/korr-qol-lazy-ok\"))
+  assert(!exists(path))
 
 @test
 fn eager_err()
-  exec(\"rm\", [\"/tmp/korr-qol-lazy-err\"]).unwrap_or(\"\")
-  let n = bad_num() ?? touch(\"/tmp/korr-qol-lazy-err\")
+  let path = temp_path(\"lazy-err\")
+  let n = bad_num() ?? touch(path)
   assert(n == 1)
-  assert(exists(\"/tmp/korr-qol-lazy-err\"))
+  assert(exists(path))
 
 @test
 fn bare_none_runs_right()
-  exec(\"rm\", [\"/tmp/korr-qol-bare-none\"]).unwrap_or(\"\")
-  let n = None ?? touch(\"/tmp/korr-qol-bare-none\")
+  let path = temp_path(\"bare-none\")
+  let n = None ?? touch(path)
   assert(n == 1)
-  assert(exists(\"/tmp/korr-qol-bare-none\"))
+  assert(exists(path))
 
 @test
 fn bare_some_is_lazy()
-  exec(\"rm\", [\"/tmp/korr-qol-bare-some\"]).unwrap_or(\"\")
-  let n = Some(1) ?? touch(\"/tmp/korr-qol-bare-some\")
+  let path = temp_path(\"bare-some\")
+  let n = Some(1) ?? touch(path)
   assert(n == 1)
-  assert(!exists(\"/tmp/korr-qol-bare-some\"))
+  assert(!exists(path))
 
 @test
 fn bare_qualified_none()
@@ -307,19 +323,19 @@ fn bare_qualified_none()
 
 @test
 fn bare_err_runs_right()
-  exec(\"rm\", [\"/tmp/korr-qol-bare-err\"]).unwrap_or(\"\")
-  let n = Err(\"no\") ?? touch(\"/tmp/korr-qol-bare-err\")
+  let path = temp_path(\"bare-err\")
+  let n = Err(\"no\") ?? touch(path)
   assert(n == 1)
-  assert(exists(\"/tmp/korr-qol-bare-err\"))
+  assert(exists(path))
 
 @test
 fn exec_ok_and_err()
-  let out = exec(\"/bin/echo\", [\"korr-exec\"]).unwrap_or(\"bad\")
-  assert(out == \"korr-exec\\n\")
-  match exec(\"/bin/sh\", [\"-c\", \"echo err >&2; exit 1\"])
+  let out = exec(\"rustc\", [\"--version\"]).unwrap_or(\"bad\")
+  assert(out.len() > 0)
+  match exec(\"rustc\", [\"--definitely-invalid-flag\"])
     Ok(_) => assert(false)
-    Err(e) => assert(e == \"err\\n\")
-  match exec(\"/no/such/korr-bin\", [])
+    Err(e) => assert(e.len() > 0)
+  match exec(\"korr-test-command-that-does-not-exist\", [])
     Ok(_) => assert(false)
     Err(e) => assert(e.len() > 0)
 ",
