@@ -115,6 +115,14 @@ const BUILTINS: &[&str] = &[
     "now_iso",
     "glob_match",
     "regex_find",
+    "spawn_process",
+    "http_serve",
+    "flag_str",
+    "flag_int",
+    "flag_bool",
+    "log_info",
+    "log_warn",
+    "log_err",
     "size_of",
     "ptr_read",
     "ptr_write",
@@ -588,53 +596,57 @@ impl IdeSession {
     ) {
         let paren_follows = next_non_ws_char(src, line, col) == Some('(');
         if segs.len() == 1 {
-            match segs[0].as_str() {
-                "Json" => {
-                    for (name, detail, doc, snippet) in JSON_CTORS {
-                        if name.starts_with(prefix) {
-                            let (insert_text, is_snippet) =
-                                make_call_insert(name, *snippet, paren_follows);
-                            push_unique(
-                                out,
-                                IdeCompletion {
-                                    label: (*name).to_string(),
-                                    kind: "function".into(),
-                                    detail: (*detail).to_string(),
-                                    documentation: (*doc).to_string(),
-                                    insert_text,
-                                    is_snippet,
-                                    sort_text: format!("2_{name}"),
-                                },
-                            );
-                        }
-                    }
-                    return;
-                }
-                "Vec" | "HashMap" | "HashSet" => {
-                    if "new".starts_with(prefix) {
-                        let detail = match segs[0].as_str() {
-                            "Vec" => "fn new() Vec<T>",
-                            "HashMap" => "fn new() HashMap<K, V>",
-                            _ => "fn new() HashSet<T>",
-                        };
+            let ctors: Option<&[CtorSpec]> = match segs[0].as_str() {
+                "Json" => Some(JSON_CTORS),
+                "HttpResponse" => Some(HTTP_RESPONSE_CTORS),
+                "Mutex" => Some(MUTEX_CTORS),
+                "AtomicInt" => Some(ATOMIC_INT_CTORS),
+                _ => None,
+            };
+            if let Some(table) = ctors {
+                for (name, detail, doc, snippet) in table {
+                    if name.starts_with(prefix) {
                         let (insert_text, is_snippet) =
-                            make_call_insert("new", Some("new()"), paren_follows);
+                            make_call_insert(name, *snippet, paren_follows);
                         push_unique(
                             out,
                             IdeCompletion {
-                                label: "new".into(),
+                                label: (*name).to_string(),
                                 kind: "function".into(),
-                                detail: detail.into(),
-                                documentation: format!("Creates an empty {}.", segs[0]),
+                                detail: (*detail).to_string(),
+                                documentation: (*doc).to_string(),
                                 insert_text,
                                 is_snippet,
-                                sort_text: "2_new".into(),
+                                sort_text: format!("2_{name}"),
                             },
                         );
                     }
-                    return;
                 }
-                _ => {}
+                return;
+            }
+            if matches!(segs[0].as_str(), "Vec" | "HashMap" | "HashSet") {
+                if "new".starts_with(prefix) {
+                    let detail = match segs[0].as_str() {
+                        "Vec" => "fn new() Vec<T>",
+                        "HashMap" => "fn new() HashMap<K, V>",
+                        _ => "fn new() HashSet<T>",
+                    };
+                    let (insert_text, is_snippet) =
+                        make_call_insert("new", Some("new()"), paren_follows);
+                    push_unique(
+                        out,
+                        IdeCompletion {
+                            label: "new".into(),
+                            kind: "function".into(),
+                            detail: detail.into(),
+                            documentation: format!("Creates an empty {}.", segs[0]),
+                            insert_text,
+                            is_snippet,
+                            sort_text: "2_new".into(),
+                        },
+                    );
+                }
+                return;
             }
         }
 
@@ -3480,7 +3492,14 @@ fn collect_expr_names(session: &IdeSession, expr: &Expr, out: &mut HashSet<Strin
 //  COMPLETION METADATA TABLES — rich signatures, snippets, docs for stdlib/builtins
 // ============================================================================
 
-const JSON_CTORS: &[(&str, &str, &str, Option<&str>)] = &[
+type CtorSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+);
+
+const JSON_CTORS: &[CtorSpec] = &[
     (
         "obj",
         "fn obj() Json",
@@ -3524,6 +3543,41 @@ const JSON_CTORS: &[(&str, &str, &str, Option<&str>)] = &[
         Some("null()"),
     ),
 ];
+
+const HTTP_RESPONSE_CTORS: &[CtorSpec] = &[
+    (
+        "ok",
+        "fn ok(body r String) HttpResponse",
+        "Creates a 200 OK text/plain response.",
+        Some("ok($1)"),
+    ),
+    (
+        "json",
+        "fn json(j r Json) HttpResponse",
+        "Creates a 200 OK application/json response.",
+        Some("json($1)"),
+    ),
+    (
+        "with_status",
+        "fn with_status(code r int, body r String) HttpResponse",
+        "Creates an HTTP response with a custom status code.",
+        Some("with_status($1, $2)"),
+    ),
+];
+
+const MUTEX_CTORS: &[CtorSpec] = &[(
+    "new",
+    "fn new(v own T) Mutex<T>",
+    "Creates a new thread-safe Arc-backed mutex wrapping v.",
+    Some("new($1)"),
+)];
+
+const ATOMIC_INT_CTORS: &[CtorSpec] = &[(
+    "new",
+    "fn new(v r int) AtomicInt",
+    "Creates a new thread-safe Arc-backed atomic integer.",
+    Some("new($1)"),
+)];
 
 fn type_impl_key(ty: &check::Ty) -> String {
     match ty {
@@ -4230,6 +4284,94 @@ fn std_method_info(ty: &check::Ty, name: &str) -> (String, String, Option<String
                     ),
                     _ => (name, "", name),
                 },
+                "HttpRequest" => match name {
+                    "method" => (
+                        "method() String",
+                        "Returns the HTTP request method.",
+                        "method()",
+                    ),
+                    "path" => (
+                        "path() String",
+                        "Returns the request path without query string.",
+                        "path()",
+                    ),
+                    "query" => (
+                        "query() String",
+                        "Returns the query string after '?'.",
+                        "query()",
+                    ),
+                    "header" => (
+                        "header(k r String) Option<String>",
+                        "Looks up a request header case-insensitively.",
+                        "header($1)",
+                    ),
+                    "body" => ("body() String", "Returns the request body.", "body()"),
+                    _ => (name, "", name),
+                },
+                "Child" => match name {
+                    "pid" => ("pid() int", "Returns the child process ID.", "pid()"),
+                    "wait" => (
+                        "wait() int!Error",
+                        "Waits for the child to exit and returns its status code (-1 on signal).",
+                        "wait()",
+                    ),
+                    "kill" => ("kill() int!Error", "Kills the child process.", "kill()"),
+                    "stdout_read" => (
+                        "stdout_read() String!Error",
+                        "Reads all output from child stdout.",
+                        "stdout_read()",
+                    ),
+                    "stdin_write" => (
+                        "stdin_write(s r String) int!Error",
+                        "Writes s to child stdin and closes stdin.",
+                        "stdin_write($1)",
+                    ),
+                    _ => (name, "", name),
+                },
+                "Mutex" => {
+                    let t = args
+                        .first()
+                        .map(check::Ty::korr)
+                        .unwrap_or_else(|| "T".into());
+                    let (detail, doc, snip) = match name {
+                        "lock_get" => (
+                            format!("lock_get() {t}"),
+                            "Locks the mutex and returns a clone of the inner value.",
+                            "lock_get()",
+                        ),
+                        "lock_set" => (
+                            format!("lock_set(v own {t})"),
+                            "Locks the mutex and replaces the inner value.",
+                            "lock_set($1)",
+                        ),
+                        "clone" => (
+                            format!("clone() Mutex<{t}>"),
+                            "Clones the shared mutex handle.",
+                            "clone()",
+                        ),
+                        _ => (name.to_string(), "", name),
+                    };
+                    return (detail, doc.to_string(), Some(snip.to_string()));
+                }
+                "AtomicInt" => match name {
+                    "load" => (
+                        "load() int",
+                        "Atomically loads the current integer value.",
+                        "load()",
+                    ),
+                    "store" => ("store(v r int)", "Atomically stores v.", "store($1)"),
+                    "fetch_add" => (
+                        "fetch_add(n r int) int",
+                        "Atomically adds n and returns the previous value.",
+                        "fetch_add($1)",
+                    ),
+                    "clone" => (
+                        "clone() AtomicInt",
+                        "Clones the shared atomic integer handle.",
+                        "clone()",
+                    ),
+                    _ => (name, "", name),
+                },
                 _ => (name, "", name),
             }
         }
@@ -4370,6 +4512,14 @@ fn builtin_info(name: &str) -> (String, String, Option<&'static str>) {
         "now_iso" => ("fn now_iso() String", "Returns the current UTC timestamp in ISO-8601 format.", Some("now_iso()")),
         "glob_match" => ("fn glob_match(pat r String, text r String) bool", "Matches text against a glob pattern.", Some("glob_match($1, $2)")),
         "regex_find" => ("fn regex_find(pat r String, text r String) Option<String>", "Finds the first regex match in text.", Some("regex_find($1, $2)")),
+        "spawn_process" => ("fn spawn_process(cmd r String, args r Vec<String>) Child!Error", "Spawns a child process with piped stdin and stdout.", Some("spawn_process($1, $2)")),
+        "http_serve" => ("fn http_serve(addr r String, handler fn(HttpRequest) HttpResponse) int!Error", "Starts an HTTP/1.1 server bound to addr.", Some("http_serve($1, $2)")),
+        "flag_str" => ("fn flag_str(name r String, default r String) String", "Parses a string CLI flag (--name val or --name=val).", Some("flag_str($1, $2)")),
+        "flag_int" => ("fn flag_int(name r String, default r int) int", "Parses an integer CLI flag (--name val or --name=val).", Some("flag_int($1, $2)")),
+        "flag_bool" => ("fn flag_bool(name r String) bool", "Returns true if --name is passed on the command line.", Some("flag_bool($1)")),
+        "log_info" => ("fn log_info(msg r String)", "Writes a timestamped [INFO] log line to stderr.", Some("log_info($1)")),
+        "log_warn" => ("fn log_warn(msg r String)", "Writes a timestamped [WARN] log line to stderr.", Some("log_warn($1)")),
+        "log_err" => ("fn log_err(msg r String)", "Writes a timestamped [ERROR] log line to stderr.", Some("log_err($1)")),
         "size_of" => ("fn size_of<T>() int", "Returns the byte size of type T.", Some("size_of<$1>()")),
         "ptr_read" => ("fn ptr_read(ptr r *const T) T", "Unsafe: reads a value from a raw pointer.", Some("ptr_read($1)")),
         "ptr_write" => ("fn ptr_write(ptr r *mut T, val own T)", "Unsafe: writes a value through a mutable raw pointer.", Some("ptr_write($1, $2)")),

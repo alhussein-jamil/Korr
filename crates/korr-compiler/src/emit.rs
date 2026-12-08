@@ -472,6 +472,13 @@ pub fn korr_tcp_connect(addr: &str) -> Result<KorrTcpStream, String> {
         .map(KorrTcpStream)
         .map_err(|e| e.to_string())
 }
+fn korr_header_lookup(headers: &[(String, String)], k: &str) -> Option<String> {
+    let needle = k.to_ascii_lowercase();
+    headers
+        .iter()
+        .find(|(hk, _)| *hk == needle)
+        .map(|(_, v)| v.clone())
+}
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct KorrHttpResponse {
@@ -481,6 +488,22 @@ pub struct KorrHttpResponse {
 }
 #[allow(dead_code)]
 impl KorrHttpResponse {
+    pub fn ok(body: &str) -> Self {
+        Self::with_type(200, "text/plain", body.to_string())
+    }
+    pub fn json(j: &KorrJson) -> Self {
+        Self::with_type(200, "application/json", korr_json_stringify(j))
+    }
+    pub fn with_status(code: i32, body: &str) -> Self {
+        Self::with_type(code, "text/plain", body.to_string())
+    }
+    fn with_type(status: i32, content_type: &str, body: String) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".to_string(), content_type.to_string())],
+            body,
+        }
+    }
     pub fn status(&self) -> i32 {
         self.status
     }
@@ -488,11 +511,7 @@ impl KorrHttpResponse {
         self.body.clone()
     }
     pub fn header(&self, k: &str) -> Option<String> {
-        let needle = k.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(hk, _)| *hk == needle)
-            .map(|(_, v)| v.clone())
+        korr_header_lookup(&self.headers, k)
     }
 }
 fn korr_find_hdr_end(raw: &[u8]) -> Option<(usize, usize)> {
@@ -1679,6 +1698,305 @@ pub fn korr_par_map<T: Clone + Sync, U: Send, F: Fn(T) -> U + Sync>(xs: &[T], f:
         out.append(&mut p);
     }
     out
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct KorrHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+#[allow(dead_code)]
+impl KorrHttpRequest {
+    pub fn method(&self) -> String {
+        self.method.clone()
+    }
+    pub fn path(&self) -> String {
+        self.path.clone()
+    }
+    pub fn query(&self) -> String {
+        self.query.clone()
+    }
+    pub fn header(&self, k: &str) -> Option<String> {
+        korr_header_lookup(&self.headers, k)
+    }
+    pub fn body(&self) -> String {
+        self.body.clone()
+    }
+}
+fn korr_read_http_request(stream: &mut std::net::TcpStream) -> Result<KorrHttpRequest, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let (hdr_end, sep) = loop {
+        if let Some(found) = korr_find_hdr_end(&buf) {
+            break found;
+        }
+        if buf.len() > 65536 {
+            return Err("http headers too large".into());
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return Err("unexpected eof".into()),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..hdr_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("").trim_end_matches('\r');
+    let mut parts = req_line.split_whitespace();
+    let method = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing method".to_string())?
+        .to_string();
+    let target = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing target".to_string())?;
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    let mut headers = Vec::new();
+    let mut content_len: usize = 0;
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once(':') {
+            let lk = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if lk == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+            headers.push((lk, val));
+        }
+    }
+    let body_start = hdr_end + sep;
+    while buf.len().saturating_sub(body_start) < content_len {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let body_end = (body_start + content_len).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
+    Ok(KorrHttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+fn korr_write_http_response(
+    stream: &mut std::net::TcpStream,
+    resp: &KorrHttpResponse,
+) -> Result<(), String> {
+    use std::io::Write;
+    let reason = match resp.status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", resp.status);
+    for (k, v) in &resp.headers {
+        if !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("connection") {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.body.len()
+    ));
+    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(resp.body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_http_serve<F>(addr: &str, handler: F) -> Result<i32, String>
+where
+    F: Fn(KorrHttpRequest) -> KorrHttpResponse + Sync,
+{
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| e.to_string())?;
+    let handler_ref = &handler;
+    std::thread::scope(|s| {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            s.spawn(move || {
+                if let Ok(req) = korr_read_http_request(&mut stream) {
+                    let resp = handler_ref(req);
+                    let _ = korr_write_http_response(&mut stream, &resp);
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    Ok(0)
+}
+
+#[allow(dead_code)]
+pub struct KorrChild(pub std::sync::Mutex<std::process::Child>);
+#[allow(dead_code)]
+impl KorrChild {
+    pub fn pid(&self) -> i32 {
+        self.0.lock().map(|c| c.id() as i32).unwrap_or(0)
+    }
+    pub fn wait(&self) -> Result<i32, String> {
+        let mut guard = self.0.lock().map_err(|_| "child lock poisoned".to_string())?;
+        let status = guard.wait().map_err(|e| e.to_string())?;
+        Ok(status.code().unwrap_or(-1))
+    }
+    pub fn kill(&self) -> Result<i32, String> {
+        let mut guard = self.0.lock().map_err(|_| "child lock poisoned".to_string())?;
+        guard.kill().map(|_| 0).map_err(|e| e.to_string())
+    }
+    pub fn stdout_read(&self) -> Result<String, String> {
+        use std::io::Read;
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| "child lock poisoned".to_string())?
+            .stdout
+            .take()
+            .ok_or_else(|| "stdout already read".to_string())?;
+        let mut s = String::new();
+        out.read_to_string(&mut s).map(|_| s).map_err(|e| e.to_string())
+    }
+    pub fn stdin_write(&self, s: &str) -> Result<i32, String> {
+        use std::io::Write;
+        let mut stdin = self
+            .0
+            .lock()
+            .map_err(|_| "child lock poisoned".to_string())?
+            .stdin
+            .take()
+            .ok_or_else(|| "stdin already closed".to_string())?;
+        stdin.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        Ok(i32::try_from(s.len()).unwrap_or(i32::MAX))
+    }
+}
+#[allow(dead_code)]
+pub fn korr_spawn_process(cmd: &str, args: &[String]) -> Result<KorrChild, String> {
+    std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map(|c| KorrChild(std::sync::Mutex::new(c)))
+        .map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
+pub struct KorrMutex<T>(pub std::sync::Arc<std::sync::Mutex<T>>);
+impl<T> Clone for KorrMutex<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+#[allow(dead_code)]
+impl<T> KorrMutex<T> {
+    pub fn new(v: T) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(v)))
+    }
+    pub fn lock_set(&self, v: T) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = v;
+    }
+}
+#[allow(dead_code)]
+impl<T: Clone> KorrMutex<T> {
+    pub fn lock_get(&self) -> T {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct KorrAtomicInt(pub std::sync::Arc<std::sync::atomic::AtomicI32>);
+#[allow(dead_code)]
+impl KorrAtomicInt {
+    pub fn new(v: i32) -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicI32::new(v)))
+    }
+    pub fn load(&self) -> i32 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn store(&self, v: i32) {
+        self.0.store(v, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn fetch_add(&self, n: i32) -> i32 {
+        self.0.fetch_add(n, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn korr_flag_name(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_string()
+    } else {
+        format!("--{name}")
+    }
+}
+fn korr_find_flag(name: &str) -> Option<String> {
+    let flag = korr_flag_name(name);
+    let eq = format!("{flag}=");
+    let mut args = std::env::args().skip(1);
+    let mut found = None;
+    while let Some(a) = args.next() {
+        if let Some(val) = a.strip_prefix(&eq) {
+            found = Some(val.to_string());
+        } else if a == flag {
+            if let Some(val) = args.next() {
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+#[allow(dead_code)]
+pub fn korr_flag_str(name: &str, default: &str) -> String {
+    korr_find_flag(name).unwrap_or_else(|| default.to_string())
+}
+#[allow(dead_code)]
+pub fn korr_flag_int(name: &str, default: i32) -> i32 {
+    korr_find_flag(name)
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(default)
+}
+#[allow(dead_code)]
+pub fn korr_flag_bool(name: &str) -> bool {
+    let flag = korr_flag_name(name);
+    let eq = format!("{flag}=");
+    let mut found = false;
+    for a in std::env::args().skip(1) {
+        if a == flag {
+            found = true;
+        } else if let Some(val) = a.strip_prefix(&eq) {
+            found = matches!(val, "true" | "1" | "yes");
+        }
+    }
+    found
+}
+#[allow(dead_code)]
+pub fn korr_log(level: &str, msg: &str) {
+    eprintln!("[{level}] {} {msg}", korr_now_iso());
 }
 
 "#;
@@ -3821,9 +4139,59 @@ fn emit_std_method(
         {
             format!("{r}.header({})", str_arg(0))
         }
+        (Ty::Named { path, .. }, "method" | "path" | "query" | "body")
+            if path.last().map(String::as_str) == Some("HttpRequest") =>
+        {
+            format!("{r}.{name}()")
+        }
+        (Ty::Named { path, .. }, "header")
+            if path.last().map(String::as_str) == Some("HttpRequest") =>
+        {
+            format!("{r}.header({})", str_arg(0))
+        }
+        (Ty::Named { path, .. }, "pid" | "wait" | "kill" | "stdout_read")
+            if path.last().map(String::as_str) == Some("Child") =>
+        {
+            format!("{r}.{name}()")
+        }
+        (Ty::Named { path, .. }, "stdin_write")
+            if path.last().map(String::as_str) == Some("Child") =>
+        {
+            format!("{r}.stdin_write({})", str_arg(0))
+        }
+        (Ty::Named { path, .. }, "lock_get" | "clone")
+            if path.last().map(String::as_str) == Some("Mutex") =>
+        {
+            format!("{r}.{name}()")
+        }
+        (Ty::Named { path, .. }, "lock_set")
+            if path.last().map(String::as_str) == Some("Mutex") =>
+        {
+            format!("{r}.lock_set({a0})")
+        }
+        (Ty::Named { path, .. }, "load" | "clone")
+            if path.last().map(String::as_str) == Some("AtomicInt") =>
+        {
+            format!("{r}.{name}()")
+        }
+        (Ty::Named { path, .. }, "store" | "fetch_add")
+            if path.last().map(String::as_str) == Some("AtomicInt") =>
+        {
+            format!("{r}.{name}({a0})")
+        }
         _ => return None,
     };
     Some(text)
+}
+
+fn path_takes_ref_first(ck: &Checked, expr: &Expr) -> bool {
+    let ExprKind::Path(p) = &expr.kind else {
+        return false;
+    };
+    let names: Vec<String> = p.segs.iter().map(|s| s.name.clone()).collect();
+    ck.funcs_named(&names)
+        .and_then(|f| f.params.first())
+        .is_some_and(|param| param.mode == Mode::R && !ck.index.is_copy(&param.ty))
 }
 
 fn emit_call(
@@ -4095,6 +4463,73 @@ fn emit_call(
                 "temp_dir" => Some("korr_temp_dir()".into()),
                 "stdin_read_all" => Some("korr_stdin_read_all()".into()),
                 "env_vars" => Some("korr_env_vars()".into()),
+                "spawn_process" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let s1 = args
+                        .get(1)
+                        .map(|a| emit_as_slice(ck, a, prefix, views))
+                        .unwrap_or_else(|| "&[]".into());
+                    Some(format!("korr_spawn_process({s0}, {s1})"))
+                }
+                "http_serve" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let h = args
+                        .get(1)
+                        .map(|a| {
+                            let raw = emit_expr(ck, a, prefix, views);
+                            if path_takes_ref_first(ck, a) {
+                                format!("|__req| {raw}(&__req)")
+                            } else {
+                                raw
+                            }
+                        })
+                        .unwrap_or_default();
+                    Some(format!("korr_http_serve({s0}, {h})"))
+                }
+                "flag_str" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let s1 = args
+                        .get(1)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_flag_str({s0}, {s1})"))
+                }
+                "flag_int" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    let d = rendered.get(1).cloned().unwrap_or_else(|| "0".into());
+                    Some(format!("korr_flag_int({s0}, {d})"))
+                }
+                "flag_bool" => {
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_flag_bool({s0})"))
+                }
+                "log_info" | "log_warn" | "log_err" => {
+                    let lvl = match name {
+                        "log_info" => "INFO",
+                        "log_warn" => "WARN",
+                        _ => "ERROR",
+                    };
+                    let s0 = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    Some(format!("korr_log(\"{lvl}\", {s0})"))
+                }
                 _ => None,
             };
             if let Some(text) = builtin {
@@ -4137,6 +4572,54 @@ fn emit_call(
                         .map(|a| emit_expr(ck, a, prefix, views))
                         .unwrap_or_default();
                     return format!("KorrJson::{ctor}({a})");
+                }
+                _ => {}
+            }
+        }
+        if p.segs.len() == 2 && p.segs[0].name == "Mutex" && p.segs[1].name == "new" {
+            let v = args
+                .first()
+                .map(|a| emit_expr(ck, a, prefix, views))
+                .unwrap_or_default();
+            if let Some(t) = p.segs[0].tys.first() {
+                return format!("KorrMutex::<{}>::new({v})", ty_of(t, &[]).rust());
+            }
+            return format!("KorrMutex::new({v})");
+        }
+        if p.segs.len() == 2 && p.segs[0].name == "AtomicInt" && p.segs[1].name == "new" {
+            let v = args
+                .first()
+                .map(|a| emit_expr(ck, a, prefix, views))
+                .unwrap_or_else(|| "0".into());
+            return format!("KorrAtomicInt::new({v})");
+        }
+        if p.segs.len() == 2 && p.segs[0].name == "HttpResponse" {
+            let ctor = p.segs[1].name.as_str();
+            match ctor {
+                "ok" => {
+                    let s = args
+                        .first()
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    return format!("KorrHttpResponse::ok({s})");
+                }
+                "json" => {
+                    let j = args
+                        .first()
+                        .map(|a| emit_as_ref(ck, a, prefix, views))
+                        .unwrap_or_default();
+                    return format!("KorrHttpResponse::json({j})");
+                }
+                "with_status" => {
+                    let code = args
+                        .first()
+                        .map(|a| emit_expr(ck, a, prefix, views))
+                        .unwrap_or_else(|| "200".into());
+                    let s = args
+                        .get(1)
+                        .map(|a| emit_as_str(ck, a, prefix, views))
+                        .unwrap_or_else(|| "\"\"".into());
+                    return format!("KorrHttpResponse::with_status({code}, {s})");
                 }
                 _ => {}
             }

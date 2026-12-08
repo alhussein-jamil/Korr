@@ -1,0 +1,43 @@
+// REST JSON API showcase using CLI flags, atomic request counter, logging, and http_serve.
+
+fn json_status(status r String, hits r int) Json
+  let mut obj = Json::obj()
+  obj.set("status", Json::str(status))
+  obj.set("requests", Json::int(hits))
+  obj
+
+fn route(req r HttpRequest, hits r AtomicInt, verbose r bool) HttpResponse
+  let n = hits.fetch_add(1) + 1
+  let m = req.method()
+  let p = req.path()
+  if verbose
+    log_info("#{n} {m} {p}")
+  if m == "GET" && p == "/health"
+    return HttpResponse::json(json_status("ok", n))
+  if m == "GET" && p == "/stats"
+    let mut obj = json_status("stats", n)
+    obj.set("query", Json::str(req.query()))
+    return HttpResponse::json(obj)
+  if m == "POST" && p == "/echo"
+    let mut obj = Json::obj()
+    obj.set("requests", Json::int(n))
+    match json_parse(req.body())
+      Ok(parsed) =>
+        obj.set("data", parsed)
+      Err(_) =>
+        obj.set("raw", Json::str(req.body()))
+    return HttpResponse::json(obj)
+  if m == "GET" && p == "/ping"
+    return HttpResponse::ok("pong")
+  log_warn("404 {m} {p}")
+  HttpResponse::with_status(404, "not found")
+
+fn main() int!Error
+  let host = flag_str("host", "127.0.0.1")
+  let port = flag_int("port", 8080)
+  let verbose = flag_bool("verbose")
+  let addr = "{host}:{port}"
+  let hits = AtomicInt::new(0)
+  log_info("http_api listening on http://{addr}")
+  http_serve(addr, |req| route(req, hits, verbose))?
+  Ok(0)

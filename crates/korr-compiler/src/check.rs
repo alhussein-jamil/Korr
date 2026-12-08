@@ -144,6 +144,15 @@ impl Ty {
                 } else if path.last().map(String::as_str) == Some("HttpResponse") && args.is_empty()
                 {
                     "KorrHttpResponse".into()
+                } else if path.last().map(String::as_str) == Some("HttpRequest") && args.is_empty()
+                {
+                    "KorrHttpRequest".into()
+                } else if path.last().map(String::as_str) == Some("Child") && args.is_empty() {
+                    "KorrChild".into()
+                } else if path.last().map(String::as_str) == Some("Mutex") {
+                    format!("KorrMutex<{args_s}>")
+                } else if path.last().map(String::as_str) == Some("AtomicInt") && args.is_empty() {
+                    "KorrAtomicInt".into()
                 } else if args.is_empty() {
                     path.join("::")
                 } else {
@@ -1168,6 +1177,10 @@ pub(crate) fn std_methods(ty: &Ty) -> Vec<&'static str> {
             ],
             Some("UdpSocket") => vec!["local_addr", "send_to", "recv_from"],
             Some("HttpResponse") => vec!["status", "body", "header"],
+            Some("HttpRequest") => vec!["method", "path", "query", "header", "body"],
+            Some("Child") => vec!["pid", "wait", "kill", "stdout_read", "stdin_write"],
+            Some("Mutex") => vec!["lock_get", "lock_set", "clone"],
+            Some("AtomicInt") => vec!["load", "store", "fetch_add", "clone"],
             _ => vec![],
         },
         Ty::Float => vec![
@@ -1539,6 +1552,27 @@ pub(crate) fn builtin_hover(name: &str) -> &'static str {
         "now_iso" => "fn now_iso() String",
         "glob_match" => "fn glob_match(pat r String, text r String) bool",
         "regex_find" => "fn regex_find(pat r String, text r String) Option<String>",
+        "spawn_process" => "fn spawn_process(cmd r String, args r Vec<String>) Child!Error",
+        "http_serve" => "fn http_serve(addr r String, handler fn(HttpRequest) HttpResponse) int!Error",
+        "flag_str" => "fn flag_str(name r String, default r String) String",
+        "flag_int" => "fn flag_int(name r String, default r int) int",
+        "flag_bool" => "fn flag_bool(name r String) bool",
+        "log_info" => "fn log_info(msg r String)",
+        "log_warn" => "fn log_warn(msg r String)",
+        "log_err" => "fn log_err(msg r String)",
+        "method" => "method() String",
+        "path" => "path() String",
+        "query" => "query() String",
+        "pid" => "pid() int",
+        "wait" => "wait() int!Error",
+        "kill" => "kill() int!Error",
+        "stdout_read" => "stdout_read() String!Error",
+        "stdin_write" => "stdin_write(s r String) int!Error",
+        "lock_get" => "lock_get() T",
+        "lock_set" => "lock_set(v own T)",
+        "load" => "load() int",
+        "store" => "store(v r int)",
+        "fetch_add" => "fetch_add(n r int) int",
         "status" => "status() int",
         "body" => "body() String",
         "header" => "header(k r String) Option<String>",
@@ -4201,6 +4235,14 @@ impl Ck<'_> {
                         | "glob_match"
                         | "regex_find"
                         | "cpu_count"
+                        | "spawn_process"
+                        | "http_serve"
+                        | "flag_str"
+                        | "flag_int"
+                        | "flag_bool"
+                        | "log_info"
+                        | "log_warn"
+                        | "log_err"
                 )
             {
                 self.reject_named_args(arg_names, span);
@@ -4385,6 +4427,93 @@ impl Ck<'_> {
                     return Ty::Json;
                 }
             }
+            if path.segs.len() == 2 && path.segs[0].name == "Mutex" && path.segs[1].name == "new" {
+                self.reject_named_args(arg_names, span);
+                let mut inner = if let Some(t) = path.segs[0].tys.first() {
+                    let ty = ty_of(t, &self.generics);
+                    self.validate_ty(&ty, span);
+                    ty
+                } else {
+                    match expected {
+                        Some(Ty::Named { path, args })
+                            if path.last().map(String::as_str) == Some("Mutex")
+                                && args.len() == 1 =>
+                        {
+                            args[0].clone()
+                        }
+                        _ => Ty::Infer,
+                    }
+                };
+                if path.segs[0].tys.len() > 1 {
+                    self.err(
+                        span,
+                        "E_TYPE",
+                        "Mutex::new takes at most 1 type argument".into(),
+                    );
+                }
+                if self.expect_args(args, 1, span, "Mutex::new") {
+                    let hint = if inner == Ty::Infer {
+                        None
+                    } else {
+                        Some(&inner)
+                    };
+                    let got = self.check_expr(&args[0], hint, Need::Own);
+                    if inner == Ty::Infer {
+                        inner = got;
+                    } else {
+                        self.unify(&inner, &got, args[0].span, "Mutex::new");
+                    }
+                }
+                self.mark_clone_ty(&inner);
+                let ty = named1("Mutex", inner);
+                self.exprs.insert(callee.id, ty.clone());
+                return ty;
+            }
+            if path.segs.len() == 2
+                && path.segs[0].name == "AtomicInt"
+                && path.segs[1].name == "new"
+            {
+                self.reject_named_args(arg_names, span);
+                if self.expect_args(args, 1, span, "AtomicInt::new") {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, "AtomicInt::new");
+                }
+                let ty = Ty::Named {
+                    path: vec!["AtomicInt".into()],
+                    args: vec![],
+                };
+                self.exprs.insert(callee.id, ty.clone());
+                return ty;
+            }
+            if path.segs.len() == 2 && path.segs[0].name == "HttpResponse" {
+                let ctor = path.segs[1].name.as_str();
+                if matches!(ctor, "ok" | "json" | "with_status") {
+                    self.reject_named_args(arg_names, span);
+                    let fname = format!("HttpResponse::{ctor}");
+                    match ctor {
+                        "ok" | "json" => {
+                            let want = if ctor == "ok" { Ty::String } else { Ty::Json };
+                            if self.expect_args(args, 1, span, &fname) {
+                                let t = self.check_expr(&args[0], Some(&want), Need::R);
+                                self.unify(&want, &t, args[0].span, &fname);
+                            }
+                        }
+                        "with_status" if self.expect_args(args, 2, span, &fname) => {
+                            let c = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                            self.unify(&Ty::Int, &c, args[0].span, &fname);
+                            let b = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                            self.unify(&Ty::String, &b, args[1].span, &fname);
+                        }
+                        _ => {}
+                    }
+                    let ty = Ty::Named {
+                        path: vec!["HttpResponse".into()],
+                        args: vec![],
+                    };
+                    self.exprs.insert(callee.id, ty.clone());
+                    return ty;
+                }
+            }
             if path.segs.len() == 1 && self.lookup_local(&path.segs[0].name).is_some() {
                 self.reject_named_args(arg_names, span);
                 return self.call_value(callee, args, span);
@@ -4484,6 +4613,14 @@ impl Ck<'_> {
                     "now_iso",
                     "glob_match",
                     "regex_find",
+                    "spawn_process",
+                    "http_serve",
+                    "flag_str",
+                    "flag_int",
+                    "flag_bool",
+                    "log_info",
+                    "log_warn",
+                    "log_err",
                 ];
                 let user_fns = self
                     .index
@@ -5321,6 +5458,75 @@ impl Ck<'_> {
                 }
                 self.option_of(Ty::String)
             }
+            "spawn_process" => {
+                if self.expect_args(args, 2, span, name) {
+                    let c = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &c, args[0].span, name);
+                    let v_want = Ty::Vec(Box::new(Ty::String));
+                    let v = self.check_expr(&args[1], Some(&v_want), Need::R);
+                    self.unify(&v_want, &v, args[1].span, name);
+                }
+                Ty::Result(
+                    Box::new(Ty::Named {
+                        path: vec!["Child".into()],
+                        args: vec![],
+                    }),
+                    Box::new(Ty::String),
+                )
+            }
+            "http_serve" => {
+                if self.expect_args(args, 2, span, name) {
+                    let a = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &a, args[0].span, name);
+                    let req_ty = Ty::Named {
+                        path: vec!["HttpRequest".into()],
+                        args: vec![],
+                    };
+                    let resp_ty = Ty::Named {
+                        path: vec!["HttpResponse".into()],
+                        args: vec![],
+                    };
+                    let want_fn = Ty::Fn {
+                        params: vec![req_ty],
+                        ret: Box::new(resp_ty),
+                    };
+                    let got = self.check_expr(&args[1], Some(&want_fn), Need::Own);
+                    self.unify(&want_fn, &got, args[1].span, name);
+                }
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String))
+            }
+            "flag_str" => {
+                if self.expect_args(args, 2, span, name) {
+                    let n = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &n, args[0].span, name);
+                    let d = self.check_expr(&args[1], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &d, args[1].span, name);
+                }
+                Ty::String
+            }
+            "flag_int" => {
+                if self.expect_args(args, 2, span, name) {
+                    let n = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &n, args[0].span, name);
+                    let d = self.check_expr(&args[1], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &d, args[1].span, name);
+                }
+                Ty::Int
+            }
+            "flag_bool" => {
+                if self.expect_args(args, 1, span, name) {
+                    let n = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &n, args[0].span, name);
+                }
+                Ty::Bool
+            }
+            "log_info" | "log_warn" | "log_err" => {
+                if self.expect_args(args, 1, span, name) {
+                    let m = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &m, args[0].span, name);
+                }
+                Ty::Unit
+            }
             "keys" => {
                 if let Some(a) = args.first() {
                     let t = self.check_expr(a, None, Need::R);
@@ -5914,6 +6120,18 @@ impl Ck<'_> {
             }
             if path.last().map(String::as_str) == Some("HttpResponse") && targs.is_empty() {
                 return self.http_response_method(recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("HttpRequest") && targs.is_empty() {
+                return self.http_request_method(recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("Child") && targs.is_empty() {
+                return self.child_method(recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("Mutex") && targs.len() == 1 {
+                return self.mutex_method(&targs[0], recv, name, args, span);
+            }
+            if path.last().map(String::as_str) == Some("AtomicInt") && targs.is_empty() {
+                return self.atomic_int_method(recv, name, args, span);
             }
         }
         if let Ty::Result(ok, err) = base {
@@ -6949,6 +7167,133 @@ impl Ck<'_> {
                     self.unify(&Ty::String, &got, args[0].span, name);
                 }
                 Some(self.option_of(Ty::String))
+            }
+            _ => None,
+        }
+    }
+
+    fn http_request_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "method" | "path" | "query" | "body" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::String)
+            }
+            "header" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &got, args[0].span, name);
+                }
+                Some(self.option_of(Ty::String))
+            }
+            _ => None,
+        }
+    }
+
+    fn child_method(&mut self, recv: &Expr, name: &str, args: &[Expr], span: Span) -> Option<Ty> {
+        match name {
+            "pid" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Int)
+            }
+            "wait" | "kill" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+            }
+            "stdout_read" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+            }
+            "stdin_write" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::String), Need::R);
+                    self.unify(&Ty::String, &got, args[0].span, name);
+                }
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
+            }
+            _ => None,
+        }
+    }
+
+    fn mutex_method(
+        &mut self,
+        inner: &Ty,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "lock_get" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                self.mark_clone_ty(inner);
+                Some(inner.clone())
+            }
+            "lock_set" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(inner), Need::Own);
+                    self.unify(inner, &got, args[0].span, name);
+                }
+                Some(Ty::Unit)
+            }
+            "clone" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(named1("Mutex", inner.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn atomic_int_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "load" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Int)
+            }
+            "store" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Some(Ty::Unit)
+            }
+            "fetch_add" => {
+                self.reborrow(recv, Need::R);
+                if self.expect_args(args, 1, span, name) {
+                    let got = self.check_expr(&args[0], Some(&Ty::Int), Need::Read);
+                    self.unify(&Ty::Int, &got, args[0].span, name);
+                }
+                Some(Ty::Int)
+            }
+            "clone" => {
+                self.reborrow(recv, Need::R);
+                self.expect_args(args, 0, span, name);
+                Some(Ty::Named {
+                    path: vec!["AtomicInt".into()],
+                    args: vec![],
+                })
             }
             _ => None,
         }
