@@ -1893,43 +1893,67 @@ fn rustc_json(stdout: &str, src: &Path) -> String {
             ));
             continue;
         };
-        let rs = fs::read_to_string(src.join(&file)).unwrap_or_default();
-        let (kr_file, kl, kc) = map_rust_span(&rs, line_no);
+        let column_no = json_num(line, "column_start");
+        let generated_path = src.join(&file);
+        let rs = fs::read_to_string(&generated_path).ok();
+        let mapped = rs.as_deref().and_then(|rs| map_rust_span(rs, line_no));
+        let (diag_file, kl, kc) = match mapped {
+            Some((Some(kr_file), kl, kc)) => (kr_file, kl, Some(kc)),
+            Some((None, kl, kc)) => (
+                rust_source_to_korr_file(&file).unwrap_or_else(|| file.clone()),
+                kl,
+                Some(kc),
+            ),
+            None => (file.clone(), line_no, column_no),
+        };
         if n > 0 {
             body.push(',');
         }
         n += 1;
-        if let Some(f) = kr_file {
-            body.push_str(&format!(
-                "{{\"code\":\"E_RUST\",\"file\":\"{}\",\"line\":{kl},\"col\":{kc},\"message\":\"{}\"}}",
-                escape_json(&f),
-                escape_json(&msg)
-            ));
-        } else {
-            body.push_str(&format!(
-                "{{\"code\":\"E_RUST\",\"line\":{kl},\"col\":{kc},\"message\":\"{}\"}}",
-                escape_json(&msg)
-            ));
+        body.push_str(&format!(
+            "{{\"code\":\"E_RUST\",\"file\":\"{}\",\"line\":{kl}",
+            escape_json(&diag_file)
+        ));
+        if let Some(kc) = kc {
+            body.push_str(&format!(",\"col\":{kc}"));
         }
+        body.push_str(&format!(",\"message\":\"{}\"}}", escape_json(&msg)));
     }
     body.push_str("]}");
     body
 }
 
-fn map_rust_span(rs: &str, line_no: u32) -> (Option<String>, u32, u32) {
+fn map_rust_span(rs: &str, line_no: u32) -> Option<(Option<String>, u32, u32)> {
     let lines: Vec<&str> = rs.lines().collect();
     let start = (line_no as usize).min(lines.len());
     for raw in lines[..start].iter().rev() {
         if let Some(rest) = raw.trim().strip_prefix("// korr:") {
             if let Some(mapped) = parse_korr_marker(rest.trim()) {
-                return mapped;
+                return Some(mapped);
             }
         }
     }
     if let Some((kl, kc)) = korr_compiler::span_before(rs, line_no) {
-        return (None, kl, kc);
+        return Some((None, kl, kc));
     }
-    (None, line_no, 1)
+    None
+}
+
+fn rust_source_to_korr_file(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let components: Vec<_> = path.components().collect();
+    let source_dir = components
+        .iter()
+        .rposition(|part| part.as_os_str() == std::ffi::OsStr::new("src"));
+    let relative = source_dir
+        .map(|index| components[index + 1..].iter().collect::<PathBuf>())
+        .unwrap_or_else(|| path.to_path_buf());
+    if relative.extension()? != "rs" {
+        return None;
+    }
+    let mut korr_file = relative.to_path_buf();
+    korr_file.set_extension("kr");
+    Some(korr_file.to_string_lossy().into_owned())
 }
 
 fn parse_korr_marker(rest: &str) -> Option<(Option<String>, u32, u32)> {
@@ -3936,13 +3960,13 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         .expect("write main.rs");
 
         let cargo_out = concat!(
-            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":3}]}}\n",
-            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"plain error\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":5}]}}\n"
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":3,\"column_start\":12}]}}\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"plain error\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":5,\"column_start\":16}]}}\n"
         );
         let mapped = rustc_json(cargo_out, &dir);
         assert_eq!(
             mapped,
-            "{\"errors\":[{\"code\":\"E_RUST\",\"file\":\"main.kr\",\"line\":12,\"col\":1,\"message\":\"mismatched types\"},{\"code\":\"E_RUST\",\"line\":8,\"col\":4,\"message\":\"plain error\"}]}"
+            "{\"errors\":[{\"code\":\"E_RUST\",\"file\":\"main.kr\",\"line\":12,\"col\":1,\"message\":\"mismatched types\"},{\"code\":\"E_RUST\",\"file\":\"main.kr\",\"line\":8,\"col\":4,\"message\":\"plain error\"}]}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -3967,6 +3991,34 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         assert_eq!(
             rustc_json(cargo_out, Path::new(".")),
             "{\"errors\":[{\"code\":\"E_RUST\",\"message\":\"error: linking failed\\n  = note: LNK1104\\n\"}]}"
+        );
+    }
+
+    #[test]
+    fn rustc_json_keeps_generated_coordinates_when_no_korr_marker_exists() {
+        let cargo_out = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":9,\"column_start\":4}]}}\n";
+        assert_eq!(
+            rustc_json(cargo_out, Path::new("missing-generated-source")),
+            "{\"errors\":[{\"code\":\"E_RUST\",\"file\":\"src/main.rs\",\"line\":9,\"col\":4,\"message\":\"mismatched types\"}]}"
+        );
+
+        let no_column =
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"error\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":9}]}}\n";
+        assert_eq!(
+            rustc_json(no_column, Path::new("missing-generated-source")),
+            "{\"errors\":[{\"code\":\"E_RUST\",\"file\":\"src/main.rs\",\"line\":9,\"message\":\"error\"}]}"
+        );
+    }
+
+    #[test]
+    fn generated_rust_source_paths_map_to_korr_module_paths() {
+        assert_eq!(
+            rust_source_to_korr_file("src/net/tcp.rs").as_deref(),
+            Some("net/tcp.kr")
+        );
+        assert_eq!(
+            rust_source_to_korr_file("/tmp/korr/src/net/tcp.rs").as_deref(),
+            Some("net/tcp.kr")
         );
     }
 

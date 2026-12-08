@@ -56,7 +56,7 @@ Harden and freeze Korr (`.kr`) v0.4 for soundness, Tier 1/Tier 2 semantic parity
 - Audit all diagnostic codes (`E_PARSE`, `E_TYPE`, `E_MODE`, `E_UNDEF`, `E_RUST`) for exact 1-based `line`, `col`, `file`, concise `message`, and unambiguous `fix` hints.
 - Add automated test suite verifying that programmatically applying the suggested `fix` on common mistakes (typos, missing `mut`, wrong `r`/`w` mode, Rust-isms like `->` or `&x` at call sites, `let x: T = ...`, `def`/`var`/`function`) resolves the error in 1 step.
 
-**Progress:** `korr check --json` now includes the source file path for entry and imported-module diagnostics. CLI regressions check type-error coordinates and one-step correction for a typo, missing `mut`, wrong `own`/`r` mode, `->`, and call-site `&`. Full diagnostic audit and final gates remain.
+**Progress:** `korr check --json` now includes the source file path for entry and imported-module diagnostics. CLI regressions check 1-based positions and one-step correction for typos, missing `mut`, wrong `own`/`r` mode, `->`, call-site `&`, Rust-style type annotations, `var`, `def`, and `function`. E_RUST mapping now reports Korr source locations when breadcrumbs exist and generated Rust coordinates otherwise, without fabricating a column when rustc omits one. Diagnostic workstream gates pass.
 
 ### Final Definition of Done
 - `cargo fmt --all -- --check` passes.

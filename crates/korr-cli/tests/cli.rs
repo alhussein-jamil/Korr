@@ -7,7 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-type FixCase = (&'static str, &'static str, fn(&str, &str) -> String);
+type FixCase = (
+    &'static str,
+    &'static str,
+    u32,
+    u32,
+    fn(&str, &str) -> String,
+);
 
 fn korr() -> Command {
     Command::new(env!("CARGO_BIN_EXE_korr"))
@@ -1066,33 +1072,73 @@ fn check_pretty_and_json_flags() {
 fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
     let dir = scratch("check-json-fixes");
     let file = dir.join("main.kr");
-    let cases: [FixCase; 5] = [
-        ("fn main()\n  prnt(1)\n", "print", |src: &str, fix: &str| {
-            src.replace("prnt", fix)
-        }),
+    let cases: [FixCase; 9] = [
+        (
+            "fn main()\n  prnt(1)\n",
+            "print",
+            2,
+            3,
+            |src: &str, fix: &str| src.replace("prnt", fix),
+        ),
         (
             "fn bad() -> int\n  1\n",
             "omit ->",
+            1,
+            10,
             |src: &str, _fix: &str| src.replace(" ->", ""),
         ),
         (
             "fn f(x r int) int\n  x\nfn main()\n  let x = 1\n  print(f(&x))\n",
             "remove &",
+            5,
+            11,
             |src: &str, _fix: &str| src.replace("(&x)", "(x)"),
         ),
         (
             "fn main()\n  let x = 1\n  x = 2\n",
             "mut",
+            3,
+            3,
             |src: &str, fix: &str| src.replace("let x", &format!("let {fix} x")),
         ),
         (
             "fn consume(s own String) int\n  s.len()\nfn caller(s r String) int\n  consume(s)\n",
             "r",
+            4,
+            11,
             |src: &str, fix: &str| src.replace("s own String", &format!("s {fix} String")),
+        ),
+        (
+            "fn main()\n  let x: int = 1\n",
+            "remove ':' before the type",
+            2,
+            8,
+            |src: &str, _fix: &str| src.replace(": int", " int"),
+        ),
+        (
+            "fn main()\n  var x = 1\n",
+            "replace with `let` or `let mut`",
+            2,
+            3,
+            |src: &str, _fix: &str| src.replace("var x", "let x"),
+        ),
+        (
+            "def add(a r int) int\n  a\n",
+            "replace with `fn`",
+            1,
+            1,
+            |src: &str, _fix: &str| src.replacen("def", "fn", 1),
+        ),
+        (
+            "function add(a r int) int\n  a\n",
+            "replace with `fn`",
+            1,
+            1,
+            |src: &str, _fix: &str| src.replacen("function", "fn", 1),
         ),
     ];
 
-    for (index, (source, expected_fix, apply_fix)) in cases.into_iter().enumerate() {
+    for (index, (source, expected_fix, line, col, apply_fix)) in cases.into_iter().enumerate() {
         fs::write(&file, source).expect("write diagnostic source");
         let (status, json) = check_json(&file);
         assert!(
@@ -1103,9 +1149,10 @@ fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
             json.contains(&format!(r#""file":"{}""#, file.display())),
             "missing source file in case {index}: {json}"
         );
-        if index == 0 {
-            assert!(json.contains(r#""line":2,"col":3"#), "{json}");
-        }
+        assert!(
+            json.contains(&format!(r#""line":{line},"col":{col}"#)),
+            "incorrect 1-based location in case {index}: {json}"
+        );
         let fix = json_string_field(&json, "fix");
         assert_eq!(fix, expected_fix, "case {index}: {json}");
 
