@@ -13,7 +13,13 @@ korr test
 korr run
 ```
 
-A Korr project is a directory containing `main.kr` (and optional `korr.toml` plus nested module `.kr` files declared via `mod name` or `pub mod name`). Running `korr check`, `korr test`, `korr run`, `korr build`, `korr fmt`, `korr doc`, or `korr clean` without a path defaults to the current directory (`.`).
+A Korr project is a directory containing `main.kr` and optional `korr.toml`.
+An external `mod net` loads `net.kr` or `net/mod.kr`. An external `mod tcp`
+inside `net` loads `net/tcp.kr` or `net/tcp/mod.kr`, even if `net` itself is
+inline. The compiler rejects cyclic module references and module trees deeper
+than 64 levels. Running `korr check`, `korr test`, `korr run`, `korr build`,
+`korr fmt`, `korr doc`, or `korr clean` without a path defaults to the current
+directory (`.`).
 
 ## 2. Core Rules
 
@@ -54,7 +60,10 @@ fn counter_works()
   assert_eq(v, 15)
 ```
 
-`korr test` runs `@test` functions with the Cranelift JIT. `korr run` and `korr build --release` lower the program to Rust and build a native binary. See the README for the two tiers.
+`korr test` runs `@test` functions with the Cranelift JIT when supported and
+compiles them with Cargo otherwise. Use `korr test --jit-only` to require
+Cranelift. `korr run` and `korr build --release` lower the program to Rust and
+build a native binary.
 
 ## 3. Traits, `dyn Trait`, `Drop`, Default/Named Args, and `defer`
 

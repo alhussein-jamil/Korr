@@ -15,10 +15,9 @@ trustworthy conversion boundary, eliminate semantic disagreement, and measure
 actual tokenizer costs. Optional default ownership is a compatible simplification:
 `x T` means `x own T`; shared and mutable loans remain explicit.
 
-The previous `STATE.md` declaration of completed hardening was too strong.
-Existing tests missed multiple programs that typechecked but compiled incorrectly,
-or executed differently between JIT and native backends. Passing the suite is a
-necessary gate, not evidence that every accepted program deploys correctly.
+The previous v0.4 freeze was premature. Existing tests missed programs that
+typechecked but compiled incorrectly or executed differently between JIT and
+native backends. Keep a native build in project CI even if `korr check` passes.
 
 ## Fixed during this audit
 
@@ -51,8 +50,11 @@ necessary gate, not evidence that every accepted program deploys correctly.
 - A syntax-tree Rust importer, native-verified parallel corpus pipeline, tokenizer
   accounting, and rejection artifacts establish a reproducible training path.
 
-The exact regression names and executable verification results live with the
-corresponding tests and in the current `STATE.md` verification record.
+The regressions live with the compiler and CLI tests. Follow-up hardening made
+the JIT performance gate strict (`korr test --jit-only`), aligned JIT `print`
+and `println` with native output for supported scalar arguments, added
+parser-backed external module discovery with cycle and depth diagnostics, and
+made POSIX release installation abort if a downloaded archive cannot be verified.
 
 ## Remaining architecture risks
 
@@ -70,8 +72,8 @@ single replacement of the compiler.
 ### Backend coverage and memory lifetime
 
 Tier 1 supports a subset. Traits, closures, error-union lifting, network handles,
-and several compound constructs require native fallback. Keep fallback explicit
-and test the actual backend used; native fallback success is not JIT coverage.
+and several compound constructs require native fallback. Use `--jit-only` for
+coverage or timing that must run on Tier 1.
 The handwritten `korr-rt` JIT ABI allocates strings, vectors, and maps with
 process-lifetime storage. A long-lived embedding needs per-session allocation
 ownership and reclamation before use as an unbounded training or agent service.
@@ -79,13 +81,13 @@ Native emitted Rust has a separate ownership-based runtime.
 
 ### Type identity and generics
 
-`Index::canonicalize` still resolves some unqualified named types through global
-short-name searches. Same-name types in distinct modules need comprehensive
-lexical-resolution tests and canonical type IDs. Anonymous typed error unions
-containing generic parameters need a dedicated generic emission design. External
-Rust type contracts and FFI need explicit supported declarations rather than
-accepting arbitrary names. The checker remains incomplete compared with rustc;
-compile emitted Rust in the deployment and training gates.
+The index resolves struct and enum names lexically. Same-name types in distinct
+modules still need broader resolution coverage, particularly with traits and
+impls. Anonymous typed error unions containing generic parameters need a
+dedicated generic emission design. External Rust type contracts and FFI need
+explicit supported declarations rather than accepting arbitrary names. The
+checker remains incomplete compared with rustc; compile emitted Rust in the
+deployment and training gates.
 
 ### Tooling and distribution
 
@@ -111,9 +113,7 @@ keep accepted/rejected totals and source provenance alongside reports. Broad
 The Linux workflow uses the local verification script, then native corpus
 validation, tokenizer measurement, pipeline regressions, and installer/editor
 syntax checks. macOS/Windows remain separate cross-platform jobs. Training
-artifacts are uploaded for review. No release workflow is needed for this audit.
-The billing API returned HTTP 404 and the repository has no self-hosted runners.
-A separate visibility check confirmed a public repository; GitHub's billing docs
-confirm standard hosted runners are free for public repositories. The requested
-CI can therefore run on the audit branch without billed compute minutes. No
-hosted result is claimed until the actual run completes.
+artifacts are uploaded for review. The audit baseline passed
+[Linux, macOS, and Windows CI](https://github.com/alhussein-jamil/Korr/actions/runs/48421138003).
+All 10 corpus files passed native differential verification on Linux; see
+[tokenizer measurements](training.md#measure-token-efficiency) for scope.

@@ -57,7 +57,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      height: 60px;
+      min-height: 60px;
       gap: 16px;
     }
     .brand {
@@ -82,7 +82,7 @@
     nav.links {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 6px 20px;
       flex-wrap: wrap;
       font-size: 0.92rem;
     }
@@ -384,6 +384,7 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
+      overflow-wrap: anywhere;
       font-size: 0.9rem;
     }
     table.cli th, table.cli td {
@@ -403,7 +404,6 @@
     table.cli td:first-child {
       font-family: var(--mono);
       color: var(--copper);
-      white-space: nowrap;
     }
 
     /* Syntax tinting */
@@ -768,7 +768,7 @@ addlib = { path = <span class="str">"../addlib"</span> }
         <div class="tier">
           <div class="label">Tier 1 &middot; Development Loop</div>
           <h3>Cranelift JIT (<code>korr test</code>)</h3>
-          <p>Compiles and executes <code>@test</code> suites in-process via <code>cranelift-jit</code> + <code>korr-rt</code> in milliseconds, keeping agent edit-test loops instant.</p>
+          <p>Runs supported <code>@test</code> suites in-process with Cranelift. Other tests compile through Cargo; use <code>--jit-only</code> to reject fallback.</p>
         </div>
         <div class="tier">
           <div class="label">Tier 2 &middot; Production Binary</div>
@@ -790,7 +790,7 @@ addlib = { path = <span class="str">"../addlib"</span> }
             <tr><td>korr new &lt;name&gt;</td><td>Scaffold a project with <code>korr.toml</code>, <code>main.kr</code>, and <code>.gitignore</code></td></tr>
             <tr><td>korr check [--pretty|--json] [path|-]</td><td>Emit compact JSON or pretty diagnostics with machine-applicable <code>fix</code> hints</td></tr>
             <tr><td>korr bindgen &lt;path&gt;</td><td>Generate Korr <code>extern "Rust"</code> bindings from a Rust crate or file</td></tr>
-            <tr><td>korr test [--watch|-w] [path] [name]</td><td>Run <code>@test</code> functions via Tier 1 Cranelift JIT (optional watch mode)</td></tr>
+            <tr><td>korr test [--jit-only] [--watch|-w] [path] [name]</td><td>Run <code>@test</code> functions, using JIT when supported</td></tr>
             <tr><td>korr run [--release] [--native]</td><td>Build and execute via Tier 2 native Rust lowering</td></tr>
             <tr><td>korr build --release --native --strip</td><td>Emit an optimized, CPU-tuned, stripped native LLVM/LTO executable</td></tr>
             <tr><td>korr doc [path]</td><td>Generate Markdown API docs from <code>pub</code> items</td></tr>
