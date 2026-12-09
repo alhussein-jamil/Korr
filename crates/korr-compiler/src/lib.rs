@@ -32,6 +32,37 @@ fn checked_with(entry: &str, files: &[(&str, &str)]) -> check::Checked {
     check_source(entry, &|name| map.get(name).map(|src| (*src).to_string()))
 }
 
+/// Maximum nesting of a project's module tree, including file-backed modules.
+pub const MAX_MODULE_DEPTH: usize = 64;
+
+/// Relative, slash-delimited paths of external `mod` declarations in a source file.
+/// Inline modules contribute their names as path prefixes.
+pub fn module_dependencies(src: &str) -> Vec<String> {
+    fn collect(items: &[ast::Item], prefix: &str, paths: &mut Vec<String>) {
+        for item in items {
+            if let ast::Item::Mod(module) = item {
+                let key = if prefix.is_empty() {
+                    module.name.clone()
+                } else {
+                    format!("{prefix}/{}", module.name)
+                };
+                if let Some(nested) = &module.items {
+                    collect(nested, &key, paths);
+                } else {
+                    paths.push(key);
+                }
+            }
+        }
+    }
+
+    let parsed = parse::parse(src);
+    let mut paths = Vec::new();
+    if parsed.errors.is_empty() {
+        collect(&parsed.program.items, "", &mut paths);
+    }
+    paths
+}
+
 // ============================================================================
 //  PUBLIC API — diagnostics, Rust codegen, and Cranelift JIT execution
 // ============================================================================

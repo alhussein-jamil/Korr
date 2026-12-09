@@ -322,16 +322,17 @@ fn add_update_and_remove_deps_in_korr_toml() {
 }
 
 #[test]
-fn nested_mod_directory_net_mod_kr_checks_and_runs() {
+fn inline_module_with_external_child_checks_and_runs() {
     let dir = scratch("nested-net-mod");
     let cache = scratch("nested-net-cache");
-    fs::create_dir_all(dir.join("net")).expect("create net dir");
+    fs::create_dir_all(dir.join("net/tcp")).expect("create net/tcp dir");
     fs::write(
         dir.join("main.kr"),
-        "mod net\n\nfn main()\n  print(net::port())\n",
+        "mod net\n  pub mod tcp\n\nfn main()\n  print(net::tcp::port())\n",
     )
     .expect("write main.kr");
-    fs::write(dir.join("net/mod.kr"), "pub fn port() int\n  8080\n").expect("write net/mod.kr");
+    fs::write(dir.join("net/tcp/mod.kr"), "pub fn port() int\n  8080\n")
+        .expect("write net/tcp/mod.kr");
 
     let chk = korr().arg("check").arg(&dir).output().expect("korr check");
     assert!(

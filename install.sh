@@ -22,7 +22,7 @@ Usage:
 Options:
   -y, --yes            Non-interactive mode (accept defaults)
   -p, --prefix DIR     Install prefix (default: $HOME/.local)
-  -v, --version TAG    Release tag to install (default: latest, e.g. v0.1.0)
+  -v, --version TAG    Release tag to install (default: latest, e.g. v0.3.0)
       --from-source    Build and install from source using cargo
       --uninstall      Remove installed korr binary from prefix
   -h, --help           Show this help
@@ -147,19 +147,15 @@ verify_sha256() {
   asset_name=$2
   sums_path=$3
   expected=$(awk -v f="$asset_name" '$2 == f || $2 == "*" f { print $1; exit }' "$sums_path")
-  if [ -z "$expected" ]; then
-    warn "SHA256SUMS has no entry for $asset_name; skipping checksum verification"
-    return 0
-  fi
-  actual=
+  [ -n "$expected" ] || die "SHA256SUMS has no entry for $asset_name"
   if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$archive_path" | awk '{print $1}')
+    checksum=$(sha256sum "$archive_path") || die "could not hash $asset_name"
   elif command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 "$archive_path" | awk '{print $1}')
+    checksum=$(shasum -a 256 "$archive_path") || die "could not hash $asset_name"
   else
-    warn "sha256sum/shasum not found; skipping checksum verification"
-    return 0
+    die "sha256sum or shasum is required to verify $asset_name"
   fi
+  actual=${checksum%% *}
   if [ "$actual" != "$expected" ]; then
     die "checksum mismatch for $asset_name (expected $expected, got $actual)"
   fi
@@ -168,12 +164,15 @@ verify_sha256() {
 
 install_from_source() {
   command -v cargo >/dev/null 2>&1 || die "cargo is required for --from-source (https://rustup.rs)"
-  if [ -f "./crates/korr-cli/Cargo.toml" ]; then
+  if [ "$VERSION" != latest ]; then
+    say "building korr-cli at $VERSION from https://github.com/$REPO..."
+    cargo install --git "https://github.com/$REPO" --tag "$VERSION" korr-cli --locked --root "$PREFIX" --force
+  elif [ -f "./crates/korr-cli/Cargo.toml" ]; then
     say "building korr-cli from local checkout..."
-    cargo install --path ./crates/korr-cli --root "$PREFIX" --force
+    cargo install --path ./crates/korr-cli --locked --root "$PREFIX" --force
   else
     say "building korr-cli from https://github.com/$REPO..."
-    cargo install --git "https://github.com/$REPO" korr-cli --root "$PREFIX" --force
+    cargo install --git "https://github.com/$REPO" korr-cli --locked --root "$PREFIX" --force
   fi
 }
 
@@ -210,7 +209,7 @@ else
       if fetch "$base_url/SHA256SUMS" "$sums" && [ -s "$sums" ]; then
         verify_sha256 "$archive" "$asset" "$sums"
       else
-        warn "could not fetch SHA256SUMS; skipping checksum verification"
+        die "could not fetch SHA256SUMS for $asset"
       fi
 
       case "$ext" in
@@ -246,7 +245,7 @@ else
 fi
 
 if [ -x "$bindir/$name" ]; then
-  ver=$("$bindir/$name" --version 2>/dev/null || true)
+  ver=$("$bindir/$name" --version) || die "cannot run $bindir/$name --version"
   say "installed $bindir/$name${ver:+ ($ver)}"
 else
   die "installation completed but $bindir/$name is not executable"

@@ -34,7 +34,7 @@ impl Scratch {
         fs::write(&file, source).expect("write main.kr");
 
         let tier1 = korr()
-            .arg("test")
+            .args(["test", "--jit-only"])
             .arg(&file)
             .output()
             .expect("run Tier 1 JIT");
@@ -76,6 +76,51 @@ fn korr() -> Command {
 }
 
 #[test]
+fn jit_only_rejects_native_fallback_in_normal_and_watch_mode() {
+    let scratch = Scratch::new();
+    let file = scratch.root.join("main.kr");
+    fs::write(
+        &file,
+        "@test\nfn t_pair()\n  let (a, b) = (20, 22)\n  assert_eq(a + b, 42)\n",
+    )
+    .expect("write main.kr");
+    for args in [
+        &["test", "--jit-only"][..],
+        &["test", "--jit-only", "--watch", "--max-runs", "1"][..],
+    ] {
+        let out = korr()
+            .args(args)
+            .arg(&file)
+            .output()
+            .expect("JIT-only test");
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("requires native test compilation"),
+            "{stderr}"
+        );
+    }
+    for (want, success, message) in [(42, true, "1 passed"), (43, false, "t_pair ... FAILED")] {
+        fs::write(
+            &file,
+            format!("@test\nfn t_pair()\n  let (a, b) = (20, 22)\n  assert_eq(a + b, {want})\n"),
+        )
+        .expect("write main.kr");
+        let out = korr()
+            .env("XDG_CACHE_HOME", &scratch.cache)
+            .env_remove("CARGO_TARGET_DIR")
+            .arg("test")
+            .arg(&file)
+            .output()
+            .expect("fallback test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.success(), success, "{out:?}");
+        assert!(stdout.contains(message), "{stdout}");
+        assert!(!stdout.contains(r#"{"errors":[]}"#), "{stdout}");
+    }
+}
+
+#[test]
 fn jit_and_release_match_core_program_output_and_exit_code() {
     let scratch = Scratch::new();
     let source = "\
@@ -83,7 +128,9 @@ fn calculate() int
   let mut total = 0
   for i in 0..4
     total += i
-  print(total)
+  println(total)
+  print(true)
+  println()
   total
 
 @test
@@ -98,7 +145,7 @@ fn main()
     assert_eq!(tier1.status.code(), tier2.status.code());
     assert_eq!(tier1.stdout, tier2.stdout);
     assert_eq!(tier1.stderr, tier2.stderr);
-    assert_eq!(tier1.stdout, b"6\n");
+    assert_eq!(tier1.stdout, b"6\ntrue\n\n");
 }
 
 #[test]

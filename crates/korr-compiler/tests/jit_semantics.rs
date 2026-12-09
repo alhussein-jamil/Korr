@@ -296,6 +296,12 @@ fn nested_vector_indexing_requests_native_fallback() {
 }
 
 #[test]
+fn multi_argument_print_requests_native_fallback() {
+    let source = "@test\nfn exercise()\n  print(\"value:\", 42)\n";
+    assert_eq!(jit_tests(source), Err("JIT_FALLBACK".into()));
+}
+
+#[test]
 fn concurrent_jit_test_failures_remain_isolated() {
     let threads: Vec<_> = (0..8)
         .map(|index| {

@@ -11,7 +11,7 @@ _korr_commands() {
     'check:Typecheck and print compact JSON diagnostics'
     'bindgen:Generate Rust FFI bindings'
     'import-rust:Convert supported Rust source to Korr'
-    'test:Run @test functions via Tier 1 Cranelift JIT'
+    'test:Run @test functions, using JIT when supported'
     'run:Build and execute a Korr program'
     'build:Compile a binary'
     'fmt:Format .kr files in place or verify formatting'
@@ -76,7 +76,14 @@ _korr() {
         import-rust)
           _arguments '--json[Print JSON diagnostics on stderr]' '*:path:_files'
           ;;
-        check|test|doc|clean|bindgen)
+        test)
+          _arguments \
+            '--jit-only[Fail if tests require native compilation]' \
+            '(-w --watch)'{-w,--watch}'[Rerun tests on changes]' \
+            '1:path:_files' \
+            '2:test name:'
+          ;;
+        check|doc|clean|bindgen)
           _arguments '*:path:_files'
           ;;
         init|repl|doctor|lsp)

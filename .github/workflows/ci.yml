@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -59,4 +62,4 @@ jobs:
           set -euo pipefail
           json=$(./target/release/korr check examples/e2e)
           test "$json" = '{"errors":[]}'
-          ./target/release/korr test examples/e2e
+          ./target/release/korr test --jit-only examples/e2e

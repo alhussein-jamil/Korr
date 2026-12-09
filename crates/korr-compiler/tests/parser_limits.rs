@@ -77,3 +77,28 @@ fn unexpected_unicode_reports_whole_character_and_character_column() {
     assert!(diagnostics.contains("\"col\":18"), "{diagnostics}");
     assert!(korr_compiler::diagnostics_json("fn café()\n  1\n").contains("unexpected character é"));
 }
+
+#[test]
+fn project_module_loading_rejects_cycles_and_bounds_depth() {
+    use korr_compiler::{diagnostics_project, MAX_MODULE_DEPTH};
+
+    let cycle = diagnostics_project(
+        "mod first\n",
+        &[("first", "mod second\n"), ("second", "mod first\n")],
+    );
+    assert!(
+        cycle.contains("cyclic module reference to first"),
+        "{cycle}"
+    );
+
+    let keys: Vec<_> = (1..=MAX_MODULE_DEPTH)
+        .map(|n| vec!["m"; n].join("/"))
+        .collect();
+    let mut files: Vec<_> = keys.iter().map(|key| (key.as_str(), "mod m\n")).collect();
+    *files.last_mut().unwrap() = (keys.last().unwrap(), "fn leaf()\n  print(1)\n");
+    assert_eq!(diagnostics_project("mod m\n", &files), r#"{"errors":[]}"#);
+
+    files.last_mut().unwrap().1 = "mod m\n";
+    let too_deep = diagnostics_project("mod m\n", &files);
+    assert!(too_deep.contains("module nesting exceeds"), "{too_deep}");
+}

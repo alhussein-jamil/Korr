@@ -47,8 +47,7 @@ fn ty_has_union(ty: &Ty) -> bool {
     }
 }
 
-// Anything that touches traits, unions, or union coercions falls back to the
-// interpreter/VM instead of half-compiling and exploding at runtime.
+// Unsupported constructs fall back to native compilation.
 fn supports_jit(ck: &Checked) -> bool {
     if !ck.index.traits.is_empty()
         || !ck.index.impl_traits.is_empty()
@@ -361,7 +360,12 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
                     ["assert_eq"] => {
                         args.len() == 2 && ck.exprs.get(&args[0].id).is_some_and(is_jit_eq_ty)
                     }
-                    ["assert" | "print" | "Ok" | "Err" | "Some"]
+                    ["print" | "println"] => match args {
+                        [] => true,
+                        [arg] => ck.exprs.get(&arg.id).is_some_and(is_jit_interp_ty),
+                        _ => false,
+                    },
+                    ["assert" | "Ok" | "Err" | "Some"]
                     | ["Option", "Some"]
                     | ["Vec" | "HashMap", "new"] => true,
                     _ => {
@@ -2279,15 +2283,25 @@ fn gen_call(
             call_import(module, bcx, env, "korr_assert", &[eq]);
             return bcx.ins().iconst(types::I64, 0);
         }
-        if p.segs.len() == 1 && p.segs[0].name == "print" {
-            let v = gen_expr(module, bcx, env, &args[0]);
-            let ty = expr_ty(env, &args[0]);
-            if matches!(ty, Ty::String) {
-                call_import(module, bcx, env, "korr_print_str", &[v]);
-            } else if matches!(ty, Ty::Float) {
-                call_import(module, bcx, env, "korr_print_f64", &[v]);
+        if p.segs.len() == 1 && matches!(p.segs[0].name.as_str(), "print" | "println") {
+            if let Some(arg) = args.first() {
+                let v = gen_expr(module, bcx, env, arg);
+                let ty = expr_ty(env, arg);
+                match ty {
+                    Ty::Int | Ty::Long => {
+                        call_import(module, bcx, env, "korr_print_i64", &[v]);
+                    }
+                    Ty::Float => {
+                        call_import(module, bcx, env, "korr_print_f64", &[v]);
+                    }
+                    _ => {
+                        let text = to_str_val(module, bcx, env, v, &ty);
+                        call_import(module, bcx, env, "korr_print_str", &[text]);
+                    }
+                }
             } else {
-                call_import(module, bcx, env, "korr_print_i64", &[v]);
+                let null = bcx.ins().iconst(types::I64, 0);
+                call_import(module, bcx, env, "korr_print_str", &[null]);
             }
             return bcx.ins().iconst(types::I64, 0);
         }

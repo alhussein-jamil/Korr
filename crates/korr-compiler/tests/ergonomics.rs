@@ -304,7 +304,7 @@ done
     let jit_src = "\
 @test
 fn t()
-  defer println(\"x\")
+  defer eprintln(\"x\")
 ";
     assert_eq!(jit_tests(jit_src), Err("JIT_FALLBACK".into()));
 }

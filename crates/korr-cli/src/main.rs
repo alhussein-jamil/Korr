@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use korr_compiler::{
-    diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only, IdeSession,
+    diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only,
+    module_dependencies, IdeSession, MAX_MODULE_DEPTH,
 };
 
 mod import;
@@ -39,8 +40,8 @@ Json: json_parse(s) json_stringify(j) Json::obj()/arr/str/int/float/bool/null .g
 Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Math: abs min max pow clamp sqrt floor ceil round sin cos tan log exp
 Net/Conc: spawn(f)(Handle.join) channel() cpu_count() par_map(xs,f) Mutex::new(v)(.lock_get .lock_set) AtomicInt::new(n)(.load .store .fetch_add) Sender.send Receiver(.recv .try_recv .recv_timeout) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr .set_read_timeout .set_write_timeout) udp_bind(a) UdpSocket(.local_addr .send_to .recv_from) http_get/post http_request(m,u,b,h) HttpResponse!Error(.status .body .header) http_serve(a,fn(HttpRequest) HttpResponse) HttpRequest(.method .path .query .header .body) HttpResponse::ok/json/with_status
 Prelude/OS: print/println/eprintln to_string arg/args env/env_set/env_vars read_string/write_string read_bytes/write_bytes read_line stdin_read_all exists is_dir is_file list_dir walk_dir mkdir remove_file remove_dir_all copy_file rename_file temp_dir cwd path_join/parent/basename/ext time_ms now_iso sleep_ms words keys sha256 hex_encode base64_encode/decode rand_int glob_match regex_find size_of<T> ptr_read ptr_write exec(c,a) spawn_process(c,a) Child!Error(.pid .wait .kill .stdout_read .stdin_write) flag_str/int/bool log_info/warn/err exit assert assert_eq
-Tests: @test fn name() (Cranelift JIT; auto-fallback to dev build)
-CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [--pretty|--json] [p|-] | bindgen <p> | import-rust [--json] <p|-> | test [--watch|-w] [p] [name] | run [--release] [--native] [p] [args] | build [--release] [--native] [--strip] [--target <t>] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
+Tests: @test fn name() (Cranelift JIT; auto-fallback to dev build unless --jit-only)
+CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [--pretty|--json] [p|-] | bindgen <p> | import-rust [--json] <p|-> | test [--jit-only] [--watch|-w] [p] [name] | run [--release] [--native] [p] [args] | build [--release] [--native] [--strip] [--target <t>] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
 Example (NO braces, 2-space indent, NO & at calls):
 struct Counter
   n int
@@ -70,7 +71,7 @@ Commands:
   check [--pretty|--json] [path|-]  Typecheck and print diagnostics (default: .)
   bindgen <path>             Generate Korr extern \"Rust\" bindings from a Rust crate or file
   import-rust [--json] <path|->  Convert supported Rust source to Korr on stdout
-  test [--watch|-w] [path] [name]  Run @test functions via Tier 1 Cranelift JIT (default: .)
+  test [--jit-only] [--watch|-w] [path] [name]  Run @test functions, using JIT when supported
   run [--release] [--native] [path] [-- args...]  Build and execute a Korr program (default: .)
   build [--release] [--native] [--strip] [--target <triple>] [path]  Compile a binary (dev or --release)
   fmt [--check] [path]       Format .kr files in place or verify formatting (default: .)
@@ -275,7 +276,9 @@ fn parse_max_runs(raw: &str, source: &str) -> Result<usize, String> {
 }
 
 fn test_cmd(args: impl Iterator<Item = String>) -> i32 {
+    const USAGE: &str = "usage: korr test [--jit-only] [--watch|-w] [path] [name]";
     let mut watch = false;
+    let mut jit_only = false;
     let mut max_runs: Option<usize> = None;
     let mut path: Option<PathBuf> = None;
     let mut only: Option<String> = None;
@@ -283,10 +286,11 @@ fn test_cmd(args: impl Iterator<Item = String>) -> i32 {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!("usage: korr test [--watch|-w] [path] [name]");
+                println!("{USAGE}\n--jit-only fails if tests require the native fallback.");
                 return 0;
             }
             "--watch" | "-w" => watch = true,
+            "--jit-only" => jit_only = true,
             "--max-runs" => {
                 let Some(val) = iter.next() else {
                     eprintln!("missing value for --max-runs");
@@ -320,7 +324,7 @@ fn test_cmd(args: impl Iterator<Item = String>) -> i32 {
                 } else if only.is_none() {
                     only = Some(arg);
                 } else {
-                    eprintln!("usage: korr test [--watch|-w] [path] [name]");
+                    eprintln!("{USAGE}");
                     return 2;
                 }
             }
@@ -341,9 +345,9 @@ fn test_cmd(args: impl Iterator<Item = String>) -> i32 {
     }
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     if watch {
-        test_watch(&path, only.as_deref(), max_runs)
+        test_watch(&path, only.as_deref(), max_runs, jit_only)
     } else {
-        test(&path, only.as_deref())
+        test(&path, only.as_deref(), jit_only)
     }
 }
 
@@ -1265,7 +1269,7 @@ fn resolve_diag_file_label(err_file: &str, entry_display: &str, base_dir: Option
     format!("{err_file}.kr")
 }
 
-fn test(path: &Path, only: Option<&str>) -> i32 {
+fn test(path: &Path, only: Option<&str>, jit_only: bool) -> i32 {
     // Tier 1 fast path: Cranelift JIT in-process (<10 ms).
     let jit_res = match load(path) {
         Ok(Project::File(src)) => jit_tests_only(&src, only),
@@ -1283,7 +1287,12 @@ fn test(path: &Path, only: Option<&str>) -> i32 {
     };
     match jit_res {
         Ok(()) => return 0,
-        Err(e) if e == "JIT_FALLBACK" => {}
+        Err(e) if e == "JIT_FALLBACK" => {
+            if jit_only {
+                eprintln!("project requires native test compilation; rerun without --jit-only");
+                return 1;
+            }
+        }
         Err(e) => {
             if let Some(message) = e.strip_prefix("RUNTIME_TRAP: ") {
                 eprintln!("{message}");
@@ -1334,11 +1343,11 @@ fn collect_kr_mtimes(root: &Path) -> BTreeMap<PathBuf, Option<SystemTime>> {
     out
 }
 
-fn test_watch(path: &Path, only: Option<&str>, max_runs: Option<usize>) -> i32 {
+fn test_watch(path: &Path, only: Option<&str>, max_runs: Option<usize>, jit_only: bool) -> i32 {
     let watch_dir = parent_dir(path);
     let mut snapshot = collect_kr_mtimes(&watch_dir);
     let mut runs = 1usize;
-    let mut last_status = test(path, only);
+    let mut last_status = test(path, only, jit_only);
     println!(
         "watching {} for changes (Ctrl-C to stop)...",
         path.display()
@@ -1355,7 +1364,7 @@ fn test_watch(path: &Path, only: Option<&str>, max_runs: Option<usize>) -> i32 {
             runs += 1;
             println!("\n---");
             let _ = io::stdout().flush();
-            last_status = test(path, only);
+            last_status = test(path, only, jit_only);
             if max_runs.is_some_and(|limit| runs >= limit) {
                 return last_status;
             }
@@ -1849,15 +1858,25 @@ fn build(path: &Path, opts: &BuildOptions) -> i32 {
 fn cargo_finish(mut cmd: Command, src: &Path, bin: Option<PathBuf>) -> i32 {
     cmd.arg("--message-format=json");
     match cmd.output() {
-        Ok(out) if out.status.success() => {
-            if let Some(bin) = bin {
-                println!("{}", bin.display());
-            }
-            0
-        }
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
-            println!("{}", rustc_json(&text, src));
+            let test_stdout = if bin.is_none() {
+                native_test_stdout(&text)
+            } else {
+                None
+            };
+            if let Some(stdout) = test_stdout {
+                print!("{stdout}");
+            }
+            if out.status.success() {
+                if let Some(bin) = bin {
+                    println!("{}", bin.display());
+                }
+                return 0;
+            }
+            if test_stdout.is_none() {
+                println!("{}", rustc_json(&text, src));
+            }
             let err = String::from_utf8_lossy(&out.stderr);
             if !err.is_empty() {
                 eprint!("{err}");
@@ -1869,6 +1888,17 @@ fn cargo_finish(mut cmd: Command, src: &Path, bin: Option<PathBuf>) -> i32 {
             1
         }
     }
+}
+
+fn native_test_stdout(stdout: &str) -> Option<&str> {
+    let mut offset = 0;
+    for line in stdout.split_inclusive('\n') {
+        offset += line.len();
+        if json_str(line, "reason").as_deref() == Some("build-finished") {
+            return line.contains("\"success\":true").then(|| &stdout[offset..]);
+        }
+    }
+    None
 }
 
 // Translates `cargo --message-format=json` errors back into Korr line/col
@@ -2306,61 +2336,47 @@ enum Project {
     },
 }
 
-// Scans `mod foo` / `pub mod foo` declarations so we only pull in modules the
-// entry file actually reaches, not every stray `.kr` file in the folder.
-fn referenced_mod_names(src: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in src.lines() {
-        let trimmed = line.split("//").next().unwrap_or("").trim();
-        let rest = trimmed.strip_prefix("pub ").unwrap_or(trimmed).trim_start();
-        if let Some(after) = rest.strip_prefix("mod ") {
-            let ident = after.trim();
-            if !ident.is_empty() && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                names.push(ident.to_string());
-            }
-        }
+fn read_module(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(src) => Ok(Some(src)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
-    names
 }
 
-// BFS over `mod` edges starting from the entry file; sorted for deterministic
-// codegen and diagnostics regardless of filesystem traversal order.
-fn load_referenced_modules(dir: &Path, entry_src: &str, skip_stem: &str) -> Vec<(String, String)> {
-    let mut seen = HashSet::new();
-    seen.insert(skip_stem.to_string());
-    let mut queue: Vec<(PathBuf, String, String)> = referenced_mod_names(entry_src)
-        .into_iter()
-        .map(|name| (dir.to_path_buf(), String::new(), name))
-        .collect();
+fn load_referenced_modules(
+    dir: &Path,
+    entry_src: &str,
+    skip_stem: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut seen = HashSet::from([skip_stem.to_string()]);
+    let mut pending = module_dependencies(entry_src);
     let mut files = Vec::new();
-    while let Some((mod_dir, prefix, name)) = queue.pop() {
-        let key = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if !seen.insert(key.clone()) {
+    while let Some(key) = pending.pop() {
+        if key.split('/').count() > MAX_MODULE_DEPTH || !seen.insert(key.clone()) {
             continue;
         }
-        let file_path = mod_dir.join(format!("{name}.kr"));
-        let mod_path = mod_dir.join(&name).join("mod.kr");
-        let src = fs::read_to_string(&file_path).or_else(|_| fs::read_to_string(&mod_path));
-        if let Ok(src) = src {
-            let child_dir = mod_dir.join(&name);
-            for child in referenced_mod_names(&src) {
-                queue.push((child_dir.clone(), key.clone(), child));
-            }
+        let src = match read_module(&dir.join(format!("{key}.kr")))? {
+            Some(src) => Some(src),
+            None => read_module(&dir.join(&key).join("mod.kr"))?,
+        };
+        if let Some(src) = src {
+            pending.extend(
+                module_dependencies(&src)
+                    .into_iter()
+                    .map(|child| format!("{key}/{child}")),
+            );
             files.push((key, src));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    files
+    Ok(files)
 }
 
 fn load(path: &Path) -> Result<Project, String> {
     if path.is_dir() {
         let entry = fs::read_to_string(path.join("main.kr")).map_err(|e| e.to_string())?;
-        let files = load_referenced_modules(path, &entry, "main");
+        let files = load_referenced_modules(path, &entry, "main")?;
         Ok(Project::Dir { entry, files })
     } else {
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -2372,7 +2388,7 @@ fn load(path: &Path) -> Result<Project, String> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let files = load_referenced_modules(parent, &src, &stem);
+        let files = load_referenced_modules(parent, &src, &stem)?;
         if files.is_empty() {
             Ok(Project::File(src))
         } else {
@@ -3931,6 +3947,7 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         let dir = env::temp_dir().join(format!("korr-nested-mod-{}-{nanos}", std::process::id()));
         fs::create_dir_all(dir.join("net/sub")).expect("mkdir net/sub");
         fs::write(dir.join("helper.kr"), "pub fn h() int\n  1\n").expect("write helper");
+        fs::write(dir.join("discard.kr"), b"\xff").expect("write unrelated file");
         fs::write(
             dir.join("net/mod.kr"),
             "pub mod tcp\npub mod sub\npub fn up() int\n  2\n",
@@ -3940,8 +3957,8 @@ tokio = { version = "1.0", features = ["full", "rt#1"] }
         fs::write(dir.join("net/sub/mod.kr"), "pub fn deep() int\n  4\n")
             .expect("write net/sub/mod.kr");
 
-        let entry = "mod helper\nmod net\nfn main()\n  print(helper::h())\n";
-        let loaded = load_referenced_modules(&dir, entry, "main");
+        let entry = "mod helper\nmod net\nfn main()\n  let msg = \"\"\"\nmod discard\n\"\"\"\n  print(helper::h())\n";
+        let loaded = load_referenced_modules(&dir, entry, "main").expect("load referenced modules");
         let keys: Vec<&str> = loaded.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["helper", "net", "net/sub", "net/tcp"]);
 

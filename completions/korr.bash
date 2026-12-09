@@ -22,6 +22,9 @@ _korr_complete() {
       import-rust)
         COMPREPLY=($(compgen -W "--json --help" -- "$current"))
         ;;
+      test)
+        COMPREPLY=($(compgen -W "--jit-only --watch -w --help" -- "$current"))
+        ;;
       fmt)
         COMPREPLY=($(compgen -W "--check" -- "$current"))
         ;;

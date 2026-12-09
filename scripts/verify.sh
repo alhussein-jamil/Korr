@@ -7,6 +7,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --offline --locked
 cargo build -p korr-cli --release --offline --locked
+sh scripts/test_install.sh
 
 korr=target/release/korr
 git ls-files 'examples/*.kr' 'crates/korr-compiler/tests/fixtures/*.kr' |
@@ -17,7 +18,7 @@ json=$("$korr" check examples/e2e)
 test "$json" = '{"errors":[]}'
 
 t0=$(date +%s%N)
-"$korr" test examples/e2e
+"$korr" test --jit-only examples/e2e
 t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 ))
 echo "tier1 korr test: ${ms}ms"

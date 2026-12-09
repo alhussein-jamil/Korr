@@ -41,7 +41,7 @@ use resolve::resolve_imports;
 // ============================================================================
 
 /// Front-to-back typechecking pipeline for a Korr source file.
-/// Parses the root, lazily loads `mod foo;` files, builds the symbol index,
+/// Parses the root, lazily loads `mod foo` files, builds the symbol index,
 /// stamps LSP facts, and runs const/default/body checking.
 pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> Checked {
     let parsed = parse(src);
@@ -81,7 +81,7 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     }
     let mut program = parsed.program;
     let mut errors = Vec::new();
-    fill_mods(&mut program.items, load, &mut errors, "", &[]);
+    fill_mods(&mut program.items, load, &mut errors, &[], &mut Vec::new());
     crate::parse::renumber_items(&mut program.items);
     if !errors.is_empty() {
         return Checked {
@@ -234,62 +234,75 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     }
 }
 
-/// Recursively loads external `mod foo;` declarations via `load` and tags any parse errors with their file.
+/// Loads external `mod foo` declarations and attributes diagnostics to their source.
 fn fill_mods(
     items: &mut [Item],
     load: &dyn Fn(&str) -> Option<String>,
     errors: &mut Vec<Diag>,
-    file: &str,
     mod_prefix: &[String],
+    ancestors: &mut Vec<String>,
 ) {
     for item in items {
-        if let Item::Mod(m) = item {
-            let mut next_prefix = mod_prefix.to_vec();
-            next_prefix.push(m.name.clone());
-            if m.items.is_none() {
-                let loaded = if !mod_prefix.is_empty() {
-                    let qualified = next_prefix.join("/");
-                    load(&qualified)
-                        .map(|src| (qualified, src))
-                        .or_else(|| load(&m.name).map(|src| (m.name.clone(), src)))
-                } else {
-                    load(&m.name).map(|src| (m.name.clone(), src))
-                };
-                match loaded {
-                    Some((origin_key, src)) => {
-                        let parsed = parse(&src);
-                        let start = errors.len();
-                        if !parsed.errors.is_empty() {
-                            errors.extend(parsed.errors);
-                        }
-                        for err in &mut errors[start..] {
-                            if err.file.is_empty() {
-                                err.file = origin_key.clone();
-                            }
-                        }
-                        let mut nested = parsed.program.items;
-                        fill_mods(&mut nested, load, errors, &origin_key, &next_prefix);
-                        m.origin = origin_key;
-                        m.items = Some(nested);
-                    }
-                    None => errors.push(Diag {
-                        code: "E_UNDEF",
-                        line: m.span.line,
-                        col: m.span.col,
-                        message: format!("missing module {}", m.name),
-                        fix: None,
-                        file: file.to_string(),
-                    }),
-                }
-            } else if let Some(nested) = m.items.as_mut() {
-                let next = if m.origin.is_empty() {
-                    file.to_string()
-                } else {
-                    m.origin.clone()
-                };
-                fill_mods(nested, load, errors, &next, &next_prefix);
-            }
+        let Item::Mod(m) = item else { continue };
+        let diagnostic = |code, message| Diag {
+            code,
+            line: m.span.line,
+            col: m.span.col,
+            message,
+            fix: None,
+            file: ancestors.last().cloned().unwrap_or_default(),
+        };
+        if mod_prefix.len() >= crate::MAX_MODULE_DEPTH {
+            errors.push(diagnostic(
+                "E_PARSE",
+                format!("module nesting exceeds {} levels", crate::MAX_MODULE_DEPTH),
+            ));
+            continue;
         }
+        let mut next_prefix = mod_prefix.to_vec();
+        next_prefix.push(m.name.clone());
+        if let Some(nested) = m.items.as_mut() {
+            fill_mods(nested, load, errors, &next_prefix, ancestors);
+            continue;
+        }
+        let qualified = next_prefix.join("/");
+        let loaded = load(&qualified).map(|src| (qualified, src)).or_else(|| {
+            if mod_prefix.is_empty() {
+                None
+            } else {
+                load(&m.name).map(|src| (m.name.clone(), src))
+            }
+        });
+        let Some((origin_key, src)) = loaded else {
+            errors.push(diagnostic("E_UNDEF", format!("missing module {}", m.name)));
+            continue;
+        };
+        if ancestors.contains(&origin_key) {
+            errors.push(diagnostic(
+                "E_UNDEF",
+                format!("cyclic module reference to {origin_key}"),
+            ));
+            continue;
+        }
+        let mut parsed = parse(&src);
+        if parsed.errors.is_empty() {
+            ancestors.push(origin_key.clone());
+            fill_mods(
+                &mut parsed.program.items,
+                load,
+                errors,
+                &next_prefix,
+                ancestors,
+            );
+            ancestors.pop();
+        } else {
+            errors.extend(parsed.errors.into_iter().map(|mut err| {
+                err.file.clone_from(&origin_key);
+                err
+            }));
+        }
+        m.origin = origin_key;
+        m.items = Some(parsed.program.items);
     }
 }
 
