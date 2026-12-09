@@ -1188,8 +1188,12 @@ fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
     fs::write(dir.join("helper.kr"), "pub fn bad() int\n  true\n").expect("write project module");
     let (project_status, project_json) = check_json(&dir);
     assert!(!project_status.success(), "{project_json}");
+    let helper_json_path = dir
+        .join("helper.kr")
+        .to_string_lossy()
+        .replace('\\', "\\\\");
     assert!(
-        project_json.contains(&format!(r#""file":"{}""#, dir.join("helper.kr").display())),
+        project_json.contains(&format!(r#""file":"{helper_json_path}""#)),
         "module diagnostic has incorrect file: {project_json}"
     );
 
