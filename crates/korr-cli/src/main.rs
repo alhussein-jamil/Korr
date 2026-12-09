@@ -1956,7 +1956,7 @@ fn rust_source_to_korr_file(file: &str) -> Option<String> {
     }
     let mut korr_file = relative.to_path_buf();
     korr_file.set_extension("kr");
-    Some(korr_file.to_string_lossy().into_owned())
+    Some(korr_file.to_string_lossy().replace('\\', "/"))
 }
 
 fn parse_korr_marker(rest: &str) -> Option<(Option<String>, u32, u32)> {

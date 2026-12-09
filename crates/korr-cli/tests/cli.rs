@@ -1138,6 +1138,7 @@ fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
         ),
     ];
 
+    let json_file = file.to_string_lossy().replace('\\', "\\\\");
     for (index, (source, expected_fix, line, col, apply_fix)) in cases.into_iter().enumerate() {
         fs::write(&file, source).expect("write diagnostic source");
         let (status, json) = check_json(&file);
@@ -1146,7 +1147,7 @@ fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
             "expected diagnostic for case {index}: {json}"
         );
         assert!(
-            json.contains(&format!(r#""file":"{}""#, file.display())),
+            json.contains(&format!(r#""file":"{json_file}""#)),
             "missing source file in case {index}: {json}"
         );
         assert!(
@@ -1170,7 +1171,7 @@ fn json_diagnostics_include_file_and_fixes_resolve_common_errors() {
     let (type_status, type_json) = check_json(&file);
     assert!(!type_status.success(), "{type_json}");
     assert!(
-        type_json.contains(&format!(r#""file":"{}""#, file.display())),
+        type_json.contains(&format!(r#""file":"{json_file}""#)),
         "{type_json}"
     );
     assert!(
