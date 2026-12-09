@@ -21,7 +21,7 @@ A Korr project is a directory containing `main.kr` (and optional `korr.toml` plu
 2. **Ownership modes in function signatures only:**
    - `r` — shared loan (passed by value for copy primitives like `int`, `bool`, `float`; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` in Rust without lifetime annotations).
    - `w` — exclusive mutable loan.
-   - `own` — moves ownership into the callee.
+   - `own` — moves ownership into the callee; this is the default when omitted (`x int` means `x own int`).
    - Never write `&` or `&mut` at call sites; the callee's signature determines the borrow.
 3. **Explicit error handling with `T!E` and typed unions `T!(E1 | E2 | ...)`:**
    - Return `Ok(val)` or `Err(msg)`.

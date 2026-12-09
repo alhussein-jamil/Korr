@@ -52,8 +52,9 @@ pub(crate) struct Checked {
     pub resolved_consts: HashMap<u32, ConstRef>,
     pub const_types: HashMap<Vec<String>, Ty>,
     pub const_is_fn: std::collections::HashSet<u32>,
-    pub import_const_fns: std::collections::HashSet<Vec<String>>,
     pub resolved_calls: HashMap<u32, Vec<Expr>>,
+    /// Callee expression identity to the function selected by name resolution.
+    pub resolved_funcs: HashMap<u32, usize>,
     pub trait_calls: HashMap<u32, FuncInfo>,
     pub dyn_box: std::collections::HashSet<u32>,
     pub dyn_box_traits: HashMap<u32, String>,
@@ -403,11 +404,7 @@ impl Ck<'_> {
                 let Ty::Named { path, args } = base else {
                     return None;
                 };
-                let s = self
-                    .index
-                    .structs
-                    .iter()
-                    .find(|s| s.path == path || s.path.last() == path.last())?;
+                let s = self.index.structs.iter().find(|s| s.path == path)?;
                 let map = subst_map(&s.generics, &args);
                 s.fields
                     .iter()

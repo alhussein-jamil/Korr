@@ -33,7 +33,7 @@ fn tracked_kr_files(root: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = String::from_utf8(out.stdout)
         .expect("utf8")
         .lines()
-        .filter(|rel| !rel.is_empty() && !rel.starts_with("examples/myTest/"))
+        .filter(|rel| !rel.is_empty())
         .map(|rel| root.join(rel))
         .collect();
     files.sort();
@@ -95,13 +95,17 @@ fn tracked_examples_and_fixtures_pass_fmt_check_and_idempotency() {
 fn example_projects_check_cleanly_after_fmt() {
     let root = repo_root();
     let examples_dir = root.join("examples");
-    let mut project_dirs: Vec<PathBuf> = fs::read_dir(&examples_dir)
-        .expect("read examples")
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some("myTest"))
+    let mut project_dirs: Vec<PathBuf> = tracked_kr_files(&root)
+        .into_iter()
+        .filter_map(|path| {
+            let relative = path.strip_prefix(&examples_dir).ok()?;
+            let project = relative.components().next()?;
+            Some(examples_dir.join(project))
+        })
+        .filter(|path| path.is_dir())
         .collect();
     project_dirs.sort();
+    project_dirs.dedup();
     assert!(!project_dirs.is_empty());
 
     let scratch = std::env::temp_dir().join(format!(

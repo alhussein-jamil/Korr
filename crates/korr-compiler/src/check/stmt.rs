@@ -3,7 +3,7 @@
 use crate::ast::*;
 
 use super::index::ConstRef;
-use super::ty::{apply, is_const_primitive, named_arg, subst_map, ty_of, union_variant_name, Ty};
+use super::ty::{apply, is_const_primitive, named_arg, subst_map, union_variant_name, Ty};
 use super::{Ck, Need};
 
 /// Lowers a parsed AST `Type` into an internal `Ty`, binding any in-scope generic names.
@@ -119,7 +119,9 @@ impl Ck<'_> {
                 if matches!(mode, Some(Mode::R | Mode::W)) {
                     self.err(s.span, "E_MODE", "cannot store a borrow".into());
                 }
-                let want = ty.as_ref().map(|t| ty_of(t, &self.generics));
+                let want = ty
+                    .as_ref()
+                    .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path));
                 if let Some(w) = &want {
                     self.validate_ty(w, s.span);
                 }
@@ -144,7 +146,9 @@ impl Ck<'_> {
                 expr,
                 name_span,
             } => {
-                let want = ty.as_ref().map(|t| ty_of(t, &self.generics));
+                let want = ty
+                    .as_ref()
+                    .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path));
                 let got = self.check_expr(expr, want.as_ref(), Need::Own);
                 if let Some(w) = &want {
                     self.unify(w, &got, expr.span, "const");
@@ -543,13 +547,7 @@ impl Ck<'_> {
             return;
         }
         if let Ty::Named { path, .. } = scrut {
-            if let Some(en) = self
-                .index
-                .enums
-                .iter()
-                .find(|e| &e.path == path || e.path.last() == path.last())
-                .cloned()
-            {
+            if let Some(en) = self.index.enums.iter().find(|e| &e.path == path).cloned() {
                 let mut covered = std::collections::HashSet::new();
                 for arm in arms {
                     if arm.guard.is_none() {
@@ -633,7 +631,7 @@ impl Ck<'_> {
                     .index
                     .structs
                     .iter()
-                    .find(|s| &s.path == ty_path || s.path.last() == ty_path.last())
+                    .find(|s| &s.path == ty_path)
                     .cloned()
                 else {
                     self.err(
@@ -643,7 +641,7 @@ impl Ck<'_> {
                     );
                     return;
                 };
-                if !(st.path.ends_with(path) || st.path.last() == path.last()) {
+                if st.path != self.index.type_path(&self.mod_path, path) {
                     self.err(
                         cur_span,
                         "E_TYPE",
@@ -724,12 +722,7 @@ impl Ck<'_> {
                 }
             }
             Ty::Named { path, args } => {
-                if let Some(en) = self
-                    .index
-                    .enums
-                    .iter()
-                    .find(|e| &e.path == path || e.path.last() == path.last())
-                {
+                if let Some(en) = self.index.enums.iter().find(|e| &e.path == path) {
                     if let Some(var) = en.variants.iter().find(|v| v.0 == name) {
                         let map = subst_map(&en.generics, args);
                         return var.1.iter().map(|t| apply(t, &map)).collect();

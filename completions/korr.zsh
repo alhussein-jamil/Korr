@@ -9,6 +9,8 @@ _korr_commands() {
     'remove:Remove a dependency from korr.toml'
     'completions:Print shell completions'
     'check:Typecheck and print compact JSON diagnostics'
+    'bindgen:Generate Rust FFI bindings'
+    'import-rust:Convert supported Rust source to Korr'
     'test:Run @test functions via Tier 1 Cranelift JIT'
     'run:Build and execute a Korr program'
     'build:Compile a binary'
@@ -71,7 +73,10 @@ _korr() {
         new)
           _arguments '1:project name:'
           ;;
-        check|test|doc|clean)
+        import-rust)
+          _arguments '--json[Print JSON diagnostics on stderr]' '*:path:_files'
+          ;;
+        check|test|doc|clean|bindgen)
           _arguments '*:path:_files'
           ;;
         init|repl|doctor|lsp)

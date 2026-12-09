@@ -452,13 +452,13 @@
         <span class="pill">copper mark &middot; teal stem &middot; MIT</span>
       </div>
       <h1>
-        <span class="copper">Rust-grade systems safety.</span><br>
-        <span class="teal">Half the tokens.</span> Millisecond JIT tests.
+        <span class="copper">Rust-backed native builds.</span><br>
+        <span class="teal">Compact source.</span> Millisecond JIT tests.
       </h1>
       <p class="lead">
         Korr (<code>.kr</code>) is a compact systems language built for humans and AI coding agents:
-        2-space offside blocks with zero braces or semicolons, explicit <code>r</code> / <code>w</code> / <code>own</code>
-        ownership modes, typed error unions, <code>|&gt;</code> pipes, list comprehensions, <code>@parallel</code> loops,
+        2-space offside blocks with zero braces or semicolons, ownership by default, explicit <code>r</code> / <code>w</code>
+        loans, typed error unions, <code>|&gt;</code> pipes, list comprehensions, <code>@parallel</code> loops,
         SIMD <code>[T; N]</code> math, built-in <code>http_serve</code>, and deterministic Rust + LLVM native builds.
       </p>
 
@@ -794,7 +794,7 @@ addlib = { path = <span class="str">"../addlib"</span> }
             <tr><td>korr run [--release] [--native]</td><td>Build and execute via Tier 2 native Rust lowering</td></tr>
             <tr><td>korr build --release --native --strip</td><td>Emit an optimized, CPU-tuned, stripped native LLVM/LTO executable</td></tr>
             <tr><td>korr doc [path]</td><td>Generate Markdown API docs from <code>pub</code> items</td></tr>
-            <tr><td>korr --spec</td><td>Print the entire Korr language card in under 580 words</td></tr>
+            <tr><td>korr --spec</td><td>Print the Korr language card</td></tr>
           </tbody>
         </table>
       </div>

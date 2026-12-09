@@ -470,7 +470,7 @@ fn completions_support_bash_zsh_fish_and_reject_invalid() {
     assert!(!bash_script.trim().is_empty());
     assert!(bash_script.contains("complete -o default -F _korr_complete korr"));
     assert!(bash_script.contains(
-        "new init add remove check test run build fmt doc repl clean doctor lsp completions"
+        "new init add remove check bindgen import-rust test run build fmt doc repl clean doctor lsp completions"
     ));
     assert!(bash_script.contains("bash zsh fish"));
 

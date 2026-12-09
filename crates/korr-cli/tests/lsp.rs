@@ -397,3 +397,67 @@ fn lsp_lint_warnings_quick_fix_and_snippet_completion() {
     session.send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
     session.expect_exit();
 }
+
+#[test]
+fn lsp_unicode_positions_roundtrip_in_utf16() {
+    let mut session = Session::spawn();
+    session.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":null,"capabilities":{}}}"#);
+    session.recv_response();
+    let uri = "file:///tmp/korr_unicode_positions.kr";
+    let prefix = "  assert_eq(\"é😀\".len(), ";
+    let column = prefix.encode_utf16().count();
+    let source = format!("fn main()\n  let value = 7\n{prefix}value)\n");
+    session.send(&did_open(uri, &source));
+    let diagnostics = session.recv();
+    assert!(!diagnostics.contains("E_"), "{diagnostics}");
+
+    session.send(&format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":{column}}}}}}}"#));
+    let hover = session.recv_response();
+    assert!(hover.contains("value") && hover.contains("int"), "{hover}");
+
+    session.send(&format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":{column}}},"newName":"renamed"}}}}"#));
+    let rename = session.recv_response();
+    assert!(
+        rename.contains(&format!(r#""start":{{"line":2,"character":{column}}}"#)),
+        "{rename}"
+    );
+    assert!(
+        rename.contains(&format!(r#""end":{{"line":2,"character":{}}}"#, column + 5)),
+        "{rename}"
+    );
+
+    session.send(&format!(r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#));
+    let encoded = session.recv_response();
+    let start = encoded.find("\"data\":[").unwrap() + "\"data\":[".len();
+    let end = encoded[start..].find(']').unwrap() + start;
+    let values: Vec<u32> = encoded[start..end]
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let (mut line, mut col) = (0, 0);
+    let mut found = false;
+    for token in values.as_chunks::<5>().0 {
+        line += token[0];
+        col = if token[0] == 0 {
+            col + token[1]
+        } else {
+            token[1]
+        };
+        found |= line == 2 && col == column as u32 && token[2] == 5;
+    }
+    assert!(found, "{encoded}");
+
+    let broken = format!("fn main()\n{prefix}missing)\n");
+    session.send(&did_open(uri, &broken));
+    let diagnostics = session.recv();
+    assert!(diagnostics.contains("E_UNDEF"), "{diagnostics}");
+    assert!(
+        diagnostics.contains(&format!(r#""start":{{"line":1,"character":{column}}}"#)),
+        "{diagnostics}"
+    );
+
+    session.send(r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#);
+    session.recv_response();
+    session.send(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    session.expect_exit();
+}

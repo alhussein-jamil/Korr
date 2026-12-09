@@ -16,8 +16,13 @@ use crate::ast::{
     self, AssignOp, BinOp, Block as AstBlock, Else, Expr, ExprKind, Pat, SelectArmKind, Stmt,
     StmtKind, UnOp,
 };
-use crate::check::{apply, Checked, FuncInfo, Ty};
+use crate::check::{apply, bind_subst, Checked, FuncInfo, Ty};
 use crate::diag::to_json;
+
+// Runtime assertion helpers use a process-wide latch. Serialize execution,
+// while keeping independent JIT compilation parallel, so concurrent API calls
+// cannot reset or consume one another's assertion failures.
+static JIT_EXECUTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {
     static JIT_RUNTIME_TRAP: Cell<bool> = const { Cell::new(false) };
@@ -169,7 +174,12 @@ fn stmt_jit_ok(ck: &Checked, s: &Stmt) -> bool {
                 }
         }
         StmtKind::Assign { place, op, expr } => {
-            (*op == AssignOp::Eq || !matches!(ck.exprs.get(&place.id), Some(Ty::Array(_, _))))
+            // Writable binding reassignment requires caller-slot writeback.
+            // Heap field/index mutation is supported; rebinding an alias is not.
+            !(matches!(place.kind, ExprKind::Path(_))
+                && ck.place_mode.get(&place.id) == Some(&ast::Mode::W))
+                && (*op == AssignOp::Eq
+                    || !matches!(ck.exprs.get(&place.id), Some(Ty::Array(_, _))))
                 && expr_jit_ok(ck, place)
                 && expr_jit_ok(ck, expr)
         }
@@ -291,15 +301,24 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
             expr_jit_ok_seen(ck, expr, seen)
         }
-        ExprKind::Binary { left, right, .. } => {
-            !matches!(ck.exprs.get(&e.id), Some(Ty::Array(_, _)))
+        ExprKind::Binary { op, left, right } => {
+            let comparison_supported = match op {
+                BinOp::Eq | BinOp::Ne => ck.exprs.get(&left.id).is_some_and(is_jit_eq_ty),
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => ck
+                    .exprs
+                    .get(&left.id)
+                    .is_some_and(|ty| ty.numeric() || *ty == Ty::Bool),
+                _ => true,
+            };
+            comparison_supported
+                && !matches!(ck.exprs.get(&e.id), Some(Ty::Array(_, _)))
                 && expr_jit_ok_seen(ck, left, seen)
                 && expr_jit_ok_seen(ck, right, seen)
         }
         ExprKind::Field { expr, .. } => expr_jit_ok_seen(ck, expr, seen),
         ExprKind::Index { expr, index } => {
             let recv_ok = match ck.exprs.get(&expr.id) {
-                Some(Ty::Vec(_)) => true,
+                Some(Ty::Vec(elem)) => ck.index.is_copy(elem) || **elem == Ty::String,
                 Some(Ty::Array(elem, _)) => is_jit_array_elem(elem),
                 _ => false,
             };
@@ -336,84 +355,36 @@ fn expr_jit_ok_seen(ck: &Checked, e: &Expr, seen: &mut Vec<u32>) -> bool {
                 .get(&e.id)
                 .map(Vec::as_slice)
                 .unwrap_or(args);
-            // Runtime/host-heavy builtins stay out of the JIT for now — no point
-            // wiring 30 FFI shims when the fallback handles them fine.
             if let ExprKind::Path(p) = &callee.kind {
-                if p.segs.len() == 1 && p.segs[0].name == "assert_eq" {
-                    return args.len() == 2
-                        && ck.exprs.get(&args[0].id).is_some_and(is_jit_eq_ty)
-                        && expr_jit_ok_seen(ck, &args[0], seen)
-                        && expr_jit_ok_seen(ck, &args[1], seen);
-                }
-                if p.segs.len() == 1
-                    && matches!(
-                        p.segs[0].name.as_str(),
-                        "println"
-                            | "eprintln"
-                            | "arg"
-                            | "args"
-                            | "env"
-                            | "read_string"
-                            | "read_bytes"
-                            | "write_string"
-                            | "write_bytes"
-                            | "read_line"
-                            | "words"
-                            | "keys"
-                            | "to_string"
-                            | "exit"
-                            | "exists"
-                            | "list_dir"
-                            | "mkdir"
-                            | "remove_file"
-                            | "cwd"
-                            | "time_ms"
-                            | "sleep_ms"
-                            | "bit_and"
-                            | "bit_or"
-                            | "bit_not"
-                            | "json_parse"
-                            | "json_stringify"
-                            | "spawn"
-                            | "channel"
-                            | "cpu_count"
-                            | "par_map"
-                            | "exec"
-                            | "tcp_listen"
-                            | "tcp_connect"
-                            | "udp_bind"
-                            | "walk_dir"
-                            | "temp_dir"
-                            | "is_dir"
-                            | "is_file"
-                            | "remove_dir_all"
-                            | "stdin_read_all"
-                            | "env_vars"
-                            | "http_get"
-                            | "http_post"
-                            | "http_request"
-                            | "path_join"
-                            | "path_parent"
-                            | "path_basename"
-                            | "path_ext"
-                            | "copy_file"
-                            | "rename_file"
-                            | "env_set"
-                            | "sha256"
-                            | "hex_encode"
-                            | "base64_encode"
-                            | "base64_decode"
-                            | "rand_int"
-                            | "now_iso"
-                            | "glob_match"
-                            | "regex_find"
-                            | "ptr_read"
-                            | "ptr_write"
-                            | "size_of"
-                    )
-                {
-                    return false;
-                }
+                let names: Vec<_> = p.segs.iter().map(|s| s.name.as_str()).collect();
+                let known = match names.as_slice() {
+                    ["assert_eq"] => {
+                        args.len() == 2 && ck.exprs.get(&args[0].id).is_some_and(is_jit_eq_ty)
+                    }
+                    ["assert" | "print" | "Ok" | "Err" | "Some"]
+                    | ["Option", "Some"]
+                    | ["Vec" | "HashMap", "new"] => true,
+                    _ => {
+                        if let Some(&id) = ck.resolved_funcs.get(&callee.id) {
+                            let func = &ck.index.funcs[id];
+                            !is_method(ck, func)
+                                && matches!(func.abi.as_deref(), None | Some("C"))
+                                && !(func.abi.is_some()
+                                    && func.params.iter().any(|param| param.mode == ast::Mode::W))
+                        } else if let Some(Ty::Named { path, .. }) = ck.exprs.get(&e.id) {
+                            ck.index.enums.iter().any(|en| {
+                                en.path == *path
+                                    && en.variants.iter().any(|(name, fields)| {
+                                        Some(name.as_str()) == names.last().copied()
+                                            && fields.len() <= 1
+                                    })
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                };
+                return known && args.iter().all(|arg| expr_jit_ok_seen(ck, arg, seen));
             }
             if let ExprKind::Field { expr, name, .. } = &callee.kind {
                 if !method_jit_ok(ck, expr, name) {
@@ -494,7 +465,10 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
                 | "to_upper"
                 | "to_lower"
         ),
-        Some(Ty::Vec(_)) => matches!(name, "push" | "pop" | "len" | "is_empty" | "get" | "set"),
+        Some(Ty::Vec(elem)) => {
+            matches!(name, "push" | "pop" | "len" | "is_empty" | "get" | "set")
+                && (name != "get" || ck.index.is_copy(elem) || **elem == Ty::String)
+        }
         Some(Ty::Result(_, _)) => matches!(name, "is_ok" | "is_err" | "unwrap_or"),
         Some(Ty::Json) => false,
         Some(ty @ Ty::Named { path, .. }) if path.last().map(String::as_str) == Some("HashMap") => {
@@ -524,7 +498,7 @@ fn method_jit_ok(ck: &Checked, recv: &Expr, name: &str) -> bool {
         Some(t) if *t == Ty::Float || t.numeric() => false,
         Some(Ty::Array(elem, _)) => is_jit_array_elem(elem) && name == "len",
         Some(Ty::Param(_)) => false,
-        _ => true,
+        _ => false,
     }
 }
 
@@ -595,6 +569,9 @@ pub(crate) fn run_tests(ck: &Checked, only: Option<&str>) -> Result<(), String> 
     }
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
+    let _execution = JIT_EXECUTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for func in ck.index.funcs.iter().filter(|f| test_selected(f, only)) {
         let key = job_key(func, &HashMap::new());
         let id = ids[&key];
@@ -837,32 +814,17 @@ fn call_target(
     args: &[Expr],
     subst: &HashMap<String, Ty>,
 ) -> Option<(usize, HashMap<String, Ty>)> {
-    let ExprKind::Path(path) = &callee.kind else {
-        return None;
-    };
-    let segs: Vec<&str> = path.segs.iter().map(|s| s.name.as_str()).collect();
-    if segs.len() == 1
-        && matches!(
-            segs[0],
-            "assert" | "assert_eq" | "print" | "Ok" | "Err" | "Some" | "None"
-        )
-    {
+    let id = *ck.resolved_funcs.get(&callee.id)?;
+    let func = &ck.index.funcs[id];
+    if func.abi.is_some() || is_method(ck, func) {
         return None;
     }
-    let func = ck.index.funcs.iter().find(|f| {
-        if f.abi.is_some() || is_method(ck, f) {
-            return false;
-        }
-        let fp: Vec<&str> = f.path.iter().map(String::as_str).collect();
-        fp == segs || (segs.len() == 1 && fp.last() == Some(&segs[0]))
-    })?;
     let mut sub = HashMap::new();
-    for (p, a) in func.params.iter().zip(args.iter()) {
-        if let (Ty::Param(n), Some(got)) = (&p.ty, ck.exprs.get(&a.id)) {
-            sub.insert(n.clone(), apply(got, subst));
+    for (param, arg) in func.params.iter().zip(args) {
+        if let Some(got) = ck.exprs.get(&arg.id) {
+            bind_subst(&param.ty, &apply(got, subst), &mut sub);
         }
     }
-    let id = ck.index.funcs.iter().position(|f| f.path == func.path)?;
     Some((id, sub))
 }
 
@@ -934,6 +896,11 @@ fn define_job(
             } else {
                 val
             };
+            let val = if p.mode != ast::Mode::W && matches!(ty, Ty::Named { .. }) {
+                copy_value(module, &mut bcx, &mut env, val, &ty)
+            } else {
+                val
+            };
             let var = bcx.declare_var(cl_ty(&ty));
             bcx.def_var(var, val);
             env.locals.insert(p.name.clone(), var);
@@ -958,7 +925,9 @@ fn define_job(
         bcx.seal_all_blocks();
         bcx.finalize(cfg);
     }
-    module.define_function(id, ctx).map_err(|e| e.to_string())?;
+    module
+        .define_function(id, ctx)
+        .map_err(|e| format!("{e:?}"))?;
     module.clear_context(ctx);
     Ok(())
 }
@@ -1014,6 +983,8 @@ fn gen_block(
     block: &ast::Block,
     value: bool,
 ) -> Option<Value> {
+    let saved_locals = env.locals.clone();
+    let saved_consts = env.const_vars.clone();
     env.defers.push(Vec::new());
     let last = block.stmts.len().saturating_sub(1);
     let mut tail = None;
@@ -1027,6 +998,8 @@ fn gen_block(
     if !terminated(bcx) {
         emit_defer_frame(module, bcx, env, &frame);
     }
+    env.locals = saved_locals;
+    env.const_vars = saved_consts;
     tail
 }
 
@@ -1038,7 +1011,9 @@ fn gen_stmt(
     tail: bool,
 ) -> Option<Value> {
     match &stmt.kind {
-        StmtKind::Let { pat, init, .. } => {
+        StmtKind::Let {
+            pat, init, mode, ..
+        } => {
             if let Pat::Bind(name, _) = pat {
                 let ty = expr_ty(env, init);
                 let var = bcx.declare_var(cl_ty(&ty));
@@ -1050,6 +1025,9 @@ fn gen_stmt(
                     ) {
                         v = clone_array(module, bcx, env, v, elem, *n);
                     }
+                }
+                if *mode != Some(ast::Mode::W) && matches!(ty, Ty::Named { .. }) {
+                    v = copy_value(module, bcx, env, v, &ty);
                 }
                 bcx.def_var(var, v);
                 env.locals.insert(name.clone(), var);
@@ -1072,7 +1050,8 @@ fn gen_stmt(
             None
         }
         StmtKind::Return(e) => {
-            let v = gen_expr(module, bcx, env, e);
+            let raw = gen_expr(module, bcx, env, e);
+            let v = copy_value(module, bcx, env, raw, &expr_ty(env, e));
             let is_unit = matches!(expr_ty(env, e), Ty::Unit);
             emit_defers_down_to(module, bcx, env, 0);
             if !terminated(bcx) {
@@ -1096,6 +1075,9 @@ fn gen_stmt(
                         ) {
                             rhs = clone_array(module, bcx, env, rhs, elem, *n);
                         }
+                    }
+                    if matches!(ty, Ty::Named { .. }) {
+                        rhs = copy_value(module, bcx, env, rhs, &ty);
                     }
                     rhs
                 }
@@ -1194,6 +1176,7 @@ fn gen_stmt(
             body,
             ..
         } => {
+            let saved_locals = env.locals.clone();
             // Classic 4-block loop: header (bounds check) -> body -> step (i += 1) -> exit.
             // `continue` jumps to `step` so the induction variable still increments.
             let s = gen_expr(module, bcx, env, start);
@@ -1230,6 +1213,7 @@ fn gen_stmt(
             bcx.def_var(var, next);
             bcx.ins().jump(header, &[]);
             bcx.switch_to_block(exit_bb);
+            env.locals = saved_locals;
             None
         }
         StmtKind::While { cond, body } => {
@@ -1307,7 +1291,7 @@ fn gen_stmt(
         StmtKind::Expr(e) => {
             let v = gen_expr(module, bcx, env, e);
             if tail && !matches!(expr_ty(env, e), Ty::Unit) {
-                Some(v)
+                Some(copy_value(module, bcx, env, v, &expr_ty(env, e)))
             } else {
                 None
             }
@@ -1459,6 +1443,56 @@ fn clone_array(
     dst
 }
 
+// Copy aggregates need independent backing storage: JIT pointers must not turn
+// Rust's by-value Copy semantics into aliases when a new owner mutates its copy.
+fn copy_value(
+    module: &mut JITModule,
+    bcx: &mut FunctionBuilder,
+    env: &mut Env,
+    value: Value,
+    ty: &Ty,
+) -> Value {
+    if let Ty::Array(elem, n) = ty {
+        return clone_array(module, bcx, env, value, elem, *n);
+    }
+    let Ty::Named { path, args } = ty else {
+        return value;
+    };
+    if !env.ck.index.is_copy(ty) {
+        return value;
+    }
+    let Some(info) = env
+        .ck
+        .index
+        .structs
+        .iter()
+        .find(|info| &info.path == path)
+        .cloned()
+    else {
+        return value;
+    };
+    let subst: HashMap<_, _> = info
+        .generics
+        .into_iter()
+        .zip(args.iter().cloned())
+        .collect();
+    let bytes = bcx
+        .ins()
+        .iconst(types::I64, (info.fields.len().max(1) * 8) as i64);
+    let out = call_import(module, bcx, env, "korr_alloc", &[bytes]);
+    for (index, (_, field)) in info.fields.iter().enumerate() {
+        let ty = apply(field, &subst);
+        let offset = (index * 8) as i32;
+        let raw = bcx
+            .ins()
+            .load(cl_ty(&ty), MemFlagsData::trusted(), value, offset);
+        let copied = copy_value(module, bcx, env, raw, &ty);
+        bcx.ins()
+            .store(MemFlagsData::trusted(), copied, out, offset);
+    }
+    out
+}
+
 fn gen_array_get(
     module: &mut JITModule,
     bcx: &mut FunctionBuilder,
@@ -1562,7 +1596,7 @@ fn gen_str_lit(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &Env, s: 
 
 fn pack_vec_elem(bcx: &mut FunctionBuilder, val: Value, elem_ty: &Ty) -> Value {
     if matches!(elem_ty, Ty::Float) {
-        bcx.ins().bitcast(types::I64, MemFlagsData::trusted(), val)
+        bcx.ins().bitcast(types::I64, MemFlagsData::new(), val)
     } else {
         val
     }
@@ -1570,7 +1604,7 @@ fn pack_vec_elem(bcx: &mut FunctionBuilder, val: Value, elem_ty: &Ty) -> Value {
 
 fn unpack_vec_elem(bcx: &mut FunctionBuilder, raw: Value, elem_ty: &Ty) -> Value {
     if matches!(elem_ty, Ty::Float) {
-        bcx.ins().bitcast(types::F64, MemFlagsData::trusted(), raw)
+        bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw)
     } else {
         raw
     }
@@ -1586,7 +1620,8 @@ fn gen_vec_list(
     let eight = bcx.ins().iconst(types::I64, 8);
     let vec_ptr = call_import(module, bcx, env, "korr_vec_new", &[eight]);
     for item in items {
-        let val = gen_expr(module, bcx, env, item);
+        let raw = gen_expr(module, bcx, env, item);
+        let val = copy_value(module, bcx, env, raw, elem_ty);
         let packed = pack_vec_elem(bcx, val, elem_ty);
         call_import(module, bcx, env, "korr_vec_push_i64", &[vec_ptr, packed]);
     }
@@ -1706,6 +1741,24 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let lty = expr_ty(env, left);
             let rty = expr_ty(env, right);
             let l = gen_expr(module, bcx, env, left);
+            if matches!(op, BinOp::And | BinOp::Or) {
+                // Evaluate the right operand only when the left cannot decide the result.
+                let rhs = bcx.create_block();
+                let join = bcx.create_block();
+                let out = bcx.declare_var(types::I64);
+                bcx.def_var(out, l);
+                if *op == BinOp::And {
+                    bcx.ins().brif(l, rhs, &[], join, &[]);
+                } else {
+                    bcx.ins().brif(l, join, &[], rhs, &[]);
+                }
+                bcx.switch_to_block(rhs);
+                let r = gen_expr(module, bcx, env, right);
+                bcx.def_var(out, r);
+                bcx.ins().jump(join, &[]);
+                bcx.switch_to_block(join);
+                return bcx.use_var(out);
+            }
             let r = gen_expr(module, bcx, env, right);
             gen_bin(module, bcx, env, *op, l, r, (&lty, &rty))
         }
@@ -1734,10 +1787,50 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
         ExprKind::Field { expr, name, .. } => {
             let base = gen_expr(module, bcx, env, expr);
             let offset = field_offset(env, expr, name);
-            bcx.ins()
-                .load(types::I64, MemFlagsData::trusted(), base, offset)
+            bcx.ins().load(
+                cl_ty(&expr_ty(env, e)),
+                MemFlagsData::trusted(),
+                base,
+                offset,
+            )
         }
-        ExprKind::Cast { expr, .. } => gen_expr(module, bcx, env, expr),
+        ExprKind::Cast { expr, .. } => {
+            let value = gen_expr(module, bcx, env, expr);
+            let from = expr_ty(env, expr);
+            let to = expr_ty(env, e);
+            match (&from, &to) {
+                (Ty::Float, Ty::Float) => value,
+                (Ty::Float, _) => {
+                    // Rust casts saturate, truncate toward zero, and map NaN to zero.
+                    let width = match to {
+                        Ty::Int | Ty::Uint => types::I32,
+                        _ => types::I64,
+                    };
+                    let converted = if matches!(to, Ty::Uint | Ty::Ulong) {
+                        bcx.ins().fcvt_to_uint_sat(width, value)
+                    } else {
+                        bcx.ins().fcvt_to_sint_sat(width, value)
+                    };
+                    if width == types::I32 {
+                        if to == Ty::Uint {
+                            bcx.ins().uextend(types::I64, converted)
+                        } else {
+                            bcx.ins().sextend(types::I64, converted)
+                        }
+                    } else {
+                        converted
+                    }
+                }
+                (_, Ty::Float) => {
+                    if matches!(from, Ty::Uint | Ty::Ulong) {
+                        bcx.ins().fcvt_from_uint(types::F64, value)
+                    } else {
+                        bcx.ins().fcvt_from_sint(types::F64, value)
+                    }
+                }
+                _ => fit_int(bcx, value, &to),
+            }
+        }
         ExprKind::Try(inner) => {
             // Result/Option layout: [tag @ +0, payload @ +8].
             // For Result: tag != 0 means Err -> early return.
@@ -1771,10 +1864,11 @@ fn gen_expr(module: &mut JITModule, bcx: &mut FunctionBuilder, env: &mut Env, e:
             let size = (fields.len().max(1) * 8) as i64;
             let size_v = bcx.ins().iconst(types::I64, size);
             let ptr = call_import(module, bcx, env, "korr_alloc", &[size_v]);
-            for (i, (_, v)) in fields.iter().enumerate() {
-                let val = gen_expr(module, bcx, env, v);
-                bcx.ins()
-                    .store(MemFlagsData::trusted(), val, ptr, (i * 8) as i32);
+            for (name, value) in fields {
+                let raw = gen_expr(module, bcx, env, value);
+                let val = copy_value(module, bcx, env, raw, &expr_ty(env, value));
+                let offset = field_offset(env, e, name);
+                bcx.ins().store(MemFlagsData::trusted(), val, ptr, offset);
             }
             ptr
         }
@@ -1938,14 +2032,51 @@ fn gen_bin(
             _ => bcx.ins().iconst(types::I64, 0),
         };
     }
+    let unsigned = matches!(lty, Ty::Byte | Ty::Uint | Ty::Ulong);
     let ins = bcx.ins();
     match op {
         BinOp::Eq => cmp_i(bcx, IntCC::Equal, l, r),
         BinOp::Ne => cmp_i(bcx, IntCC::NotEqual, l, r),
-        BinOp::Lt => cmp_i(bcx, IntCC::SignedLessThan, l, r),
-        BinOp::Gt => cmp_i(bcx, IntCC::SignedGreaterThan, l, r),
-        BinOp::Le => cmp_i(bcx, IntCC::SignedLessThanOrEqual, l, r),
-        BinOp::Ge => cmp_i(bcx, IntCC::SignedGreaterThanOrEqual, l, r),
+        BinOp::Lt => cmp_i(
+            bcx,
+            if unsigned {
+                IntCC::UnsignedLessThan
+            } else {
+                IntCC::SignedLessThan
+            },
+            l,
+            r,
+        ),
+        BinOp::Gt => cmp_i(
+            bcx,
+            if unsigned {
+                IntCC::UnsignedGreaterThan
+            } else {
+                IntCC::SignedGreaterThan
+            },
+            l,
+            r,
+        ),
+        BinOp::Le => cmp_i(
+            bcx,
+            if unsigned {
+                IntCC::UnsignedLessThanOrEqual
+            } else {
+                IntCC::SignedLessThanOrEqual
+            },
+            l,
+            r,
+        ),
+        BinOp::Ge => cmp_i(
+            bcx,
+            if unsigned {
+                IntCC::UnsignedGreaterThanOrEqual
+            } else {
+                IntCC::SignedGreaterThanOrEqual
+            },
+            l,
+            r,
+        ),
         BinOp::And => ins.band(l, r),
         BinOp::Or => ins.bor(l, r),
         BinOp::Add
@@ -2004,8 +2135,8 @@ fn num_bin(
         BinOp::Add => bcx.ins().iadd(l, r),
         BinOp::Sub => bcx.ins().isub(l, r),
         BinOp::Mul => bcx.ins().imul(l, r),
-        BinOp::Div => idiv(module, bcx, env, l, r, false),
-        BinOp::Rem => idiv(module, bcx, env, l, r, true),
+        BinOp::Div => idiv(module, bcx, env, l, r, (false, ty)),
+        BinOp::Rem => idiv(module, bcx, env, l, r, (true, ty)),
         BinOp::Shl => {
             let sh = shift_mask(bcx, r, ty);
             bcx.ins().ishl(l, sh)
@@ -2043,15 +2174,21 @@ fn idiv(
     env: &Env,
     l: Value,
     r: Value,
-    rem: bool,
+    operation: (bool, &Ty),
 ) -> Value {
+    let (rem, ty) = operation;
+    let unsigned = matches!(ty, Ty::Byte | Ty::Uint | Ty::Ulong);
     let zero = bcx.ins().iconst(types::I64, 0);
     let neg1 = bcx.ins().iconst(types::I64, -1);
     let minv = bcx.ins().iconst(types::I64, i64::MIN);
     let is_zero = bcx.ins().icmp(IntCC::Equal, r, zero);
     let is_min = bcx.ins().icmp(IntCC::Equal, l, minv);
     let is_neg1 = bcx.ins().icmp(IntCC::Equal, r, neg1);
-    let is_ovf = bcx.ins().band(is_min, is_neg1);
+    let is_ovf = if unsigned {
+        bcx.ins().iconst(types::I8, 0)
+    } else {
+        bcx.ins().band(is_min, is_neg1)
+    };
     let zero_bb = bcx.create_block();
     let check_bb = bcx.create_block();
     let ovf_bb = bcx.create_block();
@@ -2071,10 +2208,11 @@ fn idiv(
     bcx.def_var(out, wrapped);
     bcx.ins().jump(join, &[]);
     bcx.switch_to_block(ok_bb);
-    let q = if rem {
-        bcx.ins().srem(l, r)
-    } else {
-        bcx.ins().sdiv(l, r)
+    let q = match (unsigned, rem) {
+        (true, true) => bcx.ins().urem(l, r),
+        (true, false) => bcx.ins().udiv(l, r),
+        (false, true) => bcx.ins().srem(l, r),
+        (false, false) => bcx.ins().sdiv(l, r),
     };
     bcx.def_var(out, q);
     bcx.ins().jump(join, &[]);
@@ -2165,7 +2303,7 @@ fn gen_call(
         if (p.segs.len() == 1 && p.segs[0].name == "Some")
             || (p.segs.len() == 2 && p.segs[0].name == "Option" && p.segs[1].name == "Some")
         {
-            return pack_tag(module, bcx, env, variant_tag(env, "Some"), &args[0]);
+            return pack_tag(module, bcx, env, 1, &args[0]);
         }
         if p.segs.first().map(|s| s.name.as_str()) == Some("Vec")
             && p.segs.last().map(|s| s.name.as_str()) == Some("new")
@@ -2180,50 +2318,24 @@ fn gen_call(
             let kind = bcx.ins().iconst(types::I64, if str_key { 1 } else { 0 });
             return call_import(module, bcx, env, "korr_map_new", &[kind]);
         }
-        let segs: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
-        let path_matches = |f: &FuncInfo| -> bool {
-            let fp: Vec<&str> = f.path.iter().map(String::as_str).collect();
-            fp == segs || (segs.len() == 1 && fp.last() == Some(&segs[0]))
-        };
-        if let Some(func) = env
-            .ck
-            .index
-            .funcs
-            .iter()
-            .find(|f| f.abi.as_deref() == Some("C") && path_matches(f))
-        {
-            let fname = func.path.last().unwrap().clone();
-            let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
-            return call_import(module, bcx, env, &fname, &vals);
-        }
-        if let Some(func) = env
-            .ck
-            .index
-            .funcs
-            .iter()
-            .find(|f| f.abi.is_none() && !is_method(env.ck, f) && path_matches(f))
-        {
-            let mut sub = HashMap::new();
-            for (param, arg) in func.params.iter().zip(args.iter()) {
-                if let Ty::Param(n) = &param.ty {
-                    sub.insert(n.clone(), expr_ty(env, arg));
-                }
+        if let Some(&id) = env.ck.resolved_funcs.get(&callee.id) {
+            let func = &env.ck.index.funcs[id];
+            if func.abi.as_deref() == Some("C") {
+                let fname = func.path.last().unwrap().clone();
+                let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
+                return call_import(module, bcx, env, &fname, &vals);
             }
-            let key = job_key(func, &sub);
-            let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
-            return call_id(module, bcx, env, &key, &vals, &apply(&func.ret, &sub));
+            if let Some((_, sub)) = call_target(env.ck, callee, args, env.subst) {
+                let key = job_key(func, &sub);
+                let vals: Vec<Value> = args.iter().map(|a| gen_expr(module, bcx, env, a)).collect();
+                return call_id(module, bcx, env, &key, &vals, &apply(&func.ret, &sub));
+            }
         }
         if args.len() == 1 {
             if let Some(vname) = p.segs.last().map(|s| s.name.as_str()) {
                 let ret_ty = expr_ty(env, _call);
                 if let Ty::Named { path, .. } = &ret_ty {
-                    if let Some(en) = env
-                        .ck
-                        .index
-                        .enums
-                        .iter()
-                        .find(|en| &en.path == path || en.path.last() == path.last())
-                    {
+                    if let Some(en) = env.ck.index.enums.iter().find(|en| &en.path == path) {
                         if let Some((idx, _)) = en
                             .variants
                             .iter()
@@ -2258,6 +2370,7 @@ fn gen_method(
     match (name, &ty) {
         ("push", Ty::Vec(elem)) => {
             let raw = gen_expr(module, bcx, env, &args[0]);
+            let raw = copy_value(module, bcx, env, raw, elem);
             let value = pack_vec_elem(bcx, raw, elem);
             Some(call_import(
                 module,
@@ -2648,12 +2761,7 @@ fn variant_payload_ty(env: &Env, ty: &Ty, name: &str, idx: usize) -> Option<Ty> 
             (**err).clone()
         }),
         Ty::Named { path, args } => {
-            let en = env
-                .ck
-                .index
-                .enums
-                .iter()
-                .find(|e| &e.path == path || e.path.last() == path.last())?;
+            let en = env.ck.index.enums.iter().find(|e| &e.path == path)?;
             let var = en.variants.iter().find(|v| v.0 == name)?;
             let raw = var.1.get(idx)?;
             let mut map = HashMap::new();
@@ -2692,12 +2800,7 @@ fn unit_tag(env: &Env, name: &str, ty: &Ty) -> Option<i64> {
     let Ty::Named { path, .. } = ty else {
         return None;
     };
-    let en = env
-        .ck
-        .index
-        .enums
-        .iter()
-        .find(|e| &e.path == path || e.path.last() == path.last())?;
+    let en = env.ck.index.enums.iter().find(|e| &e.path == path)?;
     let (index, var) = en.variants.iter().enumerate().find(|(_, v)| v.0 == name)?;
     if var.1.is_empty() {
         Some(index as i64)
@@ -2715,20 +2818,11 @@ fn tag_of(env: &Env, ty: &Ty, name: &str) -> i64 {
             .index
             .enums
             .iter()
-            .find(|e| &e.path == path || e.path.last() == path.last())
+            .find(|e| &e.path == path)
             .and_then(|e| e.variants.iter().position(|v| v.0 == name))
             .unwrap_or(0) as i64,
         _ => 0,
     }
-}
-
-fn variant_tag(env: &Env, name: &str) -> i64 {
-    env.ck
-        .index
-        .enums
-        .iter()
-        .find_map(|e| e.variants.iter().position(|v| v.0 == name))
-        .unwrap_or(1) as i64
 }
 
 fn is_aggregate(ty: &Ty) -> bool {
@@ -2743,13 +2837,7 @@ fn field_offset(env: &Env, base: &Expr, name: &str) -> i32 {
     let Ty::Named { path, .. } = ty else {
         return 0;
     };
-    let Some(s) = env
-        .ck
-        .index
-        .structs
-        .iter()
-        .find(|s| s.path == path || s.path.last() == path.last())
-    else {
+    let Some(s) = env.ck.index.structs.iter().find(|s| s.path == path) else {
         return 0;
     };
     let idx = s.fields.iter().position(|(n, _)| n == name).unwrap_or(0);

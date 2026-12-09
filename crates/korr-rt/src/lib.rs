@@ -197,16 +197,12 @@ fn map_case(bytes: &[u8], upper: bool) -> *mut KStr {
 /// # Safety
 /// `s` must be null or point to a live `KStr`.
 /// A null `s`, a null data pointer, a zero length, or a length that cannot form a
-/// slice yields 0 and is not read. Valid UTF-8 is counted in scalar values.
-/// Invalid UTF-8 yields the byte length.
+/// slice yields 0 and is not read. Length is measured in UTF-8 bytes,
+/// matching Rust String::len and the native Korr backend.
 #[no_mangle]
 pub unsafe extern "C" fn korr_str_len(s: *const KStr) -> i64 {
     let bytes = unsafe { kstr_view(s) };
-    let n = match std::str::from_utf8(bytes) {
-        Ok(text) => text.chars().count(),
-        Err(_) => bytes.len(),
-    };
-    i64::try_from(n).unwrap_or(i64::MAX)
+    i64::try_from(bytes.len()).unwrap_or(i64::MAX)
 }
 
 /// # Safety
@@ -967,9 +963,9 @@ mod tests {
             let empty = korr_str_new(std::ptr::null(), 0);
             assert_eq!(korr_str_len(empty), 0);
             assert_eq!(korr_str_len(hosted_str("")), 0);
-            assert_eq!(korr_str_len(hosted_str("héllo")), 5);
-            assert_eq!(korr_str_len(hosted_str("😀")), 1);
-            assert_eq!(korr_str_len(hosted_str("hi 😀")), 4);
+            assert_eq!(korr_str_len(hosted_str("héllo")), 6);
+            assert_eq!(korr_str_len(hosted_str("😀")), 4);
+            assert_eq!(korr_str_len(hosted_str("hi 😀")), 7);
             assert_eq!(korr_str_len(hosted(&[0xff, 0xfe, b'a'])), 3);
 
             let huge = KStr {

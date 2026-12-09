@@ -1358,6 +1358,9 @@ fn renameable(def: &Fact) -> bool {
 }
 
 fn is_ident(name: &str) -> bool {
+    if name == "_" || crate::lex::keyword(name).is_some() {
+        return false;
+    }
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c == '_' || c.is_ascii_alphabetic() => {}

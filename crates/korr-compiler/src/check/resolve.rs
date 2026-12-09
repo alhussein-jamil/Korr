@@ -344,15 +344,30 @@ pub(super) fn lookup_any(
     mod_path: &[String],
     path: &[String],
 ) -> Option<Found> {
-    if path.is_empty() {
+    lookup_any_inner(index, scope, mod_path, path, &mut Vec::new())
+}
+
+fn lookup_any_inner(
+    index: &Index,
+    scope: &ModScope,
+    mod_path: &[String],
+    path: &[String],
+    visited: &mut Vec<(Vec<String>, Vec<String>)>,
+) -> Option<Found> {
+    if path.is_empty()
+        || visited
+            .iter()
+            .any(|(module, target)| module == mod_path && target == path)
+    {
         return None;
     }
+    visited.push((mod_path.to_vec(), path.to_vec()));
     if path.len() == 1 {
         let name = &path[0];
         let here = scope_ref(scope, mod_path).unwrap_or(scope);
         for (alias, full, _) in &here.imports {
             if alias == name {
-                return lookup_any(index, scope, mod_path, full);
+                return lookup_any_inner(index, scope, mod_path, full, visited);
             }
         }
         if let Some(id) = here
@@ -387,7 +402,7 @@ pub(super) fn lookup_any(
             return Some(Found::Const(id));
         }
         if !mod_path.is_empty() {
-            return lookup_any(index, scope, &mod_path[..mod_path.len() - 1], path);
+            return lookup_any_inner(index, scope, &mod_path[..mod_path.len() - 1], path, visited);
         }
         return None;
     }
@@ -402,7 +417,7 @@ pub(super) fn lookup_any(
         return Some(Found::Fn(id));
     }
     if !mod_path.is_empty() {
-        return lookup_any(index, scope, &mod_path[..mod_path.len() - 1], path);
+        return lookup_any_inner(index, scope, &mod_path[..mod_path.len() - 1], path, visited);
     }
     None
 }
@@ -703,12 +718,7 @@ impl Ck<'_> {
         span: Span,
     ) -> Option<Ty> {
         if let Some(Ty::Named { path, args }) = expected {
-            if let Some(en) = self
-                .index
-                .enums
-                .iter()
-                .find(|e| &e.path == path || e.path.last() == path.last())
-            {
+            if let Some(en) = self.index.enums.iter().find(|e| &e.path == path) {
                 if en.variants.iter().any(|v| v.0 == name && v.1.is_empty()) {
                     let ty = Ty::Named {
                         path: path.clone(),
@@ -767,9 +777,7 @@ impl Ck<'_> {
             args: expected_args,
         }) = expected
         {
-            if (expected_path == path || expected_path.last() == path.last())
-                && expected_args.len() == en.generics.len()
-            {
+            if (expected_path == path) && expected_args.len() == en.generics.len() {
                 for (generic, ty) in en.generics.iter().zip(expected_args) {
                     if *ty != Ty::Infer {
                         subst.insert(generic.clone(), ty.clone());
@@ -882,10 +890,7 @@ impl Ck<'_> {
             self.index
                 .enums
                 .iter()
-                .find(|e| {
-                    (&e.path == path || e.path.last() == path.last())
-                        && e.variants.iter().any(|v| v.0 == name)
-                })
+                .find(|e| (&e.path == path) && e.variants.iter().any(|v| v.0 == name))
                 .map(|_| (path.clone(), targs.clone()))
         } else {
             let matches: Vec<&EnumInfo> = self
@@ -901,11 +906,7 @@ impl Ck<'_> {
             }
         };
         let (path, targs) = target?;
-        let en = self
-            .index
-            .enums
-            .iter()
-            .find(|e| e.path == path || e.path.last() == path.last())?;
+        let en = self.index.enums.iter().find(|e| e.path == path)?;
         let var = en.variants.iter().find(|v| v.0 == name)?;
         let map = subst_map(&en.generics, &targs);
         if var.1.len() != args.len() {
@@ -935,7 +936,7 @@ impl Ck<'_> {
                     .filter(|e| e.path.as_slice() != ["Option"])
                     .map(|e| &e.path),
             )
-            .find(|p| *p == path || p.last() == path.last())
+            .find(|p| *p == path)
             .cloned()
     }
 

@@ -210,6 +210,16 @@ Constructors: `Json::obj()`, `Json::arr()`, `Json::str(s)`, `Json::int(n)`, `Jso
 | `http_request` | `fn http_request(method r String, url r String, body r String, headers r HashMap<String, String>) HttpResponse!Error` | Full HTTP request with custom method & headers |
 | `http_serve` | `fn http_serve(addr r String, handler fn(HttpRequest) HttpResponse) int!Error` | Multi-threaded HTTP/1.1 server |
 
+`http_serve` closes each connection after one request. It accepts at most 64 active
+connections; excess connections close immediately. Requests have a 10-second total
+read deadline, 64 KiB header limit, and 8 MiB UTF-8 body limit. Response socket writes
+have a 10-second timeout. Headers require CRLF framing. Malformed requests, invalid
+or conflicting `Content-Length` values, truncated bodies, and `Transfer-Encoding`
+(including chunked requests) close without invoking the handler. Matching duplicate
+`Content-Length` values are accepted. TLS and HTTP keep-alive are not implemented;
+use a reverse proxy when those features are required. Handler execution itself has
+no deadline, so handlers must bound their own work.
+
 ### Socket, Request & Response Methods
 
 - **`TcpListener`**: `.accept() TcpStream!Error`, `.local_addr() String!Error`

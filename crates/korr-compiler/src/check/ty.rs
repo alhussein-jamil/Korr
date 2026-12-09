@@ -123,36 +123,54 @@ impl Ty {
             Ty::Array(t, n) => format!("[{}; {n}]", t.rust()),
             Ty::Named { path, args } => {
                 let args_s = args.iter().map(Ty::rust).collect::<Vec<_>>().join(", ");
-                if path.last().map(String::as_str) == Some("HashMap") {
+                if path.len() == 1 && path.last().map(String::as_str) == Some("HashMap") {
                     format!("std::collections::HashMap<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("HashSet") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("HashSet") {
                     format!("std::collections::HashSet<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("Option") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("Option") {
                     format!("Option<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("Handle") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("Handle") {
                     format!("std::thread::JoinHandle<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("Sender") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("Sender") {
                     format!("std::sync::mpsc::Sender<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("Receiver") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("Receiver") {
                     format!("std::sync::mpsc::Receiver<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("TcpListener") && args.is_empty()
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("TcpListener")
+                    && args.is_empty()
                 {
                     "KorrTcpListener".into()
-                } else if path.last().map(String::as_str) == Some("TcpStream") && args.is_empty() {
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("TcpStream")
+                    && args.is_empty()
+                {
                     "KorrTcpStream".into()
-                } else if path.last().map(String::as_str) == Some("UdpSocket") && args.is_empty() {
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("UdpSocket")
+                    && args.is_empty()
+                {
                     "KorrUdpSocket".into()
-                } else if path.last().map(String::as_str) == Some("HttpResponse") && args.is_empty()
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("HttpResponse")
+                    && args.is_empty()
                 {
                     "KorrHttpResponse".into()
-                } else if path.last().map(String::as_str) == Some("HttpRequest") && args.is_empty()
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("HttpRequest")
+                    && args.is_empty()
                 {
                     "KorrHttpRequest".into()
-                } else if path.last().map(String::as_str) == Some("Child") && args.is_empty() {
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("Child")
+                    && args.is_empty()
+                {
                     "KorrChild".into()
-                } else if path.last().map(String::as_str) == Some("Mutex") {
+                } else if path.len() == 1 && path.last().map(String::as_str) == Some("Mutex") {
                     format!("KorrMutex<{args_s}>")
-                } else if path.last().map(String::as_str) == Some("AtomicInt") && args.is_empty() {
+                } else if path.len() == 1
+                    && path.last().map(String::as_str) == Some("AtomicInt")
+                    && args.is_empty()
+                {
                     "KorrAtomicInt".into()
                 } else if args.is_empty() {
                     path.join("::")
@@ -183,6 +201,39 @@ impl Ty {
             }
             Ty::Infer => "_".into(),
         }
+    }
+
+    /// Render canonical user type paths relative to their Rust module. Builtin
+    /// types stay in the prelude; enclosing and sibling types use crate paths.
+    pub(crate) fn rust_in(&self, scope: &[String]) -> String {
+        fix_ty(self.clone(), &|path| {
+            let builtin = path.len() == 1
+                && matches!(
+                    path[0].as_str(),
+                    "Option"
+                        | "HashMap"
+                        | "HashSet"
+                        | "Handle"
+                        | "Sender"
+                        | "Receiver"
+                        | "TcpListener"
+                        | "TcpStream"
+                        | "UdpSocket"
+                        | "HttpRequest"
+                        | "HttpResponse"
+                        | "Child"
+                        | "Mutex"
+                        | "AtomicInt"
+                );
+            if builtin || scope.is_empty() {
+                path
+            } else if path.starts_with(scope) && path.len() > scope.len() {
+                path[scope.len()..].to_vec()
+            } else {
+                std::iter::once("crate".to_string()).chain(path).collect()
+            }
+        })
+        .rust()
     }
 
     pub(crate) fn numeric(&self) -> bool {
@@ -316,8 +367,26 @@ pub(crate) fn ty_of(ty: &Type, generics: &[String]) -> Ty {
         TypeKind::Path(path, args) => {
             let name = path.segs.last().map(|s| s.name.as_str()).unwrap_or("");
             let args: Vec<Ty> = args.iter().map(|t| ty_of(t, generics)).collect();
-            if args.is_empty() && generics.iter().any(|g| g == name) {
+            if path.segs.len() == 1 && args.is_empty() && generics.iter().any(|g| g == name) {
                 return Ty::Param(name.to_string());
+            }
+            // Preserve invalid arity and qualified names for validation rather
+            // than silently discarding their path or extra type arguments.
+            let builtin_arity = match name {
+                "bool" | "byte" | "int" | "long" | "uint" | "ulong" | "float" | "String"
+                | "Error" | "Json" => Some(0),
+                "Vec" => Some(1),
+                _ => None,
+            };
+            if path.segs.len() != 1 || builtin_arity.is_some_and(|arity| args.len() != arity) {
+                return Ty::Named {
+                    path: path
+                        .segs
+                        .iter()
+                        .map(|segment| segment.name.clone())
+                        .collect(),
+                    args,
+                };
             }
             match name {
                 "bool" => Ty::Bool,
@@ -414,15 +483,8 @@ fn ty_inline_recursive(
             if tys.iter().any(|prev| prev == ty) {
                 return true;
             }
-            if let Some(info) = index
-                .structs
-                .iter()
-                .find(|s| &s.path == path || s.path.last() == path.last())
-            {
-                if structs
-                    .iter()
-                    .any(|p| p == &info.path || p.last() == info.path.last())
-                {
+            if let Some(info) = index.structs.iter().find(|s| &s.path == path) {
+                if structs.iter().any(|p| p == &info.path) {
                     return true;
                 }
                 if depth >= MAX_TYPE_DEPTH {
@@ -437,11 +499,7 @@ fn ty_inline_recursive(
                 tys.pop();
                 structs.pop();
                 hit
-            } else if let Some(info) = index
-                .enums
-                .iter()
-                .find(|e| &e.path == path || e.path.last() == path.last())
-            {
+            } else if let Some(info) = index.enums.iter().find(|e| &e.path == path) {
                 if depth >= MAX_TYPE_DEPTH {
                     return true;
                 }
@@ -556,7 +614,7 @@ pub(super) fn mark_ty_set(
                 .iter()
                 .map(|s| &s.path)
                 .chain(index.enums.iter().map(|e| &e.path))
-                .find(|p| *p == path || p.last() == path.last())
+                .find(|p| *p == path)
                 .cloned()
                 .unwrap_or_else(|| path.clone());
             if set.insert(canon_path.clone()) {
@@ -627,7 +685,7 @@ pub(super) fn named_arg(ty: &Ty, name: &str) -> Option<Ty> {
     args.first().cloned()
 }
 
-pub(super) fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
+pub(crate) fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) {
     match param {
         Ty::Param(n) => {
             subst.entry(n.clone()).or_insert_with(|| got.clone());
@@ -641,6 +699,15 @@ pub(super) fn bind_subst(param: &Ty, got: &Ty, subst: &mut HashMap<String, Ty>) 
             if let Ty::Array(g, ng) = got {
                 if np == ng {
                     bind_subst(p, g, subst);
+                }
+            }
+        }
+        Ty::Tuple(params) => {
+            if let Ty::Tuple(args) = got {
+                if params.len() == args.len() {
+                    for (param, arg) in params.iter().zip(args) {
+                        bind_subst(param, arg, subst);
+                    }
                 }
             }
         }
@@ -741,12 +808,13 @@ impl Ck<'_> {
         }
     }
 
-    /// Structural type compatibility check (handles `Never`, `Infer`, and generic `Param`).
+    /// Structural compatibility. Generic parameters in definitions are rigid;
+    /// call inference substitutes them before checking compatibility.
     pub(super) fn ty_matches(want: &Ty, got: &Ty) -> bool {
         if *got == Ty::Never || *want == Ty::Never || want == got {
             return true;
         }
-        if matches!(want, Ty::Param(_) | Ty::Infer) || matches!(got, Ty::Param(_) | Ty::Infer) {
+        if matches!(want, Ty::Infer) || matches!(got, Ty::Infer) {
             return true;
         }
         match (want, got) {
@@ -821,7 +889,70 @@ impl Ck<'_> {
                     self.validate_ty(x, span);
                 }
             }
-            Ty::Named { args, .. } => {
+            Ty::Named { path, args } => {
+                let builtin_arity = if path.len() == 1 {
+                    match path[0].as_str() {
+                        "bool" | "byte" | "int" | "long" | "uint" | "ulong" | "float"
+                        | "String" | "Error" | "Json" => Some(0),
+                        "Vec" => Some(1),
+                        "HashMap" | "Result" => Some(2),
+                        "HashSet" | "Option" | "Mutex" | "Handle" | "Sender" | "Receiver" => {
+                            Some(1)
+                        }
+                        "TcpListener" | "TcpStream" | "UdpSocket" | "HttpRequest"
+                        | "HttpResponse" | "Child" | "AtomicInt" => Some(0),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let arity = builtin_arity.or_else(|| {
+                    self.index
+                        .structs
+                        .iter()
+                        .find(|item| item.path == *path)
+                        .map(|item| item.generics.len())
+                        .or_else(|| {
+                            self.index
+                                .enums
+                                .iter()
+                                .find(|item| item.path == *path)
+                                .map(|item| item.generics.len())
+                        })
+                        .or_else(|| {
+                            match super::resolve::lookup_any(
+                                self.index,
+                                &self.index.root,
+                                &self.mod_path,
+                                path,
+                            ) {
+                                Some(super::resolve::Found::Struct(id)) => {
+                                    Some(self.index.structs[id].generics.len())
+                                }
+                                Some(super::resolve::Found::Enum(id)) => {
+                                    Some(self.index.enums[id].generics.len())
+                                }
+                                _ => None,
+                            }
+                        })
+                });
+                match arity {
+                    None => self.err(
+                        span,
+                        "E_UNDEF",
+                        format!("undefined type {}", path.join("::")),
+                    ),
+                    Some(want) if args.len() != want => self.err(
+                        span,
+                        "E_TYPE",
+                        format!(
+                            "{} expects {want} type arguments, found {}",
+                            path.join("::"),
+                            args.len()
+                        ),
+                    ),
+                    _ => {}
+                }
                 for a in args {
                     self.validate_ty(a, span);
                 }

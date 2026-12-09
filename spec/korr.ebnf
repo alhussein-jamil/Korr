@@ -27,7 +27,7 @@
    Recursive enum variant fields are auto-boxed during lowering. @repr(C) selects C struct layout.
    r on a Copy type is pass-by-value. r on other types is a shared loan
    (zero-copy view lowering: r String -> &str, r Vec<T> -> &[T] in Rust without lifetime annotations).
-   w is an exclusive loan. own is a move. Absence of a mode on let means own.
+   w is an exclusive loan. own is a move. Absence of a mode on parameters and let means own.
    There is no borrow syntax (& or &mut) at call sites: the callee mode decides.
    & is not an operator. bit_and, bit_or, and bit_not are calls. <<, >>, and ^ are operators.
    Prelude and stdlib: print/println/eprintln, to_string, arg, args, env, env_set, env_vars,
@@ -80,8 +80,8 @@ static_item   = "static" , ident , [ type ] , "=" , expr ;
 
 fn_sig        = "fn" , ident , [ type_params ] , "(" , [ param , { "," , param } , [ "," ] ] , ")" , [ type ] ;
 fn_item       = fn_sig , block ;
-param         = "self" , mode
-              | ident , ( mode , type | [ mode ] , fn_type ) , [ "=" , expr ] ;
+param         = "self" , [ mode ]
+              | ident , [ mode ] , type , [ "=" , expr ] ;
 mode          = "r" | "w" | "own" ;
 
 struct_item   = "struct" , ident , [ generic_params ] , INDENT , field , { field } , DEDENT ;

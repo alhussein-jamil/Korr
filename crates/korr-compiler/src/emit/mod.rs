@@ -19,7 +19,21 @@ use runtime::{PANIC_HOOK_PLACEHOLDER, PRELUDE};
 
 // Tracks `r`-mode String/Vec parameters that were lowered to `&str` / `&[T]`
 // so call sites and operators know not to tack on redundant `.as_str()` or `&`.
-pub(super) type ViewMap = HashMap<String, Ty>;
+#[derive(Clone, Default)]
+pub(super) struct EmitScope {
+    pub(super) views: HashMap<String, Ty>,
+    pub(super) generics: Vec<String>,
+}
+
+pub(super) fn path_in(path: &[String], scope: &[String]) -> String {
+    if scope.is_empty() || path == ["Option"] {
+        path.join("::")
+    } else if path.starts_with(scope) && path.len() > scope.len() {
+        path[scope.len()..].join("::")
+    } else {
+        format!("crate::{}", path.join("::"))
+    }
+}
 
 // Line-oriented code buffer. Stashes Korr source spans in `pending` and flushes
 // a `// korr:line:col` breadcrumb right before the next emitted line when enabled.

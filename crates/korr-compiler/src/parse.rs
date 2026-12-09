@@ -11,6 +11,9 @@ use crate::lex::{lex, span_of, Kind, Tok, TplPart};
 // Hard ceiling on recursive nesting so pathological `((((...` input fails
 // gracefully instead of blowing the Rust call stack.
 const MAX_NEST: u32 = 64;
+// Iterative operator/postfix parsing can still construct a recursively visited
+// AST. Bound its depth before checker traversal and recursive destruction.
+const MAX_EXPR_DEPTH: u16 = 256;
 
 // Single-pass parser state. Errors are sticky: once `errors` is non-empty, most
 // parse routines bail out with dummy AST nodes instead of cascading garbage.
@@ -20,6 +23,7 @@ struct P {
     ids: u32,
     errors: Vec<Diag>,
     nest: u32,
+    expr_depths: Vec<u16>,
     /// One `>` left over after a `>>` token closed an inner type argument list.
     pending_gt: bool,
 }
@@ -45,6 +49,7 @@ pub(crate) fn parse(src: &str) -> Parsed {
         ids: 1,
         errors: vec![],
         nest: 0,
+        expr_depths: vec![0],
         pending_gt: false,
     };
     let items = p.parse_items();
@@ -149,9 +154,86 @@ impl P {
         span_of(self.cur())
     }
 
-    fn expr(&mut self, span: Span, kind: ExprKind) -> Expr {
+    fn expr(&mut self, span: Span, mut kind: ExprKind) -> Expr {
+        let depth_of = |expr: &Expr| self.expr_depths.get(expr.id as usize).copied().unwrap_or(0);
+        let children = match &kind {
+            ExprKind::Unary { expr, .. }
+            | ExprKind::Try(expr)
+            | ExprKind::Field { expr, .. }
+            | ExprKind::Cast { expr, .. }
+            | ExprKind::Closure { body: expr, .. }
+            | ExprKind::Let { expr, .. } => depth_of(expr),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Coalesce { left, right }
+            | ExprKind::Index {
+                expr: left,
+                index: right,
+            }
+            | ExprKind::Range {
+                start: left,
+                end: right,
+                ..
+            }
+            | ExprKind::Repeat {
+                value: left,
+                count: right,
+            } => depth_of(left).max(depth_of(right)),
+            ExprKind::Call { callee, args, .. } => args
+                .iter()
+                .map(depth_of)
+                .max()
+                .unwrap_or(0)
+                .max(depth_of(callee)),
+            ExprKind::Tuple(items) | ExprKind::List(items) => {
+                items.iter().map(depth_of).max().unwrap_or(0)
+            }
+            ExprKind::Map(items) => items
+                .iter()
+                .map(|(key, value)| depth_of(key).max(depth_of(value)))
+                .max()
+                .unwrap_or(0),
+            ExprKind::Struct { fields, base, .. } => fields
+                .iter()
+                .map(|(_, expr)| depth_of(expr))
+                .chain(base.iter().map(|expr| depth_of(expr)))
+                .max()
+                .unwrap_or(0),
+            ExprKind::Match { expr, arms } => arms
+                .iter()
+                .map(|arm| depth_of(&arm.expr).max(arm.guard.as_ref().map(depth_of).unwrap_or(0)))
+                .max()
+                .unwrap_or(0)
+                .max(depth_of(expr)),
+            ExprKind::ListComp {
+                expr, iter, cond, ..
+            } => depth_of(expr)
+                .max(depth_of(iter))
+                .max(cond.as_ref().map(|expr| depth_of(expr)).unwrap_or(0)),
+            ExprKind::Interp(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    InterpPart::Hole(expr) => Some(depth_of(expr)),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Path(_)
+            | ExprKind::If(_) => 0,
+        };
+        let mut depth = children + 1;
+        if depth > MAX_EXPR_DEPTH {
+            self.err_here("expression too deep");
+            kind = ExprKind::Int(0);
+            depth = 1;
+        }
         let id = self.ids;
         self.ids += 1;
+        self.expr_depths.resize(self.ids as usize, 0);
+        self.expr_depths[id as usize] = depth;
         Expr { id, span, kind }
     }
 
@@ -160,6 +242,9 @@ impl P {
     // ========================================================================
 
     fn parse_items(&mut self) -> Vec<Item> {
+        if !self.push_nest() {
+            return Vec::new();
+        }
         let mut items = Vec::new();
         while !matches!(self.kind(), Kind::Eof | Kind::Dedent) {
             if self.errors.is_empty() {
@@ -168,6 +253,7 @@ impl P {
                 break;
             }
         }
+        self.pop_nest();
         items
     }
 
@@ -517,12 +603,8 @@ impl P {
         }
         let span = self.span();
         let name = self.expect_ident("expected parameter name");
-        // Function-typed params (`cb fn(i32) i32`) skip the explicit `r`/`w`/`own` mode.
-        let mode = if matches!(self.kind(), Kind::KwFn) {
-            Mode::Own
-        } else {
-            self.parse_mode()
-        };
+        // By-value ownership is the default, matching Rust. Loans stay explicit.
+        let mode = self.parse_mode();
         let ty = if self.type_start() {
             Some(self.parse_type())
         } else {
@@ -552,14 +634,10 @@ impl P {
                     self.bump();
                     m
                 } else {
-                    self.err_here("expected mode r, w, or own");
                     Mode::Own
                 }
             }
-            _ => {
-                self.err_here("expected mode r, w, or own");
-                Mode::Own
-            }
+            _ => Mode::Own,
         }
     }
 
@@ -1504,7 +1582,10 @@ impl P {
     }
 
     fn parse_if_else(&mut self) -> Option<Else> {
-        if matches!(self.kind(), Kind::KwElse) {
+        if !matches!(self.kind(), Kind::KwElse | Kind::KwElif) || !self.push_nest() {
+            return None;
+        }
+        let result = if matches!(self.kind(), Kind::KwElse) {
             self.bump();
             self.expect_nl();
             if matches!(self.kind(), Kind::KwIf) {
@@ -1517,7 +1598,9 @@ impl P {
             Some(Else::If(Box::new(self.parse_elif())))
         } else {
             None
-        }
+        };
+        self.pop_nest();
+        result
     }
 
     fn parse_elif(&mut self) -> Stmt {
@@ -2629,8 +2712,12 @@ impl P {
         for part in parts {
             match part {
                 TplPart::Lit(s) => out.push(InterpPart::Lit(s)),
-                TplPart::Hole(src) => match parse_hole(&src, &mut self.ids) {
-                    Some(expr) => out.push(InterpPart::Hole(expr)),
+                TplPart::Hole(src) => match parse_hole(&src, &mut self.ids, self.nest) {
+                    Some((expr, depth)) => {
+                        self.expr_depths.resize(self.ids as usize, 0);
+                        self.expr_depths[expr.id as usize] = depth;
+                        out.push(InterpPart::Hole(expr));
+                    }
                     None => out.push(InterpPart::Lit(format!("{{{src}}}"))),
                 },
             }
@@ -2796,7 +2883,10 @@ fn tok_display(kind: &Kind) -> String {
 
 // Re-lexes and parses `{expr}` inside a template string, then renumbers its
 // fresh AST IDs into the caller's ID sequence so typechecker maps don't collide.
-fn parse_hole(src: &str, ids: &mut u32) -> Option<Expr> {
+fn parse_hole(src: &str, ids: &mut u32, nest: u32) -> Option<(Expr, u16)> {
+    if nest >= MAX_NEST {
+        return None;
+    }
     let src = src.trim();
     if src.is_empty() {
         return None;
@@ -2807,7 +2897,8 @@ fn parse_hole(src: &str, ids: &mut u32) -> Option<Expr> {
         i: 0,
         ids: 1,
         errors: vec![],
-        nest: 0,
+        nest: nest + 1,
+        expr_depths: vec![0],
         pending_gt: false,
     };
     let mut expr = p.parse_expr();
@@ -2817,8 +2908,9 @@ fn parse_hole(src: &str, ids: &mut u32) -> Option<Expr> {
     if !p.errors.is_empty() || !matches!(p.kind(), Kind::Eof) {
         return None;
     }
+    let depth = p.expr_depths[expr.id as usize];
     renumber_expr(&mut expr, ids);
-    Some(expr)
+    Some((expr, depth))
 }
 
 fn renumber_expr(e: &mut Expr, ids: &mut u32) {

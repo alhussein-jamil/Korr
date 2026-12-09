@@ -46,6 +46,7 @@ pub(crate) struct TraitInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ImplTraitInfo {
+    pub module_path: Vec<String>,
     pub trait_name: String,
     pub target_ty: Ty,
     pub fns: Vec<FuncInfo>,
@@ -242,13 +243,14 @@ pub(super) fn index_items(items: &[Item], prefix: &[String], abi: Option<&str>, 
                         })
                         .collect();
                     index.impl_traits.push(ImplTraitInfo {
+                        module_path: prefix.to_vec(),
                         trait_name: trait_name.clone(),
                         target_ty: ty.clone(),
                         fns,
                     });
                 }
                 for f in &im.fns {
-                    index_fn_with_trait(f, &p, None, im.trait_name.is_some(), index);
+                    index_fn_with_trait(f, &p, None, im.trait_name.is_some(), Some(&ty), index);
                 }
             }
             Item::Extern(ex) => {
@@ -347,7 +349,7 @@ pub(super) fn build_func_info(
 }
 
 fn index_fn(f: &FnItem, prefix: &[String], abi: Option<String>, index: &mut Index) {
-    index_fn_with_trait(f, prefix, abi, false, index);
+    index_fn_with_trait(f, prefix, abi, false, None, index);
 }
 
 fn index_fn_with_trait(
@@ -355,10 +357,11 @@ fn index_fn_with_trait(
     prefix: &[String],
     abi: Option<String>,
     is_trait: bool,
+    self_override: Option<&Ty>,
     index: &mut Index,
 ) {
     // `Rust\n{prefix}` indexes as abi `Rust`; calls use the last path segment or extern_paths.
-    let mut info = build_func_info(f, prefix, abi, None);
+    let mut info = build_func_info(f, prefix, abi, self_override);
     info.is_trait = is_trait;
     let id = index.funcs.len();
     index.funcs.push(info);
@@ -453,58 +456,82 @@ pub(super) fn join(prefix: &[String], name: &str) -> Vec<String> {
 // ============================================================================
 
 impl Index {
-    /// Expands single-segment type paths to their full module-qualified paths so
-    /// cross-module type comparisons don't trip on `Foo` vs `bar::Foo`.
+    /// Resolve type names in their declaration's lexical module, never by
+    /// globally matching the final path segment.
     pub fn canonicalize(&mut self) {
-        let structs: Vec<Vec<String>> = self.structs.iter().map(|s| s.path.clone()).collect();
-        let enums: Vec<Vec<String>> = self.enums.iter().map(|e| e.path.clone()).collect();
-        let canon = |path: Vec<String>| -> Vec<String> {
-            if path.len() == 1 {
-                if let Some(p) = structs.iter().find(|p| p.last() == path.last()) {
-                    return p.clone();
-                }
-                if let Some(p) = enums.iter().find(|p| p.last() == path.last()) {
-                    return p.clone();
-                }
+        let snapshot = self.clone();
+        let fix = |ty: Ty, scope: &[String]| fix_ty(ty, &|path| snapshot.type_path(scope, &path));
+        let fix_function = |function: &mut FuncInfo| {
+            let scope = &function.path[..function.path.len().saturating_sub(1)];
+            for parameter in &mut function.params {
+                parameter.ty = fix(parameter.ty.clone(), scope);
             }
-            path
+            function.ret = fix(function.ret.clone(), scope);
         };
-        let fix = |ty: Ty| fix_ty(ty, &canon);
-        for f in &mut self.funcs {
-            for p in &mut f.params {
-                p.ty = fix(p.ty.clone());
-            }
-            f.ret = fix(f.ret.clone());
+        for function in &mut self.funcs {
+            fix_function(function);
         }
-        for s in &mut self.structs {
-            for field in &mut s.fields {
-                field.1 = fix(field.1.clone());
+        for structure in &mut self.structs {
+            let scope = &structure.path[..structure.path.len() - 1];
+            for (_, field) in &mut structure.fields {
+                *field = fix(field.clone(), scope);
             }
         }
-        for e in &mut self.enums {
-            for var in &mut e.variants {
-                for t in &mut var.1 {
-                    *t = fix(t.clone());
+        for enumeration in &mut self.enums {
+            let scope = &enumeration.path[..enumeration.path.len() - 1];
+            for (_, fields) in &mut enumeration.variants {
+                for field in fields {
+                    *field = fix(field.clone(), scope);
                 }
             }
         }
-        for tr in &mut self.traits {
-            for f in &mut tr.fns {
-                for p in &mut f.params {
-                    p.ty = fix(p.ty.clone());
-                }
-                f.ret = fix(f.ret.clone());
+        for constant in &mut self.consts {
+            let scope = &constant.path[..constant.path.len() - 1];
+            constant.ty = fix(constant.ty.clone(), scope);
+        }
+        for trait_ in &mut self.traits {
+            for function in &mut trait_.fns {
+                fix_function(function);
             }
         }
-        for im in &mut self.impl_traits {
-            im.target_ty = fix(im.target_ty.clone());
-            for f in &mut im.fns {
-                for p in &mut f.params {
-                    p.ty = fix(p.ty.clone());
-                }
-                f.ret = fix(f.ret.clone());
+        for implementation in &mut self.impl_traits {
+            implementation.target_ty = fix(
+                implementation.target_ty.clone(),
+                &implementation.module_path,
+            );
+            for function in &mut implementation.fns {
+                fix_function(function);
             }
         }
+    }
+
+    pub(crate) fn type_path(&self, mut scope: &[String], path: &[String]) -> Vec<String> {
+        // Function paths include impl/trait owners which are not modules.
+        while !scope.is_empty() && scope_ref(&self.root, scope).is_none() {
+            scope = &scope[..scope.len() - 1];
+        }
+        match lookup_any(self, &self.root, scope, path) {
+            Some(Found::Struct(id)) => self.structs[id].path.clone(),
+            Some(Found::Enum(id)) => self.enums[id].path.clone(),
+            _ => path.to_vec(),
+        }
+    }
+
+    pub(crate) fn scoped_ty(&self, ty: &Type, generics: &[String], scope: &[String]) -> Ty {
+        fix_ty(ty_of(ty, generics), &|path| self.type_path(scope, &path))
+    }
+
+    /// Returns the canonical import target chosen by the checker, including
+    /// enclosing-module lookup. Code generation must use the same resolution.
+    pub(crate) fn import_path(&self, prefix: &[String], path: &[String]) -> Option<Vec<String>> {
+        let resolved = lookup_any(self, &self.root, prefix, path)?;
+        Some(match resolved {
+            Found::Fn(id) => self.funcs[id].path.clone(),
+            Found::Struct(id) => self.structs[id].path.clone(),
+            Found::Enum(id) => self.enums[id].path.clone(),
+            Found::Const(id) => self.consts[id].path.clone(),
+            Found::Private(_) => return None,
+        })
     }
 
     pub fn scope_has_pub(&self, prefix: &[String]) -> bool {
@@ -517,7 +544,7 @@ impl Index {
                 && matches!(
                     &im.target_ty,
                     Ty::Named { path: tp, .. }
-                        if tp == path || (tp.len() == 1 && tp.last() == path.last())
+                        if tp == path
                 )
         })
     }
@@ -569,24 +596,16 @@ impl Index {
                 if self.has_drop(path) {
                     return false;
                 }
-                if seen.iter().any(|p| p == path || p.last() == path.last()) {
+                if seen.iter().any(|p| p == path) {
                     return false;
                 }
                 seen.push(path.clone());
-                let res = if let Some(s) = self
-                    .structs
-                    .iter()
-                    .find(|s| &s.path == path || s.path.last() == path.last())
-                {
+                let res = if let Some(s) = self.structs.iter().find(|s| &s.path == path) {
                     let map = subst_map(&s.generics, args);
                     s.fields
                         .iter()
                         .all(|(_, t)| self.is_copy_seen(&apply(t, &map), seen))
-                } else if let Some(e) = self
-                    .enums
-                    .iter()
-                    .find(|e| &e.path == path || e.path.last() == path.last())
-                {
+                } else if let Some(e) = self.enums.iter().find(|e| &e.path == path) {
                     let map = subst_map(&e.generics, args);
                     e.variants
                         .iter()
@@ -674,7 +693,7 @@ impl Ck<'_> {
         let saved_gen = self.generics.clone();
         self.mod_path = path[..path.len().saturating_sub(1)].to_vec();
         self.generics = vec![];
-        let want = cty.map(|t| ty_of(t, &[]));
+        let want = cty.map(|t| self.index.scoped_ty(t, &[], &self.mod_path));
         if let Some(w) = &want {
             self.validate_ty(w, cspan);
         }
@@ -741,7 +760,8 @@ impl Ck<'_> {
             match item {
                 Item::Fn(f) => self.check_fn_defaults(f, prefix),
                 Item::Impl(im) => {
-                    let ty = ty_of(&im.ty, &[]);
+                    let ty = self.index.scoped_ty(&im.ty, &[], prefix);
+                    self.validate_ty(&ty, im.ty.span);
                     let tname = ty_impl_key(&ty);
                     let mut p = prefix.to_vec();
                     p.push(tname);
@@ -795,39 +815,16 @@ impl Ck<'_> {
         }
     }
 
-    pub(super) fn record_import_const_fns(&mut self, items: &[Item]) {
-        for item in items {
-            match item {
-                Item::Use(u) => {
-                    let path: Vec<String> = u.path.segs.iter().map(|s| s.name.clone()).collect();
-                    if let Some(Found::Const(id)) =
-                        lookup_any(self.index, &self.index.root, &[], &path)
-                    {
-                        let eid = self.index.consts[id].expr_id;
-                        if self.const_is_fn.contains(&eid) {
-                            self.import_const_fns.insert(path);
-                        }
-                    }
-                }
-                Item::Mod(m) => {
-                    if let Some(nested) = &m.items {
-                        self.record_import_const_fns(nested);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub(super) fn check_items(&mut self, items: &[Item], prefix: &[String]) {
         for item in items {
+            self.mod_path = prefix.to_vec();
             match item {
                 Item::Fn(f) => self.check_fn(f, prefix),
                 Item::Impl(im) => {
                     if let Some(trait_name) = &im.trait_name {
                         self.check_impl_trait(trait_name, im, prefix);
                     }
-                    let ty = ty_of(&im.ty, &[]);
+                    let ty = self.index.scoped_ty(&im.ty, &[], &self.mod_path);
                     let tname = ty_impl_key(&ty);
                     let mut p = prefix.to_vec();
                     p.push(tname);
@@ -835,7 +832,11 @@ impl Ck<'_> {
                         self.check_fn(f, &p);
                     }
                 }
-                Item::Trait(_) => {}
+                Item::Trait(trait_) => {
+                    for function in &trait_.fns {
+                        self.validate_signature(function, true);
+                    }
+                }
                 Item::Mod(m) => {
                     let saved = self.file.clone();
                     if !m.origin.is_empty() {
@@ -848,19 +849,59 @@ impl Ck<'_> {
                     }
                     self.file = saved;
                 }
-                Item::Struct(s) => self.check_struct_finite(s, prefix),
-                Item::Const(_)
-                | Item::Static(_)
-                | Item::Extern(_)
-                | Item::Enum(_)
-                | Item::Use(_) => {}
+                Item::Struct(s) => {
+                    for field in &s.fields {
+                        self.validate_ty(
+                            &self.index.scoped_ty(&field.ty, &s.generics, &self.mod_path),
+                            field.ty.span,
+                        );
+                    }
+                    self.check_struct_finite(s, prefix);
+                }
+                Item::Enum(e) => {
+                    for variant in &e.variants {
+                        for field in &variant.fields {
+                            self.validate_ty(
+                                &self.index.scoped_ty(field, &e.generics, &self.mod_path),
+                                field.span,
+                            );
+                        }
+                    }
+                }
+                Item::Extern(extern_) => {
+                    for function in &extern_.fns {
+                        self.validate_signature(function, false);
+                    }
+                }
+                Item::Const(_) | Item::Static(_) | Item::Use(_) => {}
+            }
+        }
+    }
+
+    fn validate_signature(&mut self, function: &FnItem, has_self: bool) {
+        let mut generics = function.generics.clone();
+        if has_self {
+            generics.push("Self".into());
+        }
+        if let Some(ret) = &function.ret {
+            self.validate_ty(
+                &self.index.scoped_ty(ret, &generics, &self.mod_path),
+                ret.span,
+            );
+        }
+        for parameter in &function.params {
+            if let Some(ty) = &parameter.ty {
+                self.validate_ty(
+                    &self.index.scoped_ty(ty, &generics, &self.mod_path),
+                    ty.span,
+                );
             }
         }
     }
 
     /// Verifies that an `impl Trait for Type` block matches every signature and mode in the trait.
     fn check_impl_trait(&mut self, trait_name: &str, im: &ImplItem, prefix: &[String]) {
-        let target_ty = ty_of(&im.ty, &[]);
+        let target_ty = self.index.scoped_ty(&im.ty, &[], &self.mod_path);
         if trait_name == "Drop" {
             let tname = ty_impl_key(&target_ty);
             let mut p = prefix.to_vec();
@@ -1089,6 +1130,14 @@ impl Ck<'_> {
         let Some((ret, generics, generic_bounds, params)) = info else {
             return;
         };
+        if f.test && (!params.is_empty() || !generics.is_empty() || ret != Ty::Unit) {
+            self.err(
+                f.span,
+                "E_TYPE",
+                "@test functions must have no parameters, no type parameters, and no return value"
+                    .into(),
+            );
+        }
         for (_, bounds) in &generic_bounds {
             for b in bounds {
                 if !self

@@ -304,7 +304,7 @@ impl Server {
             for err in session.errors() {
                 let diag = diag_from_ide(&err);
                 if err.file.is_empty() {
-                    entry.push(diag);
+                    entry.push(self.utf16_diag(uri, diag));
                     continue;
                 }
                 let Some(dir) = &dir else { continue };
@@ -313,6 +313,7 @@ impl Server {
                 if uris.iter().any(|open| open == &other) {
                     continue;
                 }
+                let diag = self.utf16_diag(&other, diag);
                 extra.entry(other).or_default().push(diag);
             }
             for lint in session.lint() {
@@ -339,7 +340,7 @@ impl Server {
                     fix_range,
                 };
                 if lint.file.is_empty() {
-                    entry.push(diag);
+                    entry.push(self.utf16_diag(uri, diag));
                 }
             }
             write_frame(out, &diag_notification(uri, &entry))?;
@@ -378,6 +379,7 @@ impl Server {
             return "null".into();
         };
         let target = self.loc_uri(&uri, &pos.file);
+        let pos = self.utf16_pos(&target, pos);
         let mut body = String::from("{\"uri\":\"");
         push_escaped(&mut body, &target);
         body.push_str("\",\"range\":");
@@ -473,7 +475,13 @@ impl Server {
         let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
             return "[]".into();
         };
-        symbols_json(&session.symbols())
+        symbols_json(
+            &session
+                .symbols()
+                .into_iter()
+                .map(|symbol| self.utf16_symbol(&uri, symbol))
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn workspace_json(&self, params: Option<&Json>) -> String {
@@ -488,6 +496,7 @@ impl Server {
                 continue;
             };
             for symbol in session.workspace_symbols(query) {
+                let symbol = self.utf16_symbol(uri, symbol);
                 if count > 0 {
                     body.push(',');
                 }
@@ -509,12 +518,13 @@ impl Server {
     }
 
     fn prepare_rename_json(&self, params: Option<&Json>) -> String {
-        let Some((session, line, col, _)) = self.at(params) else {
+        let Some((session, line, col, uri)) = self.at(params) else {
             return "null".into();
         };
         let Some(pos) = session.prepare_rename(line, col) else {
             return "null".into();
         };
+        let pos = self.utf16_pos(&uri, pos);
         let mut body = String::from("{\"range\":");
         push_range(
             &mut body,
@@ -544,6 +554,7 @@ impl Server {
         let mut grouped: Vec<(String, Vec<korr_compiler::IdePos>)> = Vec::new();
         for pos in edits {
             let target = self.loc_uri(&uri, &pos.file);
+            let pos = self.utf16_pos(&target, pos);
             if let Some(slot) = grouped.iter_mut().find(|(u, _)| u == &target) {
                 slot.1.push(pos);
             } else {
@@ -637,7 +648,22 @@ impl Server {
         let Some(session) = session_for(&self.docs, self.root.as_deref(), &uri) else {
             return "{\"data\":[]}".into();
         };
-        format!("{{\"data\":{}}}", encode_tokens(&session.tokens()))
+        let mut tokens = session.tokens();
+        if let Some(source) = self.source(&uri) {
+            for token in &mut tokens {
+                let start = token.col.saturating_sub(1);
+                let col = character_to_utf16(&source, token.line.saturating_sub(1), start);
+                let end = character_to_utf16(
+                    &source,
+                    token.line.saturating_sub(1),
+                    start.saturating_add(token.len),
+                );
+                token.col = col + 1;
+                token.len = end.saturating_sub(col);
+            }
+            tokens.retain(|token| token.len > 0);
+        }
+        format!("{{\"data\":{}}}", encode_tokens(&tokens))
     }
 
     fn hints_json(&self, params: Option<&Json>) -> String {
@@ -658,7 +684,17 @@ impl Server {
             body.push_str("{\"position\":{\"line\":");
             body.push_str(&hint.line.saturating_sub(1).to_string());
             body.push_str(",\"character\":");
-            body.push_str(&hint.col.saturating_sub(1).to_string());
+            let col = self
+                .source(&uri)
+                .map(|source| {
+                    character_to_utf16(
+                        &source,
+                        hint.line.saturating_sub(1),
+                        hint.col.saturating_sub(1),
+                    )
+                })
+                .unwrap_or_else(|| hint.col.saturating_sub(1));
+            body.push_str(&col.to_string());
             body.push_str("},\"label\":\"");
             push_escaped(&mut body, &hint.label);
             body.push_str("\"}");
@@ -679,16 +715,25 @@ impl Server {
         };
         let mut body = String::from("[");
         for (i, lens) in session.lenses().iter().enumerate() {
+            let pos = self.utf16_pos(
+                &uri,
+                korr_compiler::IdePos {
+                    file: String::new(),
+                    line: lens.line,
+                    col: lens.col,
+                    end_col: lens.end_col,
+                },
+            );
             if i > 0 {
                 body.push(',');
             }
             body.push_str("{\"range\":");
             push_range(
                 &mut body,
-                lens.line.saturating_sub(1),
-                lens.col.saturating_sub(1),
-                lens.line.saturating_sub(1),
-                lens.end_col.saturating_sub(1),
+                pos.line.saturating_sub(1),
+                pos.col.saturating_sub(1),
+                pos.line.saturating_sub(1),
+                pos.end_col.saturating_sub(1),
             );
             body.push_str(",\"command\":{\"title\":\"Run test\",\"command\":\"korr.runTest\",\"arguments\":[\"");
             push_escaped(&mut body, &uri);
@@ -704,6 +749,63 @@ impl Server {
     //  POSITION RESOLUTION & CODE ACTIONS — 0-based LSP <-> 1-based compiler
     // ========================================================================
 
+    fn source(&self, uri: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(doc) = self.docs.get(uri) {
+            Some(std::borrow::Cow::Borrowed(&doc.text))
+        } else {
+            std::fs::read_to_string(uri_path(uri)?)
+                .ok()
+                .map(std::borrow::Cow::Owned)
+        }
+    }
+
+    fn utf16_pos(&self, uri: &str, mut pos: korr_compiler::IdePos) -> korr_compiler::IdePos {
+        if let Some(source) = self.source(uri) {
+            let line = pos.line.saturating_sub(1);
+            pos.col = character_to_utf16(&source, line, pos.col.saturating_sub(1)) + 1;
+            pos.end_col = character_to_utf16(&source, line, pos.end_col.saturating_sub(1)) + 1;
+        }
+        pos
+    }
+
+    fn utf16_diag(&self, uri: &str, mut diag: Diag) -> Diag {
+        if let Some(source) = self.source(uri) {
+            diag.start_char = character_to_utf16(&source, diag.start_line, diag.start_char);
+            diag.end_char = character_to_utf16(&source, diag.end_line, diag.end_char);
+            if let Some(range) = &mut diag.fix_range {
+                range.start_char = character_to_utf16(&source, range.start_line, range.start_char);
+                range.end_char = character_to_utf16(&source, range.end_line, range.end_char);
+            }
+        }
+        diag
+    }
+
+    fn utf16_symbol(
+        &self,
+        uri: &str,
+        mut symbol: korr_compiler::IdeSymbol,
+    ) -> korr_compiler::IdeSymbol {
+        let target = self.loc_uri(uri, &symbol.file);
+        if let Some(source) = self.source(&target) {
+            symbol.col = character_to_utf16(
+                &source,
+                symbol.line.saturating_sub(1),
+                symbol.col.saturating_sub(1),
+            ) + 1;
+            symbol.end_col = character_to_utf16(
+                &source,
+                symbol.end_line.saturating_sub(1),
+                symbol.end_col.saturating_sub(1),
+            ) + 1;
+        }
+        symbol.children = symbol
+            .children
+            .into_iter()
+            .map(|child| self.utf16_symbol(uri, child))
+            .collect();
+        symbol
+    }
+
     // Converts LSP's 0-based (line, character) into Korr's 1-based coordinates.
     fn at(&self, params: Option<&Json>) -> Option<(IdeSession, u32, u32, String)> {
         let params = object_params(params)?;
@@ -713,7 +815,10 @@ impl Server {
         Some((
             session,
             line.saturating_add(1),
-            character.saturating_add(1),
+            self.source(&uri)
+                .map(|source| utf16_to_character(&source, line, character))
+                .unwrap_or(character)
+                .saturating_add(1),
             uri,
         ))
     }
@@ -736,7 +841,11 @@ impl Server {
     ) -> Vec<(String, korr_compiler::IdePos)> {
         positions
             .iter()
-            .map(|pos| (self.loc_uri(uri, &pos.file), pos.clone()))
+            .map(|pos| {
+                let target = self.loc_uri(uri, &pos.file);
+                let pos = self.utf16_pos(&target, pos.clone());
+                (target, pos)
+            })
             .collect()
     }
 
@@ -1439,6 +1548,39 @@ fn split_line(text: &str) -> (&str, Option<&str>) {
     (text, None)
 }
 
+fn source_line(mut text: &str, line: u32) -> &str {
+    for _ in 0..line {
+        let (_, next) = split_line(text);
+        let Some(next) = next else {
+            return "";
+        };
+        text = next;
+    }
+    split_line(text).0
+}
+
+fn character_to_utf16(text: &str, line: u32, character: u32) -> u32 {
+    source_line(text, line)
+        .chars()
+        .take(character as usize)
+        .map(|ch| ch.len_utf16() as u32)
+        .sum()
+}
+
+fn utf16_to_character(text: &str, line: u32, character: u32) -> u32 {
+    let mut units = 0u32;
+    let mut chars = 0u32;
+    for ch in source_line(text, line).chars() {
+        let char_units = ch.len_utf16() as u32;
+        if units + char_units > character {
+            break;
+        }
+        units += char_units;
+        chars += 1;
+    }
+    chars
+}
+
 fn offset_at(text: &str, line: u32, character: u32) -> usize {
     let mut rest = text;
     let mut base = 0usize;
@@ -1712,7 +1854,7 @@ fn text_end(text: &str) -> (u32, u32) {
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let last = lines.len() - 1;
-    let col = lines[last].chars().count() as u32;
+    let col = lines[last].encode_utf16().count() as u32;
     (last as u32, col)
 }
 

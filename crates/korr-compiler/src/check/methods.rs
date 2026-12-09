@@ -180,46 +180,88 @@ impl Ck<'_> {
             return self.json_method(recv, name, args, span);
         }
         if let Ty::Named { path, args: targs } = base {
-            if path.last().map(String::as_str) == Some("HashMap") && targs.len() == 2 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("HashMap")
+                && targs.len() == 2
+            {
                 return self.map_method(&targs[0], &targs[1], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("HashSet") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("HashSet")
+                && targs.len() == 1
+            {
                 return self.set_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Option") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Option")
+                && targs.len() == 1
+            {
                 return self.option_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Handle") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Handle")
+                && targs.len() == 1
+            {
                 return self.handle_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Sender") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Sender")
+                && targs.len() == 1
+            {
                 return self.sender_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Receiver") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Receiver")
+                && targs.len() == 1
+            {
                 return self.receiver_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("TcpListener") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("TcpListener")
+                && targs.is_empty()
+            {
                 return self.tcp_listener_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("TcpStream") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("TcpStream")
+                && targs.is_empty()
+            {
                 return self.tcp_stream_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("UdpSocket") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("UdpSocket")
+                && targs.is_empty()
+            {
                 return self.udp_socket_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("HttpResponse") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("HttpResponse")
+                && targs.is_empty()
+            {
                 return self.http_response_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("HttpRequest") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("HttpRequest")
+                && targs.is_empty()
+            {
                 return self.http_request_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Child") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Child")
+                && targs.is_empty()
+            {
                 return self.child_method(recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("Mutex") && targs.len() == 1 {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("Mutex")
+                && targs.len() == 1
+            {
                 return self.mutex_method(&targs[0], recv, name, args, span);
             }
-            if path.last().map(String::as_str) == Some("AtomicInt") && targs.is_empty() {
+            if path.len() == 1
+                && path.last().map(String::as_str) == Some("AtomicInt")
+                && targs.is_empty()
+            {
                 return self.atomic_int_method(recv, name, args, span);
             }
         }
@@ -1533,7 +1575,10 @@ impl Ck<'_> {
                 .iter()
                 .find(|f| {
                     f.path.len() >= 2
-                        && f.path[f.path.len() - 2] == tname
+                        && match base {
+                            Ty::Named { path, .. } => f.path[..f.path.len() - 1] == *path,
+                            _ => f.path[f.path.len() - 2] == tname,
+                        }
                         && f.path.last().map(String::as_str) == Some(name)
                 })
                 .cloned()

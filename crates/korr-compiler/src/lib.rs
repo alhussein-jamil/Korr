@@ -9,6 +9,7 @@ mod check;
 mod diag;
 mod emit;
 mod ide;
+mod import;
 mod jit;
 mod lex;
 mod parse;
@@ -18,6 +19,7 @@ use std::collections::HashMap;
 use check::check_source;
 pub use diag::span_before;
 use diag::to_json;
+pub use import::{import_rust, ImportDiagnostic};
 
 // ============================================================================
 //  INTERNAL HELPERS — project wiring

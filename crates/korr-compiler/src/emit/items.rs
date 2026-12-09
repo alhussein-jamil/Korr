@@ -7,7 +7,7 @@ use crate::check::{ty_of, union_rust_name, union_variant_name, Checked, Ty};
 
 use super::expr::emit_expr;
 use super::stmt::emit_block;
-use super::{Out, ViewMap};
+use super::{EmitScope, Out};
 
 // ============================================================================
 //  ANONYMOUS UNIONS — synthesize concrete Rust enums before items
@@ -200,15 +200,18 @@ pub(super) fn emit_items(
             }
             Item::Use(u) => {
                 let segs: Vec<String> = u.path.segs.iter().map(|s| s.name.clone()).collect();
-                let path = if ck.import_const_fns.contains(&segs) && !segs.is_empty() {
-                    let mut p = segs;
-                    let last = p.pop().unwrap();
-                    p.push(format!("__korr_const_{last}"));
-                    p.join("::")
-                } else {
-                    segs.join("::")
-                };
-                out.line(&format!("use {path};"));
+                let mut target = ck.index.import_path(prefix, &segs).unwrap_or(segs);
+                let const_fn = ck
+                    .index
+                    .consts
+                    .iter()
+                    .any(|info| info.path == target && ck.const_is_fn.contains(&info.expr_id));
+                if const_fn {
+                    if let Some(last) = target.last_mut() {
+                        *last = format!("__korr_const_{last}");
+                    }
+                }
+                out.line(&format!("use crate::{};", target.join("::")));
             }
         }
     }
@@ -228,7 +231,7 @@ fn emit_const_item(out: &mut Out, ck: &Checked, c: &ConstItem, prefix: &[String]
         .or_else(|| c.ty.as_ref().map(|t| ty_of(t, &[])))
         .or_else(|| ck.exprs.get(&c.expr.id).cloned())
         .unwrap_or(Ty::Unit);
-    let empty_views = ViewMap::new();
+    let empty_views = EmitScope::default();
     let val = emit_expr(ck, &c.expr, prefix, &empty_views);
     // Function-valued or non-const-evaluable Korr `const`s lower to a zero-arg
     // Rust fn (`__korr_const_NAME`) so `String::from(...)` etc. still compile.
@@ -236,10 +239,14 @@ fn emit_const_item(out: &mut Out, ck: &Checked, c: &ConstItem, prefix: &[String]
         out.line(&format!(
             "#[allow(dead_code, non_snake_case)] {vis}fn __korr_const_{}() -> {} {{ {val} }}",
             c.name,
-            ty.rust()
+            ty.rust_in(prefix)
         ));
     } else {
-        out.line(&format!("{vis}const {}: {} = {val};", c.name, ty.rust()));
+        out.line(&format!(
+            "{vis}const {}: {} = {val};",
+            c.name,
+            ty.rust_in(prefix)
+        ));
     }
 }
 
@@ -257,9 +264,13 @@ fn emit_static_item(out: &mut Out, ck: &Checked, s: &StaticItem, prefix: &[Strin
         .or_else(|| s.ty.as_ref().map(|t| ty_of(t, &[])))
         .or_else(|| ck.exprs.get(&s.expr.id).cloned())
         .unwrap_or(Ty::Unit);
-    let empty_views = ViewMap::new();
+    let empty_views = EmitScope::default();
     let val = emit_expr(ck, &s.expr, prefix, &empty_views);
-    out.line(&format!("{vis}static {}: {} = {val};", s.name, ty.rust()));
+    out.line(&format!(
+        "{vis}static {}: {} = {val};",
+        s.name,
+        ty.rust_in(prefix)
+    ));
 }
 
 fn child_rs(parent: &str, name: &str) -> String {
@@ -296,16 +307,17 @@ fn emit_implicit_display(out: &mut Out, name: &str, generics: &[String]) {
 
 fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
     let ty = Ty::Named {
-        path: vec![s.name.clone()],
+        path: join_path(prefix, &s.name),
         args: s.generics.iter().map(|g| Ty::Param(g.clone())).collect(),
     };
     let canon = join_path(prefix, &s.name);
     let has_drop = ck.index.has_drop(&canon);
     let is_copy = !has_drop
         && (ck.index.is_copy(&ty)
-            || s.fields
-                .iter()
-                .all(|f| ck.index.is_copy(&ty_of(&f.ty, &s.generics))));
+            || s.fields.iter().all(|f| {
+                ck.index
+                    .is_copy(&ck.index.scoped_ty(&f.ty, &s.generics, prefix))
+            }));
     if s.repr_c {
         out.line("#[repr(C)]");
     }
@@ -329,7 +341,9 @@ fn emit_struct(out: &mut Out, ck: &Checked, s: &StructItem, prefix: &[String]) {
         out.line(&format!(
             "pub {}: {},",
             f.name,
-            ty_of(&f.ty, &s.generics).rust()
+            ck.index
+                .scoped_ty(&f.ty, &s.generics, prefix)
+                .rust_in(prefix)
         ));
     }
     out.level -= 1;
@@ -348,7 +362,7 @@ fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
     let all_copy = !has_drop
         && e.variants.iter().all(|v| {
             v.fields.iter().all(|t| {
-                let fty = ty_of(t, &e.generics);
+                let fty = ck.index.scoped_ty(t, &e.generics, prefix);
                 !ty_mentions(&fty, &e.name)
                     && (matches!(fty, Ty::Param(_)) || ck.index.is_copy(&fty))
             })
@@ -374,13 +388,13 @@ fn emit_enum(out: &mut Out, ck: &Checked, e: &EnumItem, prefix: &[String]) {
                 .fields
                 .iter()
                 .map(|t| {
-                    let fty = ty_of(t, &e.generics);
+                    let fty = ck.index.scoped_ty(t, &e.generics, prefix);
                     // Self-referential enum fields get boxed automatically so Rust doesn't
                     // complain about infinite size (`E0072`).
                     if ty_mentions(&fty, &e.name) {
-                        format!("Box<{}>", fty.rust())
+                        format!("Box<{}>", fty.rust_in(prefix))
                     } else {
-                        fty.rust()
+                        fty.rust_in(prefix)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -483,17 +497,20 @@ fn emit_fn(
     sig.push_str(if entry { "korr_entry" } else { f.name.as_str() });
     sig.push_str(&gen_list_bounded(&f.generics, &f.generic_bounds));
     sig.push('(');
-    let mut views = ViewMap::new();
+    let mut scope = EmitScope {
+        generics: f.generics.clone(),
+        ..EmitScope::default()
+    };
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {
             sig.push_str(", ");
         }
-        sig.push_str(&emit_param(ck, p, &f.generics, lower_views));
+        sig.push_str(&emit_param(ck, p, &f.generics, lower_views, prefix));
         if lower_views && !p.is_self && p.mode == Mode::R {
             if let Some(t) = &p.ty {
                 let ty = ty_of(t, &f.generics);
                 if matches!(ty, Ty::String | Ty::Vec(_)) {
-                    views.insert(p.name.clone(), ty);
+                    scope.views.insert(p.name.clone(), ty);
                 }
             }
         }
@@ -501,7 +518,7 @@ fn emit_fn(
     sig.push(')');
     if let Some(ret) = &f.ret {
         sig.push_str(" -> ");
-        sig.push_str(&ty_of(ret, &f.generics).rust());
+        sig.push_str(&ck.index.scoped_ty(ret, &f.generics, prefix).rust_in(prefix));
     }
     if f.body.is_none() {
         sig.push(';');
@@ -519,19 +536,25 @@ fn emit_fn(
         if let Some(abi) = abi_wrap {
             if body.stmts.len() == 1 {
                 if let StmtKind::Expr(e) = &body.stmts[0].kind {
-                    let call = emit_expr(ck, e, prefix, &views);
+                    let call = emit_expr(ck, e, prefix, &scope);
                     out.line(&format!("unsafe {{ {abi}::{call} }}"));
                 }
             }
         } else {
-            emit_block(out, ck, body, prefix, value, &views);
+            emit_block(out, ck, body, prefix, value, &scope);
         }
     }
     out.level -= 1;
     out.line("}");
 }
 
-fn emit_param(ck: &Checked, p: &Param, generics: &[String], lower_views: bool) -> String {
+fn emit_param(
+    ck: &Checked,
+    p: &Param,
+    generics: &[String],
+    lower_views: bool,
+    prefix: &[String],
+) -> String {
     if p.is_self {
         return match p.mode {
             Mode::W => "&mut self".into(),
@@ -541,18 +564,18 @@ fn emit_param(ck: &Checked, p: &Param, generics: &[String], lower_views: bool) -
     }
     let ty =
         p.ty.as_ref()
-            .map(|t| ty_of(t, generics))
+            .map(|t| ck.index.scoped_ty(t, generics, prefix))
             .unwrap_or(Ty::Unit);
     // Read-only String/Vec params in normal functions lower to `&str` / `&[T]`
     // so callers can pass literals or slices without allocating.
     if lower_views && p.mode == Mode::R {
         match &ty {
             Ty::String => return format!("{}: &str", p.name),
-            Ty::Vec(inner) => return format!("{}: &[{}]", p.name, inner.rust()),
+            Ty::Vec(inner) => return format!("{}: &[{}]", p.name, inner.rust_in(prefix)),
             _ => {}
         }
     }
-    let rust = ty.rust();
+    let rust = ty.rust_in(prefix);
     let copied = ck.index.is_copy(&ty);
     match p.mode {
         Mode::W => format!("{}: &mut {rust}", p.name),
@@ -562,7 +585,7 @@ fn emit_param(ck: &Checked, p: &Param, generics: &[String], lower_views: bool) -
 }
 
 fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
-    let ty = ty_of(&im.ty, &[]).rust();
+    let ty = ck.index.scoped_ty(&im.ty, &[], prefix).rust_in(prefix);
     if im.trait_name.as_deref() == Some("Display")
         && !ck
             .index
@@ -578,7 +601,7 @@ fn emit_impl(out: &mut Out, ck: &Checked, im: &ImplItem, prefix: &[String]) {
             if let Some(body) = &f.body {
                 out.line("let __korr_s: String = (|| -> String {");
                 out.level += 1;
-                let empty_views = ViewMap::new();
+                let empty_views = EmitScope::default();
                 emit_block(out, ck, body, prefix, true, &empty_views);
                 out.level -= 1;
                 out.line("})();");
@@ -664,7 +687,7 @@ fn emit_rust_extern(out: &mut Out, ck: &Checked, f: &FnItem, crate_prefix: &str,
         if i > 0 {
             sig.push_str(", ");
         }
-        sig.push_str(&emit_param(ck, p, &f.generics, false));
+        sig.push_str(&emit_param(ck, p, &f.generics, false, &[]));
     }
     sig.push(')');
     let ret = f.ret.as_ref().map(|t| ty_of(t, &f.generics));

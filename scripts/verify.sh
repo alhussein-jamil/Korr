@@ -4,12 +4,13 @@ set -eu
 cd "$(dirname "$0")/.."
 
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --offline
-cargo build -p korr-cli --release --offline
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo test --workspace --offline --locked
+cargo build -p korr-cli --release --offline --locked
 
 korr=target/release/korr
-for kr in $(find examples crates/korr-compiler/tests/fixtures \( -path examples/myTest -o -path '*/target' \) -prune -o -name '*.kr' -print | sort); do
+git ls-files 'examples/*.kr' 'crates/korr-compiler/tests/fixtures/*.kr' |
+while IFS= read -r kr; do
   "$korr" fmt --check "$kr"
 done
 json=$("$korr" check examples/e2e)

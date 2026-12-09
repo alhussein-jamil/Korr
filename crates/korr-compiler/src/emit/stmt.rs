@@ -1,35 +1,35 @@
 //! Statements, blocks, control flow, match arms, patterns, and assignment updates.
 
 use crate::ast::*;
-use crate::check::{ty_of, union_rust_name, union_variant_name, Checked, Ty};
+use crate::check::{union_rust_name, union_variant_name, Checked, Ty};
 
 use super::expr::{emit_as_str, emit_expr, emit_int_binop, emit_place};
 use super::items::ty_mentions;
-use super::{escape, qualify_union_enum, Out, ViewMap};
+use super::{escape, path_in, qualify_union_enum, EmitScope, Out};
 
 // ============================================================================
 //  STATEMENTS & CONTROL FLOW — blocks, bindings, loops, and select
 // ============================================================================
 
 // Rebinding a name shadows any outer `&str` / `&[T]` view with a fresh local.
-pub(super) fn drop_pat_views(pat: &Pat, views: &mut ViewMap) {
+pub(super) fn drop_pat_views(pat: &Pat, scope: &mut EmitScope) {
     match pat {
         Pat::Wild | Pat::Lit(_) | Pat::Range { .. } => {}
         Pat::Bind(n, _) => {
-            views.remove(n);
+            scope.views.remove(n);
         }
         Pat::Variant { fields, .. } | Pat::Tuple(fields, _) | Pat::Or(fields) => {
             for f in fields {
-                drop_pat_views(f, views);
+                drop_pat_views(f, scope);
             }
         }
         Pat::Struct { fields, .. } => {
             for (fname, sub) in fields {
                 match sub {
                     None => {
-                        views.remove(fname);
+                        scope.views.remove(fname);
                     }
-                    Some(p) => drop_pat_views(p, views),
+                    Some(p) => drop_pat_views(p, scope),
                 }
             }
         }
@@ -42,9 +42,9 @@ pub(super) fn emit_block(
     b: &Block,
     prefix: &[String],
     value: bool,
-    views: &ViewMap,
+    scope: &EmitScope,
 ) {
-    let mut cur_views = views.clone();
+    let mut cur_views = scope.clone();
     let last = b.stmts.len().saturating_sub(1);
     for (i, stmt) in b.stmts.iter().enumerate() {
         let tail = value && i == last;
@@ -58,7 +58,7 @@ fn emit_stmt(
     s: &Stmt,
     prefix: &[String],
     tail: bool,
-    views: &mut ViewMap,
+    scope: &mut EmitScope,
 ) {
     out.pending = Some((s.span.line, s.span.col));
     match &s.kind {
@@ -70,42 +70,48 @@ fn emit_stmt(
             ..
         } => {
             let lhs = emit_let_pat(pat, *mutable);
-            let init = emit_expr(ck, init, prefix, views);
+            let init = emit_expr(ck, init, prefix, scope);
             if let Some(t) = ty {
-                let resolved = ty_of(t, &[]);
-                out.line(&format!("let {lhs}: {} = {init};", resolved.rust()));
+                let resolved = ck.index.scoped_ty(t, &scope.generics, prefix);
+                out.line(&format!(
+                    "let {lhs}: {} = {init};",
+                    resolved.rust_in(prefix)
+                ));
             } else {
                 out.line(&format!("let {lhs} = {init};"));
             }
-            drop_pat_views(pat, views);
+            drop_pat_views(pat, scope);
         }
         StmtKind::Const { name, ty, expr, .. } => {
             let resolved_ty = ty
                 .as_ref()
-                .map(|t| ty_of(t, &[]))
+                .map(|t| ck.index.scoped_ty(t, &scope.generics, prefix))
                 .or_else(|| ck.exprs.get(&expr.id).cloned())
                 .unwrap_or(Ty::Unit);
-            let val = emit_expr(ck, expr, prefix, views);
+            let val = emit_expr(ck, expr, prefix, scope);
             if ck.const_is_fn.contains(&expr.id) {
                 out.line(&format!(
                     "#[allow(dead_code, non_snake_case)] fn __korr_const_{name}_{}() -> {} {{ {val} }}",
                     expr.id,
-                    resolved_ty.rust()
+                    resolved_ty.rust_in(prefix)
                 ));
             } else {
-                out.line(&format!("const {name}: {} = {val};", resolved_ty.rust()));
+                out.line(&format!(
+                    "const {name}: {} = {val};",
+                    resolved_ty.rust_in(prefix)
+                ));
             }
         }
         StmtKind::Defer(expr) => {
             // RAII drop guard runs the deferred expr when the enclosing Rust block unwinds or returns.
-            let val = emit_expr(ck, expr, prefix, views);
+            let val = emit_expr(ck, expr, prefix, scope);
             out.line(&format!(
                 "let _korr_defer_{} = KorrDefer(Some(|| {{ let _ = {val}; }}));",
                 expr.id
             ));
         }
         StmtKind::Return(e) => {
-            let e = emit_expr(ck, e, prefix, views);
+            let e = emit_expr(ck, e, prefix, scope);
             out.line(&format!("return {e};"));
         }
         StmtKind::For {
@@ -117,14 +123,14 @@ fn emit_stmt(
             body,
             ..
         } => {
-            let a = emit_expr(ck, start, prefix, views);
-            let b = emit_expr(ck, end, prefix, views);
-            let mut inner_views = views.clone();
-            inner_views.remove(name);
+            let a = emit_expr(ck, start, prefix, scope);
+            let b = emit_expr(ck, end, prefix, scope);
+            let mut inner_views = scope.clone();
+            inner_views.views.remove(name);
             if let Some(threads_opt) = parallel {
                 let t_expr = threads_opt
                     .as_ref()
-                    .map(|t| emit_expr(ck, t, prefix, views))
+                    .map(|t| emit_expr(ck, t, prefix, scope))
                     .unwrap_or_else(|| "korr_cpu_count()".into());
                 let end_adj = if *inclusive { " + 1" } else { "" };
                 let loop_range = if *inclusive {
@@ -187,11 +193,11 @@ fn emit_stmt(
             }
         }
         StmtKind::ForIn { pat, iter, body } => {
-            let it = emit_expr(ck, iter, prefix, views);
+            let it = emit_expr(ck, iter, prefix, scope);
             let name = emit_for_pat(pat);
             out.line(&format!("for {name} in {it} {{"));
             out.level += 1;
-            let mut inner_views = views.clone();
+            let mut inner_views = scope.clone();
             drop_pat_views(pat, &mut inner_views);
             emit_block(out, ck, body, prefix, false, &inner_views);
             out.level -= 1;
@@ -200,42 +206,38 @@ fn emit_stmt(
         StmtKind::Break => out.line("break;"),
         StmtKind::Continue => out.line("continue;"),
         StmtKind::While { cond, body } => {
-            let c = emit_expr(ck, cond, prefix, views);
+            let c = emit_expr(ck, cond, prefix, scope);
             out.line(&format!("while {c} {{"));
             out.level += 1;
-            emit_block(out, ck, body, prefix, false, views);
+            emit_block(out, ck, body, prefix, false, scope);
             out.level -= 1;
             out.line("}");
         }
         StmtKind::Loop { body } => {
             out.line("loop {");
             out.level += 1;
-            emit_block(out, ck, body, prefix, false, views);
+            emit_block(out, ck, body, prefix, false, scope);
             out.level -= 1;
             out.line("}");
         }
         StmtKind::Unsafe { body } => {
             out.line("unsafe {");
             out.level += 1;
-            emit_block(out, ck, body, prefix, tail, views);
+            emit_block(out, ck, body, prefix, tail, scope);
             out.level -= 1;
             out.line("}");
         }
-        StmtKind::If { cond, then, els } => emit_if(out, ck, cond, then, els, prefix, tail, views),
+        StmtKind::If { cond, then, els } => emit_if(out, ck, cond, then, els, prefix, tail, scope),
         StmtKind::Assign { place, op, expr } => {
-            let p = emit_place(ck, place, prefix, views);
-            let e = emit_expr(ck, expr, prefix, views);
+            let p = emit_place(ck, place, prefix, scope);
+            let e = emit_expr(ck, expr, prefix, scope);
             if *op == AssignOp::Add && ck.exprs.get(&place.id) == Some(&Ty::String) {
                 out.line(&format!("{p}.push_str(&{e});"));
             } else if *op != AssignOp::Eq
                 && matches!(ck.exprs.get(&place.id), Some(Ty::Array(_, _)))
             {
                 if let Some(Ty::Array(elem, n)) = ck.exprs.get(&place.id) {
-                    let rhs_val = if ck.place_mode.get(&expr.id) == Some(&Mode::W) {
-                        format!("*({e})")
-                    } else {
-                        e
-                    };
+                    let rhs_val = e;
                     let lhs_ref = if ck.place_mode.get(&place.id) == Some(&Mode::W) {
                         format!("&mut (*({p}))")
                     } else {
@@ -264,13 +266,20 @@ fn emit_stmt(
                     ));
                 }
             } else if place_stable(place) {
+                let p = if matches!(place.kind, ExprKind::Path(_))
+                    && ck.place_mode.get(&place.id) == Some(&Mode::W)
+                {
+                    format!("*({p})")
+                } else {
+                    p
+                };
                 if let Some(text) = emit_int_update(&p, e.as_str(), op, ck.exprs.get(&place.id)) {
                     out.line(&text);
                 } else {
                     let sym = assign_sym(op);
                     out.line(&format!("{p} {sym} {e};"));
                 }
-            } else if let Some(text) = emit_index_update(ck, place, op, &e, prefix, views) {
+            } else if let Some(text) = emit_index_update(ck, place, op, &e, prefix, scope) {
                 out.line(&text);
             } else {
                 let sym = assign_sym(op);
@@ -287,23 +296,23 @@ fn emit_stmt(
             for arm in arms {
                 match &arm.kind {
                     SelectArmKind::Recv { ident, channel, .. } => {
-                        let ch = emit_place(ck, channel, prefix, views);
+                        let ch = emit_place(ck, channel, prefix, scope);
                         out.line(&format!("if let Ok({ident}) = {ch}.try_recv() {{"));
                         out.level += 1;
-                        let mut arm_views = views.clone();
-                        arm_views.remove(ident);
+                        let mut arm_views = scope.clone();
+                        arm_views.views.remove(ident);
                         emit_block(out, ck, &arm.body, prefix, false, &arm_views);
                         out.line("break;");
                         out.level -= 1;
                         out.line("}");
                     }
                     SelectArmKind::Timeout(ms) => {
-                        let ms_s = emit_expr(ck, ms, prefix, views);
+                        let ms_s = emit_expr(ck, ms, prefix, scope);
                         out.line(&format!(
                             "if __korr_select_start.elapsed() >= std::time::Duration::from_millis(({ms_s}).max(0) as u64) {{"
                         ));
                         out.level += 1;
-                        emit_block(out, ck, &arm.body, prefix, false, views);
+                        emit_block(out, ck, &arm.body, prefix, false, scope);
                         out.line("break;");
                         out.level -= 1;
                         out.line("}");
@@ -317,7 +326,7 @@ fn emit_stmt(
             out.line("}");
         }
         StmtKind::Expr(e) => {
-            let text = emit_expr(ck, e, prefix, views);
+            let text = emit_expr(ck, e, prefix, scope);
             if tail && !ck.dropped.contains(&e.id) {
                 out.line(&text);
             } else {
@@ -336,19 +345,19 @@ fn emit_if(
     els: &Option<Else>,
     prefix: &[String],
     tail: bool,
-    views: &ViewMap,
+    scope: &EmitScope,
 ) {
-    let c = emit_expr(ck, cond, prefix, views);
+    let c = emit_expr(ck, cond, prefix, scope);
     out.line(&format!("if {c} {{"));
     out.level += 1;
-    emit_block(out, ck, then, prefix, tail, views);
+    emit_block(out, ck, then, prefix, tail, scope);
     out.level -= 1;
     match els {
         None => out.line("}"),
         Some(Else::Block(b)) => {
             out.line("} else {");
             out.level += 1;
-            emit_block(out, ck, b, prefix, tail, views);
+            emit_block(out, ck, b, prefix, tail, scope);
             out.level -= 1;
             out.line("}");
         }
@@ -361,7 +370,7 @@ fn emit_if(
                     els,
                     prefix,
                     tail,
-                    views,
+                    scope,
                     &out.kr_file,
                     inner.span,
                 );
@@ -383,13 +392,13 @@ pub(super) fn emit_if_inline(
     els: &Option<Else>,
     prefix: &[String],
     tail: bool,
-    views: &ViewMap,
+    scope: &EmitScope,
     kr_file: &str,
     span: Span,
 ) -> (String, Vec<(u32, String, u32)>) {
     let mut nested = Out::new(false, kr_file);
     nested.pending = Some((span.line, span.col));
-    emit_if(&mut nested, ck, cond, then, els, prefix, tail, views);
+    emit_if(&mut nested, ck, cond, then, els, prefix, tail, scope);
     (nested.buf.trim_end().to_string(), nested.map)
 }
 
@@ -402,21 +411,21 @@ pub(super) fn emit_match(
     expr: &Expr,
     arms: &[Arm],
     prefix: &[String],
-    views: &ViewMap,
+    scope: &EmitScope,
 ) -> String {
     let scrut_ty = ck.exprs.get(&expr.id);
     let borrowed = ck.place_mode.get(&expr.id) == Some(&Mode::R)
         && scrut_ty.is_some_and(|t| !ck.index.is_copy(t));
     let scrut_s = if scrut_ty == Some(&Ty::String) {
-        emit_as_str(ck, expr, prefix, views)
+        emit_as_str(ck, expr, prefix, scope)
     } else {
-        emit_expr(ck, expr, prefix, views)
+        emit_expr(ck, expr, prefix, scope)
     };
     let mut s = format!("match {scrut_s} {{\n");
     for arm in arms {
         s.push_str("        ");
         s.push_str(&emit_pat(&arm.pat, scrut_ty, prefix));
-        let mut arm_views = views.clone();
+        let mut arm_views = scope.clone();
         drop_pat_views(&arm.pat, &mut arm_views);
         if let Some(guard) = &arm.guard {
             s.push_str(" if ");
@@ -462,8 +471,8 @@ fn match_rebinds(ck: &Checked, pat: &Pat, scrut_ty: Option<&Ty>, borrowed: bool)
                 return String::new();
             }
             let Some(st) = ck.index.structs.iter().find(|s| match scrut_ty {
-                Some(Ty::Named { path: tp, .. }) => &s.path == tp || s.path.last() == tp.last(),
-                _ => s.path.ends_with(path) || s.path.last() == path.last(),
+                Some(Ty::Named { path: tp, .. }) => &s.path == tp,
+                _ => s.path == *path,
             }) else {
                 return String::new();
             };
@@ -527,12 +536,7 @@ fn match_rebinds(ck: &Checked, pat: &Pat, scrut_ty: Option<&Ty>, borrowed: bool)
             let Some(Ty::Named { path, .. }) = scrut_ty else {
                 return String::new();
             };
-            let Some(en) = ck
-                .index
-                .enums
-                .iter()
-                .find(|e| &e.path == path || e.path.last() == path.last())
-            else {
+            let Some(en) = ck.index.enums.iter().find(|e| &e.path == path) else {
                 return String::new();
             };
             let Some(en_name) = en.path.last() else {
@@ -633,17 +637,8 @@ pub(super) fn emit_pat(pat: &Pat, scrut: Option<&Ty>, prefix: &[String]) -> Stri
             }
         }
         Pat::Struct { path, fields, rest } => {
-            let struct_path = if let Some(Ty::Named { path: tp, .. }) = scrut {
-                let rel = if !prefix.is_empty() && tp.starts_with(prefix) {
-                    &tp[prefix.len()..]
-                } else {
-                    tp.as_slice()
-                };
-                if rel.is_empty() {
-                    path.join("::")
-                } else {
-                    rel.join("::")
-                }
+            let struct_path = if let Some(Ty::Named { path: target, .. }) = scrut {
+                path_in(target, prefix)
             } else {
                 path.join("::")
             };
@@ -699,16 +694,7 @@ pub(super) fn emit_pat(pat: &Pat, scrut: Option<&Ty>, prefix: &[String]) -> Stri
                     (String::new(), vec![inner])
                 }
                 Some(Ty::Named { path, args }) => {
-                    let rel = if !prefix.is_empty() && path.starts_with(prefix) {
-                        &path[prefix.len()..]
-                    } else {
-                        path.as_slice()
-                    };
-                    let pref = if rel.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}::", rel.join("::"))
-                    };
+                    let pref = format!("{}::", path_in(path, prefix));
                     let inner =
                         if path.last().map(String::as_str) == Some("Option") && name == "Some" {
                             vec![args.first()]
@@ -767,14 +753,14 @@ fn emit_index_update(
     op: &AssignOp,
     rhs: &str,
     prefix: &[String],
-    views: &ViewMap,
+    scope: &EmitScope,
 ) -> Option<String> {
     let ExprKind::Index { expr, index } = &place.kind else {
         return None;
     };
     let ty = ck.exprs.get(&place.id)?;
-    let base = emit_place(ck, expr, prefix, views);
-    let ix = emit_expr(ck, index, prefix, views);
+    let base = emit_place(ck, expr, prefix, scope);
+    let ix = emit_expr(ck, index, prefix, scope);
     let updated = emit_int_binop(Some(ty), assign_bin(op)?, "*korr_slot", rhs)?;
     Some(format!(
         "{{ let korr_slot = &mut {base}[({ix}) as usize]; *korr_slot = {updated}; }}"

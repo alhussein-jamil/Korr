@@ -1,0 +1,2 @@
+# Explicit tokenizer revision makes reports reproducible.
+tiktoken==0.12.0

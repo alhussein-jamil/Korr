@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 
-use super::ty::{channel_ty, named1, named_arg, ty_of, Ty};
+use super::ty::{channel_ty, named1, named_arg, Ty};
 use super::{Ck, Need};
 
 impl Ck<'_> {
@@ -671,7 +671,10 @@ impl Ck<'_> {
             self.err(span, "E_TYPE", "channel takes one type argument".into());
             return None;
         }
-        Some(ty_of(&seg.tys[0], &self.generics))
+        Some(
+            self.index
+                .scoped_ty(&seg.tys[0], &self.generics, &self.mod_path),
+        )
     }
 
     fn channel_expected(&mut self, expected: Option<&Ty>, span: Span) -> Option<Ty> {

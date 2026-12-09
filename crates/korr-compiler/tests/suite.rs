@@ -321,7 +321,7 @@ mod math {
         i32::wrapping_add(n, n)
     }
 }
-use math::double;
+use crate::math::double;
 "
     );
 }

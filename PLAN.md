@@ -1,3 +1,28 @@
+# Generic language and Rust training audit
+
+The earlier v0.4 freeze plan below is historical. The current audit reopens
+soundness and parity: the old green suite missed substantive failures.
+
+1. Establish the dirty-tree baseline, preserve local examples, inspect all compiler,
+   runtime, CLI, tooling, specification, distribution, and CI surfaces.
+2. Reproduce semantic failures, add regression tests, then fix generic inference,
+   canonical names, ownership lowering, JIT parity, parser resilience, and HTTP bounds.
+3. Add a conservative Rust syntax-tree importer with atomic diagnostics and native
+   differential tests. Keep unsupported Rust explicit.
+4. Add a streaming, deduplicated, native-verified training corpus tool; measure
+   o200k_base and cl100k_base rather than infer token savings from character counts.
+5. Update grammar, language card, documentation, and CI around the verified behavior.
+6. Run local formatting, clippy, workspace tests, verification, corpus regressions,
+   tokenizer benchmarks, and documentation visual inspection. Push only the audit
+   branch for the requested GitHub CI; do not merge or publish a release.
+
+Design decision: retain familiar Rust structure and native lowering. Default
+ownership may omit `own`; shared/mutable loans stay explicit. Future syntax
+changes require measured gains and preserved semantics. Architecture risks and
+remaining work are documented in `docs/audit.md`.
+
+---
+
 # Korr v0.4 Hardening & Freeze Plan
 
 ## Objective

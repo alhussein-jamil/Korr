@@ -7,7 +7,7 @@ use crate::ast::*;
 use super::index::FuncInfo;
 use super::resolve::{lookup_any, nearest_in, Found};
 use super::ty::{
-    apply, bare_none, bind_subst, coerce_lit, lit_fits, named1, subst_map, ty_of, union_lift, Ty,
+    apply, bare_none, bind_subst, coerce_lit, lit_fits, named1, subst_map, union_lift, Ty,
 };
 use super::{Ck, Need};
 
@@ -117,7 +117,7 @@ impl Ck<'_> {
             ExprKind::Index { expr, index } => self.check_index(expr, index, Need::R, e.span),
             ExprKind::Cast { expr, ty } => {
                 let from = self.check_expr(expr, None, Need::Read);
-                let to = ty_of(ty, &self.generics);
+                let to = self.index.scoped_ty(ty, &self.generics, &self.mod_path);
                 self.validate_ty(&to, e.span);
                 let ptr_cast = matches!(
                     (&from, &to),
@@ -268,7 +268,7 @@ impl Ck<'_> {
                     Some(Ty::Vec(t)) => Some((**t).clone()),
                     _ => None,
                 };
-                let mut elem = want;
+                let mut elem = want.filter(|ty| *ty != Ty::Infer);
                 for it in items {
                     let t = self.check_expr(it, elem.as_ref(), Need::Own);
                     match &elem {
@@ -410,7 +410,7 @@ impl Ck<'_> {
             } else if matches!(expected, Some(Ty::Array(elem, _)) if elem.as_ref() == &a) {
                 Self::array_bin_hint(right, expected)
             } else {
-                None
+                Some(a.clone())
             };
             let b = self.check_expr(right, right_hint.as_ref(), Need::R);
             if a == Ty::String || b == Ty::String {
@@ -427,6 +427,23 @@ impl Ck<'_> {
             if matches!(a, Ty::Array(_, _)) || matches!(b, Ty::Array(_, _)) {
                 return self.check_array_bin(&a, &b, left.span, right.span);
             }
+            // Reuse checked operands: rechecking a left-associated addition
+            // subtree doubles the work at each level (2^n for n additions).
+            if !a.numeric() {
+                self.err(
+                    left.span,
+                    "E_TYPE",
+                    format!("expected number, found {}", a.korr()),
+                );
+            }
+            if a != b {
+                self.err(
+                    right.span,
+                    "E_TYPE",
+                    format!("expected {}, found {}", a.korr(), b.korr()),
+                );
+            }
+            return a;
         }
         let cmp = matches!(op, BinOp::Eq | BinOp::Ne);
         let need = if cmp { Need::R } else { Need::Read };
@@ -615,7 +632,9 @@ impl Ck<'_> {
                         "size_of requires 1 type argument (e.g. size_of<int>())".into(),
                     );
                 } else {
-                    let target = ty_of(&path.segs[0].tys[0], &self.generics);
+                    let target =
+                        self.index
+                            .scoped_ty(&path.segs[0].tys[0], &self.generics, &self.mod_path);
                     self.validate_ty(&target, span);
                 }
                 self.exprs.insert(callee.id, Ty::Int);
@@ -765,7 +784,7 @@ impl Ck<'_> {
                 let inner = path.segs[0]
                     .tys
                     .first()
-                    .map(|t| ty_of(t, &self.generics))
+                    .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path))
                     .or_else(|| match expected {
                         Some(Ty::Vec(t)) => Some((**t).clone()),
                         _ => None,
@@ -786,7 +805,7 @@ impl Ck<'_> {
                 let mut tys: Vec<Ty> = path.segs[0]
                     .tys
                     .iter()
-                    .map(|t| ty_of(t, &self.generics))
+                    .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path))
                     .collect();
                 if tys.is_empty() {
                     tys = match expected {
@@ -818,7 +837,7 @@ impl Ck<'_> {
                 let mut tys: Vec<Ty> = path.segs[0]
                     .tys
                     .iter()
-                    .map(|t| ty_of(t, &self.generics))
+                    .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path))
                     .collect();
                 if tys.is_empty() {
                     tys = match expected {
@@ -876,7 +895,7 @@ impl Ck<'_> {
             if path.segs.len() == 2 && path.segs[0].name == "Mutex" && path.segs[1].name == "new" {
                 self.reject_named_args(arg_names, span);
                 let mut inner = if let Some(t) = path.segs[0].tys.first() {
-                    let ty = ty_of(t, &self.generics);
+                    let ty = self.index.scoped_ty(t, &self.generics, &self.mod_path);
                     self.validate_ty(&ty, span);
                     ty
                 } else {
@@ -967,6 +986,7 @@ impl Ck<'_> {
             let names: Vec<String> = path.segs.iter().map(|s| s.name.clone()).collect();
             match lookup_any(self.index, &self.index.root, &self.mod_path, &names) {
                 Some(Found::Fn(id)) => {
+                    self.resolved_funcs.insert(callee.id, id);
                     let fact = self.index.funcs[id].fact;
                     let at = path.segs.last().map(|seg| seg.span).unwrap_or(span);
                     let func = self.index.funcs[id].clone();
@@ -1211,7 +1231,13 @@ impl Ck<'_> {
                 Mode::W => Need::W,
                 Mode::Own => Need::Own,
             };
-            let want = apply(&p.ty, &subst);
+            // Unbound callee parameters are inference holes at this call, not
+            // rigid type parameters belonging to the caller's definition.
+            let mut hints = subst.clone();
+            for name in &func.generics {
+                hints.entry(name.clone()).or_insert(Ty::Infer);
+            }
+            let want = apply(&p.ty, &hints);
             let got = if *is_default {
                 // Default expressions are evaluated in the callee's world, not the caller's locals.
                 let saved_scopes = std::mem::take(&mut self.scopes);
@@ -1223,6 +1249,9 @@ impl Ck<'_> {
                 self.check_expr(a, Some(&want), need)
             };
             bind_subst(&p.ty, &got, &mut subst);
+            // Recheck the whole argument after inference. Repeated parameters
+            // inside a composite type must agree with the first binding.
+            let want = apply(&p.ty, &subst);
             if let Ty::Dyn(tr) = &want {
                 self.coerce_dyn(a, &got, tr, a.span, need);
             } else if !Self::ty_matches(&want, &got) {
@@ -1276,7 +1305,7 @@ impl Ck<'_> {
     fn impl_target_matches(target: &Ty, concrete: &Ty) -> bool {
         match (target, concrete) {
             (Ty::Named { path: p1, args: a1 }, Ty::Named { path: p2, args: a2 }) => {
-                (p1 == p2 || p1.last() == p2.last())
+                (p1 == p2)
                     && a1.len() == a2.len()
                     && a1.iter().zip(a2).all(|(x, y)| Self::ty_matches(x, y))
             }
@@ -1290,7 +1319,9 @@ impl Ck<'_> {
             if params.len() == args.len() {
                 let mut tys = Vec::with_capacity(args.len());
                 for ((_, ann, _), arg) in params.iter().zip(args.iter()) {
-                    let hint = ann.as_ref().map(|t| ty_of(t, &self.generics));
+                    let hint = ann
+                        .as_ref()
+                        .map(|t| self.index.scoped_ty(t, &self.generics, &self.mod_path));
                     let got = self.check_expr(arg, hint.as_ref(), Need::Own);
                     if let Some(w) = &hint {
                         self.unify(w, &got, arg.span, "call");
@@ -1456,7 +1487,9 @@ impl Ck<'_> {
         self.push_scope();
         for (i, (name, ann, span)) in params.iter().enumerate() {
             let ty = if let Some(t) = ann {
-                ty_of(t, &self.generics)
+                let ty = self.index.scoped_ty(t, &self.generics, &self.mod_path);
+                self.validate_ty(&ty, t.span);
+                ty
             } else if let Some(t) = hinted.get(i) {
                 t.clone()
             } else {
@@ -1527,9 +1560,7 @@ impl Ck<'_> {
             args,
         }) = expected
         {
-            if (expected_path == &info.path || expected_path.last() == info.path.last())
-                && args.len() == info.generics.len()
-            {
+            if (expected_path == &info.path) && args.len() == info.generics.len() {
                 for (name, ty) in info.generics.iter().zip(args) {
                     if *ty != Ty::Infer {
                         subst.insert(name.clone(), ty.clone());
@@ -1639,12 +1670,7 @@ impl Ck<'_> {
             );
             return Ty::Unit;
         };
-        let Some(s) = self
-            .index
-            .structs
-            .iter()
-            .find(|s| &s.path == path || s.path.last() == path.last())
-        else {
+        let Some(s) = self.index.structs.iter().find(|s| &s.path == path) else {
             self.err(
                 span,
                 "E_TYPE",
@@ -1660,5 +1686,24 @@ impl Ck<'_> {
                 Ty::Unit
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn addition_checks_each_operand_once() {
+        let source = "fn sum(value r int) int\n  value + value + value + value + value + value + value + value\n";
+        let checked = crate::check::check_source(source, &|_| None);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        let uses = checked
+            .facts
+            .iter()
+            .filter(|fact| !fact.is_def && fact.name == "value")
+            .count();
+        assert_eq!(
+            uses, 8,
+            "addition must not recursively recheck its operands"
+        );
     }
 }

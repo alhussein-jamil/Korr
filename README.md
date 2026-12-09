@@ -25,15 +25,15 @@
 
 ## Why Korr
 
-Modern coding agents burn tokens on syntactic noise and wait seconds per edit for compilation feedback. Korr keeps Rust's ownership safety and native performance while stripping ceremony to the bone:
+Modern coding agents burn tokens on syntactic noise and wait seconds per edit for compilation feedback. Korr lowers a compact ownership-based language to Rust for native deployment. The checker and JIT cover a subset of Rust's semantics; native compilation and differential tests remain required deployment gates:
 
-- **2-space indentation, zero braces or semicolons** — fewer tokens per program, fewer syntax errors.
-- **Explicit ownership modes (`r`, `w`, `own`)** — declared once in function signatures, never `&` or `&mut` at call sites; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` without lifetime annotations.
+- **2-space indentation, no block braces or semicolons** — compact source; measure token savings with your tokenizer.
+- **Ownership modes (`r`, `w`, optional `own`)** — ownership by default, loans declared once in function signatures, never `&` or `&mut` at call sites; `r String` and `r Vec<T>` lower zero-copy to `&str` and `&[T]` without lifetime annotations.
 - **Dense, expressive syntax** — `|>` pipes, list comprehensions (`[x * 2 for x in xs if x > 0]`), struct update (`S{f: v, ..base}`), and elementwise `[T; N]` SIMD arithmetic (`+`, `-`, `*`, `/`, scalar `*`).
 - **Compact `T!E` & typed error unions `T!(E1 | E2 | ...)`** — `?` auto-lifts constituent errors or sub-unions into `T!(E1 | E2)` and auto-coerces into `T!Error`, `Err(val)` wraps into the union, `??` provides lazy fallbacks, and unused `T!E` values are compile errors.
 - **Batteries-included systems, parallel & HTTP surface** — `@parallel` range loops, `par_map` + `cpu_count()`, `Mutex<T>`, `AtomicInt`, `http_serve` (`HttpRequest` / `HttpResponse`), `spawn_process` (`Child`), `flag_str`/`flag_int`/`flag_bool`, `log_info`/`log_warn`/`log_err`, nested `mod`s, rich `match`, `trait` / `dyn Trait` / `Drop`, raw pointers + `unsafe`, `Json`, TCP/UDP, and colorless `select`.
 - **Two-tier compiler** — Tier 1 Cranelift JIT natively runs `@test` suites (including `Option`/`Result` matching, `Vec` `for-in`, and string interpolation) in milliseconds (`korr test --watch`); Tier 2 lowers deterministically to Rust + LLVM/LTO (`korr build --release --native --strip`).
-- **Agent-native tooling** — `korr --spec` prints the entire language card in under 580 words; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints; `korr bindgen` generates Rust FFI bindings; `korr doc` generates Markdown API docs; smart LSP linting + Pylance-grade completions.
+- **Agent-native tooling** — `korr --spec` prints the language card; `korr check` emits compact JSON diagnostics with machine-applicable `fix` hints; `korr bindgen` generates Rust FFI bindings; `korr doc` generates Markdown API docs; smart LSP linting + compiler-backed completions.
 
 ## Install
 
@@ -70,7 +70,7 @@ Install from the VS Code Marketplace (`alhusseinjamil.korr`) or locally from sou
 ./editors/install.sh
 ```
 
-Reload your editor. `.kr` files get the Korr icon, TextMate highlighting, a built-in Debugger, and a smart language server: diagnostics, static lints with quick fixes, Pylance-grade completions, hover, go to definition, references, signature help, outline, rename, format, folding, semantic tokens, inlay hints, and `@test` code lenses. `korr test <path> [name]` runs one test or all of them.
+Reload your editor. `.kr` files get the Korr icon, TextMate highlighting, a built-in Debugger, and a smart language server: diagnostics, static lints with quick fixes, compiler-backed completions, hover, go to definition, references, signature help, outline, rename, format, folding, semantic tokens, inlay hints, and `@test` code lenses. `korr test <path> [name]` runs one test or all of them.
 
 ## Quickstart
 
@@ -101,7 +101,7 @@ fn bump(p w Point)
   p.x += 1
 ```
 
-`r` is a shared loan, `w` is an exclusive mutable loan, and `own` moves ownership. Call sites pass values by name — never `&` or `&mut`. In Rust lowering, `r String` becomes `&str` and `r Vec<T>` becomes `&[T]` zero-copy with no lifetime annotations.
+`r` is a shared loan, `w` is an exclusive mutable loan, and `own` moves ownership and is the default when omitted (`x int` means `x own int`). Call sites pass values by name — never `&` or `&mut`. In Rust lowering, `r String` becomes `&str` and `r Vec<T>` becomes `&[T]` zero-copy with no lifetime annotations.
 
 ### Error handling, unions, `??`, maps, and interpolation
 
@@ -284,6 +284,23 @@ fn main() int!Error
 - **Pure-Korr parallel SIMD matmul ([`examples/matmul/main.kr`](examples/matmul/main.kr)):** 134 lines of generic rectangular `(m × k) * (k × n)` pure Korr using `[float; 4]` elementwise ops and `par_map` across `cpu_count()` threads (zero manual unrolling) reaches **~30 GFLOP/s** (`korr build --release --native --strip`).
 - **43-line HTTP JSON API ([`examples/http_api/main.kr`](examples/http_api/main.kr)):** `http_serve` + `HttpRequest` + `HttpResponse::json` + `AtomicInt` + `flag_str`/`flag_int`/`flag_bool` + `log_info`/`log_warn` in 43 lines.
 
+## Rust conversion and training
+
+```sh
+korr import-rust original.rs > converted.kr
+korr import-rust --json - < original.rs > converted.kr
+```
+
+The syntax-tree importer translates a checked subset and rejects unsupported
+constructs without partial output. This converts function bodies; `bindgen`
+produces FFI declarations. Conversion alone does not prove equivalence.
+
+[`docs/training.md`](docs/training.md) documents supported Rust, native-verified
+JSONL corpus generation, deterministic repository splits, deduplication, and
+actual tokenizer measurements. [`docs/audit.md`](docs/audit.md) records compiler
+findings, fixes, and remaining architecture risks. A small fine-tune's adequacy
+and end-to-end agent token savings remain experimental questions.
+
 ## Two-Tier Compiler Architecture
 
 ```text
@@ -316,6 +333,7 @@ korr check - < main.kr
 | `korr new <name>` | Create a new Korr project with `korr.toml`, `main.kr`, and `.gitignore` |
 | `korr init` | Initialize a Korr project in the current directory |
 | `korr check [--pretty\|--json] [path\|-]` | Typecheck & mode-check; emit compact JSON or pretty diagnostics (default: `.`) |
+| `korr import-rust [--json] <path\|->` | Convert supported Rust bodies to Korr; diagnostics on stderr |
 | `korr bindgen <path>` | Generate Korr `extern "Rust"` bindings from a Rust crate or file |
 | `korr test [--watch\|-w] [path] [name]` | Run `@test` functions via Tier 1 Cranelift JIT (optional watch mode) |
 | `korr run [--release] [--native] [path] [-- args]` | Build and run a Korr program (default: `.`) |

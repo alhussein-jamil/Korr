@@ -28,8 +28,8 @@ pub(crate) use index::{
 pub(crate) use resolve::{builtin_hover, fn_hover, mode_word, std_methods};
 #[allow(unused_imports)]
 pub(crate) use ty::{
-    apply, canonical_union, is_const_primitive, ty_of, union_rust_name, union_variant_name, Ty,
-    UnionLift,
+    apply, bind_subst, canonical_union, is_const_primitive, ty_of, union_rust_name,
+    union_variant_name, Ty, UnionLift,
 };
 
 use facts::stamp_items;
@@ -55,8 +55,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             resolved_consts: HashMap::new(),
             const_types: HashMap::new(),
             const_is_fn: std::collections::HashSet::new(),
-            import_const_fns: std::collections::HashSet::new(),
             resolved_calls: HashMap::new(),
+            resolved_funcs: HashMap::new(),
             trait_calls: HashMap::new(),
             dyn_box: std::collections::HashSet::new(),
             dyn_box_traits: HashMap::new(),
@@ -93,8 +93,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
             resolved_consts: HashMap::new(),
             const_types: HashMap::new(),
             const_is_fn: std::collections::HashSet::new(),
-            import_const_fns: std::collections::HashSet::new(),
             resolved_calls: HashMap::new(),
+            resolved_funcs: HashMap::new(),
             trait_calls: HashMap::new(),
             dyn_box: std::collections::HashSet::new(),
             dyn_box_traits: HashMap::new(),
@@ -151,9 +151,9 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_consts: HashMap::new(),
         const_types: HashMap::new(),
         const_is_fn: std::collections::HashSet::new(),
-        import_const_fns: std::collections::HashSet::new(),
         checking_consts: std::collections::HashSet::new(),
         resolved_calls: HashMap::new(),
+        resolved_funcs: HashMap::new(),
         trait_calls: HashMap::new(),
         dyn_box: std::collections::HashSet::new(),
         dyn_box_traits: HashMap::new(),
@@ -183,7 +183,6 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
     };
     ck.check_consts(&program.items, &[]);
     ck.check_defaults(&program.items, &[]);
-    ck.record_import_const_fns(&program.items);
     ck.check_items(&program.items, &[]);
     ck.collect_union_member_types();
     let Ck {
@@ -194,8 +193,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_consts,
         const_types,
         const_is_fn,
-        import_const_fns,
         resolved_calls,
+        resolved_funcs,
         trait_calls,
         dyn_box,
         dyn_box_traits,
@@ -218,8 +217,8 @@ pub(crate) fn check_source(src: &str, load: &dyn Fn(&str) -> Option<String>) -> 
         resolved_consts,
         const_types,
         const_is_fn,
-        import_const_fns,
         resolved_calls,
+        resolved_funcs,
         trait_calls,
         dyn_box,
         dyn_box_traits,
@@ -329,9 +328,9 @@ pub(super) struct Ck<'a> {
     pub(super) resolved_consts: HashMap<u32, ConstRef>,
     pub(super) const_types: HashMap<Vec<String>, Ty>,
     pub(super) const_is_fn: std::collections::HashSet<u32>,
-    pub(super) import_const_fns: std::collections::HashSet<Vec<String>>,
     pub(super) checking_consts: std::collections::HashSet<Vec<String>>,
     pub(super) resolved_calls: HashMap<u32, Vec<Expr>>,
+    pub(super) resolved_funcs: HashMap<u32, usize>,
     pub(super) trait_calls: HashMap<u32, FuncInfo>,
     pub(super) dyn_box: std::collections::HashSet<u32>,
     pub(super) dyn_box_traits: HashMap<u32, String>,

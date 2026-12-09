@@ -13,3 +13,6 @@ cranelift-jit = "0.138.0"
 cranelift-module = "0.138.0"
 cranelift-native = "0.138.0"
 korr-rt = { path = "../korr-rt" }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "parsing"] }

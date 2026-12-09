@@ -70,15 +70,38 @@ pub(crate) fn to_json(errors: &[Diag]) -> String {
     out
 }
 
-// Minimal JSON string escaping — diagnostics don't carry raw control chars,
-// so quotes, backslashes, and newlines cover the realistic blast radius.
+// Diagnostic text may contain arbitrary user source, including control characters.
 fn push_escaped(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c <= '\u{001f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
             _ => out.push(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn diagnostic_json_escapes_all_json_control_characters() {
+        let text = "\"\\\n\r\t\u{0000}\u{0008}\u{001f}é";
+        let diag = super::Diag {
+            code: "E_TYPE",
+            line: 1,
+            col: 1,
+            message: text.into(),
+            fix: Some(text.into()),
+            file: String::new(),
+        };
+        let escaped = "\\\"\\\\\\n\\r\\t\\u0000\\u0008\\u001fé";
+        assert_eq!(
+            super::to_json(&[diag]),
+            format!("{{\"errors\":[{{\"code\":\"E_TYPE\",\"line\":1,\"col\":1,\"message\":\"{escaped}\",\"fix\":\"{escaped}\"}}]}}")
+        );
     }
 }

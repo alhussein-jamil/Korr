@@ -11,6 +11,7 @@ use korr_compiler::{
     diagnostics_json, emit_units, format_source, jit_project_only, jit_tests_only, IdeSession,
 };
 
+mod import;
 mod lsp;
 
 // ============================================================================
@@ -23,7 +24,7 @@ const SPEC: &str = "\
 # Korr (.kr) — Language card
 Blocks: 2-space indent (no braces/semicolons). Comments: //
 Manifest: korr.toml ([package]+[deps] -> Cargo.toml for extern \"Rust\": version/features/path)
-Modes (fn params ONLY): r (shared loan; r String->&str, r Vec<T>->&[T] zero-copy), w (exclusive), own (move). Never & or &mut at call sites.
+Modes (fn params ONLY): r (shared loan; r String->&str, r Vec<T>->&[T] zero-copy), w (exclusive), own (move, default when omitted). Never & or &mut at call sites.
 Types: bool byte int long uint ulong float String Json Vec<T> HashMap<K,V> HashSet<T> Option<T> [T;N] (A,B,...) tuples(2+) fn(A) B T!E T!(E1|E2) Error Handle<T> Sender<T> Receiver<T> TcpListener TcpStream UdpSocket HttpResponse HttpRequest Child Mutex<T> AtomicInt dyn Trait *const T *mut T
 Errors: Ok(v)/Err(e); ? auto-lifts into T!(E1|E2) or T!Error. Unused T!E is an error.
 Decls: [pub] fn f<T:B+C>(x r T = def) int | call(x:val) | [@repr(C)] [pub] struct S | [pub] enum E | [pub] trait Tr | [pub] const C [T]=e | [pub] static S [T]=e | impl [Tr|Drop for] S | extern \"C\"/\"Rust\" | [pub] mod m | use p
@@ -39,7 +40,7 @@ Option/T!E: unwrap_or is_some is_none is_ok is_err ok_or map_err | Math: abs min
 Net/Conc: spawn(f)(Handle.join) channel() cpu_count() par_map(xs,f) Mutex::new(v)(.lock_get .lock_set) AtomicInt::new(n)(.load .store .fetch_add) Sender.send Receiver(.recv .try_recv .recv_timeout) tcp_listen(a) TcpListener(.accept .local_addr) tcp_connect(a) TcpStream(.write .read_line .read_all .peer_addr .set_read_timeout .set_write_timeout) udp_bind(a) UdpSocket(.local_addr .send_to .recv_from) http_get/post http_request(m,u,b,h) HttpResponse!Error(.status .body .header) http_serve(a,fn(HttpRequest) HttpResponse) HttpRequest(.method .path .query .header .body) HttpResponse::ok/json/with_status
 Prelude/OS: print/println/eprintln to_string arg/args env/env_set/env_vars read_string/write_string read_bytes/write_bytes read_line stdin_read_all exists is_dir is_file list_dir walk_dir mkdir remove_file remove_dir_all copy_file rename_file temp_dir cwd path_join/parent/basename/ext time_ms now_iso sleep_ms words keys sha256 hex_encode base64_encode/decode rand_int glob_match regex_find size_of<T> ptr_read ptr_write exec(c,a) spawn_process(c,a) Child!Error(.pid .wait .kill .stdout_read .stdin_write) flag_str/int/bool log_info/warn/err exit assert assert_eq
 Tests: @test fn name() (Cranelift JIT; auto-fallback to dev build)
-CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [--pretty|--json] [p|-] | bindgen <p> | test [--watch|-w] [p] [name] | run [--release] [--native] [p] [args] | build [--release] [--native] [--strip] [--target <t>] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
+CLI: korr new <n> | init | add/remove <c> | completions <bash|zsh|fish> | check [--pretty|--json] [p|-] | bindgen <p> | import-rust [--json] <p|-> | test [--watch|-w] [p] [name] | run [--release] [--native] [p] [args] | build [--release] [--native] [--strip] [--target <t>] [p] | fmt [--check] [p] | doc [p] | repl | clean [p] | doctor | lsp | --spec
 Example (NO braces, 2-space indent, NO & at calls):
 struct Counter
   n int
@@ -68,6 +69,7 @@ Commands:
   completions <bash|zsh|fish>  Print shell completions
   check [--pretty|--json] [path|-]  Typecheck and print diagnostics (default: .)
   bindgen <path>             Generate Korr extern \"Rust\" bindings from a Rust crate or file
+  import-rust [--json] <path|->  Convert supported Rust source to Korr on stdout
   test [--watch|-w] [path] [name]  Run @test functions via Tier 1 Cranelift JIT (default: .)
   run [--release] [--native] [path] [-- args...]  Build and execute a Korr program (default: .)
   build [--release] [--native] [--strip] [--target <triple>] [path]  Compile a binary (dev or --release)
@@ -110,6 +112,7 @@ fn main() {
         "completions" => completions(args),
         "check" => check_cmd(args),
         "bindgen" => bindgen_cmd(args),
+        "import-rust" => import::run(args),
         "test" => test_cmd(args),
         "run" => run_cmd(args),
         "fmt" => fmt_cmd(args),

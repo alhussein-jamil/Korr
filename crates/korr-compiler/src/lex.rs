@@ -651,11 +651,22 @@ fn lex_one(
             }
         }
         _ => {
+            let char_at_start = std::str::from_utf8(&b[*i - 1..])
+                .ok()
+                .and_then(|text| text.chars().next());
+            if let Some(ch) = char_at_start {
+                if !ch.is_ascii() {
+                    *i = *i - 1 + ch.len_utf8();
+                }
+            }
             return Err(Diag {
                 code: "E_PARSE",
                 line: *line,
                 col: start_col,
-                message: format!("unexpected character {}", c as char),
+                message: format!(
+                    "unexpected character {}",
+                    char_at_start.unwrap_or(c as char)
+                ),
                 fix: None,
                 file: String::new(),
             });
@@ -970,7 +981,7 @@ fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
 
-fn keyword(name: &str) -> Option<Kind> {
+pub(crate) fn keyword(name: &str) -> Option<Kind> {
     Some(match name {
         "fn" => Kind::KwFn,
         "struct" => Kind::KwStruct,

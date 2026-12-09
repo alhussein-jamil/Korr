@@ -1,9 +1,21 @@
-# Korr v0.4 Hardening & Freeze State
+# Korr Audit State
 
-- **Branch:** `master`
-- **Prior committed checkpoint:** `4da4534`
-- **Language status:** v0.4 hardening complete; frozen with documented Tier 1 fallback boundaries.
-- **Current work:** Complete.
+- **Prior v0.4 freeze:** historical; this audit reopened soundness and parity after finding gaps in the earlier suite.
+- **Current branch:** `feature/generic-rust-training`
+- **Current work:** implementation and local verification complete; GitHub CI not yet run.
+- **Audit:** [`docs/audit.md`](docs/audit.md)
+
+## Current Audit Results
+
+- Added a conservative Rust AST importer and native-verified training corpus pipeline. Unsupported constructs fail closed.
+- Added regression coverage for generic rigidity, scoped names, ownership lowering, JIT parity, parser limits, HTTP bounds, LSP Unicode positions, and importer behavior.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/verify.sh` pass. Tier 1 e2e: 5 ms.
+- Training pipeline regressions pass; all 10 checked-in Rust corpus files pass native differential verification. Measured source token reduction: 16.5% (`o200k_base`) and 16.45% (`cl100k_base`). This small regression corpus is not representative.
+- GitHub billing API returned 404; repository is public. Hosted CI result remains pending.
+
+## Historical v0.4 Freeze
+
+The following records the earlier freeze and its boundaries; it is not a claim that the current audit has proven complete soundness.
 
 ## Milestones
 - [x] Baseline audit + `PLAN.md` & `STATE.md` created (`d03a520`)

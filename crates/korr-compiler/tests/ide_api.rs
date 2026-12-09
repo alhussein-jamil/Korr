@@ -26,6 +26,12 @@ fn hover_definition_and_rename() {
     let edits = session.rename(call_line, call_col, "sum").expect("rename");
     assert!(edits.len() >= 2, "{edits:?}");
     assert!(session.rename(call_line, call_col, "1bad").is_none());
+    for reserved in ["fn", "return", "self", "true", "unsafe", "match", "_"] {
+        assert!(
+            session.rename(call_line, call_col, reserved).is_none(),
+            "rename must reject {reserved}"
+        );
+    }
 }
 
 #[test]

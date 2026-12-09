@@ -94,6 +94,33 @@ fn run_rustc_units(name: &str, entry: &str, files: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn imports_follow_checker_scope_and_const_lowering() {
+    let source = "\
+mod values
+  pub const LABEL String = \"root\"
+  pub fn number() int
+    42
+mod outer
+  pub mod local
+    pub fn number() int
+      7
+  pub mod nested
+    use values::LABEL
+    use local::number
+    pub fn show()
+      print(LABEL)
+      print(number())
+  use local::number
+  pub fn show()
+    print(number())
+    nested::show()
+fn main()
+  outer::show()
+";
+    assert_eq!(run_rustc_main("scope_imports", source), "7\nroot\n7\n");
+}
+
+#[test]
 fn nested_module_directories_compile_and_execute() {
     let entry = "\
 mod net

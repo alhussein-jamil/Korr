@@ -4,7 +4,7 @@ _korr_complete() {
   COMPREPLY=()
 
   if (( COMP_CWORD == 1 )); then
-    COMPREPLY=($(compgen -W "new init add remove check test run build fmt doc repl clean doctor lsp completions --spec --version -V --help -h" -- "$current"))
+    COMPREPLY=($(compgen -W "new init add remove check bindgen import-rust test run build fmt doc repl clean doctor lsp completions --spec --version -V --help -h" -- "$current"))
     return
   fi
 
@@ -18,6 +18,9 @@ _korr_complete() {
     case $command in
       run|build)
         COMPREPLY=($(compgen -W "--release" -- "$current"))
+        ;;
+      import-rust)
+        COMPREPLY=($(compgen -W "--json --help" -- "$current"))
         ;;
       fmt)
         COMPREPLY=($(compgen -W "--check" -- "$current"))

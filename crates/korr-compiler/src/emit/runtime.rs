@@ -1581,73 +1581,105 @@ impl KorrHttpRequest {
         self.body.clone()
     }
 }
-fn korr_read_http_request(stream: &mut std::net::TcpStream) -> Result<KorrHttpRequest, String> {
+fn korr_read_http_request(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+) -> Result<KorrHttpRequest, String> {
     use std::io::Read;
+    const MAX_HEADERS: usize = 64 * 1024;
+    const MAX_BODY: usize = 8 * 1024 * 1024;
+    let read = |stream: &mut std::net::TcpStream, bytes: &mut [u8]| {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| "http request timed out".to_string())?;
+        stream.set_read_timeout(Some(remaining)).map_err(|error| error.to_string())?;
+        stream.read(bytes).map_err(|error| error.to_string())
+    };
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let (hdr_end, sep) = loop {
-        if let Some(found) = korr_find_hdr_end(&buf) {
-            break found;
+        if let Some((end, sep)) = korr_find_hdr_end(&buf) {
+            if sep != 4 {
+                return Err("http headers require CRLF".into());
+            }
+            if end + sep > MAX_HEADERS {
+                return Err("http headers too large".into());
+            }
+            break (end, sep);
         }
-        if buf.len() > 65536 {
+        if buf.len() >= MAX_HEADERS {
             return Err("http headers too large".into());
         }
-        match stream.read(&mut tmp) {
-            Ok(0) => return Err("unexpected eof".into()),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
+        let available = (MAX_HEADERS - buf.len()).min(tmp.len());
+        match read(stream, &mut tmp[..available])? {
+            0 => return Err("unexpected eof".into()),
+            count => buf.extend_from_slice(&tmp[..count]),
         }
     };
-    let head = String::from_utf8_lossy(&buf[..hdr_end]);
-    let mut lines = head.lines();
-    let req_line = lines.next().unwrap_or("").trim_end_matches('\r');
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing method".to_string())?
-        .to_string();
-    let target = parts
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing target".to_string())?;
+    let head = std::str::from_utf8(&buf[..hdr_end])
+        .map_err(|_| "invalid http headers".to_string())?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split(' ');
+    let method = parts.next().filter(|s| korr_http_token(s))
+        .ok_or_else(|| "invalid method".to_string())?.to_string();
+    let target = parts.next().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| "invalid target".to_string())?;
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
+        return Err("invalid http request line".into());
+    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
     };
     let mut headers = Vec::new();
-    let mut content_len: usize = 0;
+    let mut content_len = None;
     for line in lines {
-        let line = line.trim_end_matches('\r');
-        if let Some((k, v)) = line.split_once(':') {
-            let lk = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if lk == "content-length" {
-                content_len = val.parse().unwrap_or(0);
-            }
-            headers.push((lk, val));
+        let (key, value) = line.split_once(':')
+            .filter(|(key, value)| korr_http_token(key) && !value.chars().any(|c| c.is_control() && c != '\t'))
+            .ok_or_else(|| "invalid http header".to_string())?;
+        let key = key.to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if key == "transfer-encoding" {
+            return Err("http transfer-encoding is unsupported".into());
         }
+        if key == "content-length" {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("invalid content-length".into());
+            }
+            let len = value.parse::<usize>().map_err(|_| "invalid content-length".to_string())?;
+            if content_len.is_some_and(|previous| previous != len) {
+                return Err("conflicting content-length".into());
+            }
+            if len > MAX_BODY {
+                return Err("http body too large".into());
+            }
+            content_len = Some(len);
+        }
+        headers.push((key, value));
     }
     let body_start = hdr_end + sep;
-    while buf.len().saturating_sub(body_start) < content_len {
-        match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
+    let content_len = content_len.unwrap_or(0);
+    let body_end = body_start.checked_add(content_len)
+        .ok_or_else(|| "http body too large".to_string())?;
+    while buf.len() < body_end {
+        let available = (body_end - buf.len()).min(tmp.len());
+        match read(stream, &mut tmp[..available])? {
+            0 => return Err("unexpected eof in http body".into()),
+            count => buf.extend_from_slice(&tmp[..count]),
         }
     }
-    let body_end = (body_start + content_len).min(buf.len());
-    let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
-    Ok(KorrHttpRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
+    let body = String::from_utf8(buf[body_start..body_end].to_vec())
+        .map_err(|_| "http body is not UTF-8".to_string())?;
+    Ok(KorrHttpRequest { method, path, query, headers, body })
+}
+
+fn korr_http_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
     })
 }
+
 fn korr_write_http_response(
     stream: &mut std::net::TcpStream,
     resp: &KorrHttpResponse,
@@ -1686,22 +1718,40 @@ pub fn korr_http_serve<F>(addr: &str, handler: F) -> Result<i32, String>
 where
     F: Fn(KorrHttpRequest) -> KorrHttpResponse + Sync,
 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MAX_CONNECTIONS: usize = 64;
+    const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    struct ConnectionGuard<'a>(&'a AtomicUsize);
+    impl Drop for ConnectionGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     let listener = std::net::TcpListener::bind(addr).map_err(|e| e.to_string())?;
-    let handler_ref = &handler;
-    std::thread::scope(|s| {
+    let active = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else {
+            let mut stream = stream.map_err(|error| error.to_string())?;
+            stream.set_write_timeout(Some(REQUEST_TIMEOUT)).map_err(|error| error.to_string())?;
+            if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 continue;
-            };
-            s.spawn(move || {
-                if let Ok(req) = korr_read_http_request(&mut stream) {
-                    let resp = handler_ref(req);
+            }
+            active.fetch_add(1, Ordering::Relaxed);
+            let guard = ConnectionGuard(&active);
+            let handler = &handler;
+            let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = guard;
+                if let Ok(req) = korr_read_http_request(&mut stream, deadline) {
+                    let resp = handler(req);
                     let _ = korr_write_http_response(&mut stream, &resp);
                 }
                 let _ = stream.shutdown(std::net::Shutdown::Both);
-            });
+            }).map_err(|error| error.to_string())?;
         }
-    });
+        Ok::<(), String>(())
+    })?;
     Ok(0)
 }
 
